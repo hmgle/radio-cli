@@ -1139,10 +1139,11 @@ pub(super) fn run(
             }
             {
                 let data = view.lock().unwrap();
-                if data
-                    .page
-                    .as_ref()
-                    .is_some_and(|p| p.requested == filter && p.phase == PagePhase::Ready)
+                if !data.refresh_requested
+                    && data
+                        .page
+                        .as_ref()
+                        .is_some_and(|p| p.requested == filter && p.phase == PagePhase::Ready)
                 {
                     filter = data.filter.clone();
                 }
@@ -1207,6 +1208,74 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_search_keeps_its_offset_when_a_previous_page_was_clamped() {
+        use super::super::command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.auto_sync_days = 0;
+        let stop = Arc::new(AtomicBool::new(false));
+        let engine = Engine::new(config, stop.clone()).unwrap();
+        for i in 0..12 {
+            engine
+                .store()
+                .upsert(&Station {
+                    stationuuid: uuid::Uuid::new_v4().to_string(),
+                    name: format!("Station {i:02}"),
+                    active: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let requested = Filter {
+            offset: 100,
+            limit: 100,
+            sort: crate::model::Sort::Name,
+            ..Filter::default()
+        };
+        let view = Arc::new(Mutex::new(View::new(engine.status().clone())));
+        let (sender, receiver) = command::channel(4);
+        let output = view.clone();
+        let flag = stop.clone();
+        let initial = requested.clone();
+        let worker = thread::spawn(move || run(engine, receiver, output, flag, initial));
+
+        let wait_for_request = |minimum_revision| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let data = view.lock().unwrap();
+                let ready = data.page.as_ref().is_some_and(|page| {
+                    page.requested == requested && page.phase == PagePhase::Ready
+                }) && data.rows_revision >= minimum_revision;
+                let offset = data.filter.offset;
+                drop(data);
+                if ready {
+                    return Some(offset);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let initial_offset = wait_for_request(1);
+
+        let new_offset = if initial_offset.is_some() {
+            sender
+                .send(command::Command::Search(requested.clone()))
+                .unwrap();
+            wait_for_request(2)
+        } else {
+            None
+        };
+
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap().unwrap();
+        assert_eq!(initial_offset, Some(0), "initial page did not finish");
+        assert_eq!(new_offset, Some(0), "explicit page query was overwritten");
+    }
 
     #[test]
     fn restored_v9_podcast_playback_finishes_loading_its_list() {
