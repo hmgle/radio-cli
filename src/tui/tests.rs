@@ -6932,6 +6932,45 @@ fn jump_finishes_when_a_shrunken_catalog_returns_an_earlier_page() {
 }
 
 #[test]
+fn jump_ignores_page_clamping_from_a_preceding_catalog_query() {
+    let mut data = view();
+    let mut app = App::default();
+    app.jump_binding = "gp".into();
+    let stale_request = Filter {
+        offset: 100,
+        limit: 100,
+        ..Filter::default()
+    };
+    data.rows_revision = 7;
+    data.page = Some(worker::PageState {
+        generation: 7,
+        requested: stale_request,
+        phase: worker::PagePhase::Ready,
+    });
+    let (tx, rx) = command::channel(4);
+    app.key(key(KeyCode::Char('g')), &data, &tx);
+    app.key(key(KeyCode::Char('p')), &data, &tx);
+    let request = match rx.try_recv().unwrap() {
+        Command::LocatePlaying { request, .. } => request,
+        _ => panic!("expected station lookup"),
+    };
+    let target_filter = Filter {
+        offset: 100,
+        limit: 100,
+        ..Filter::default()
+    };
+    data.located = Some(worker::LocatedStation {
+        request,
+        filter: Ok(target_filter.clone()),
+    });
+    app.reconcile(&data);
+    assert_eq!(app.filter.offset, 100);
+
+    app.flush_search(&tx);
+    assert!(matches!(rx.try_recv(), Ok(Command::Search(filter)) if filter == target_filter));
+}
+
+#[test]
 fn jump_waits_for_a_fresh_page_even_when_the_filter_is_unchanged() {
     let mut data = view();
     let (tx, rx) = command::channel(2);

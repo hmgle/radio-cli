@@ -1023,6 +1023,10 @@ impl App {
         if view.page.as_ref().is_some_and(|p| {
             p.requested == self.filter && p.phase == super::worker::PagePhase::Ready
         }) && self.filter != view.filter
+            && self
+                .jump_selection
+                .as_ref()
+                .is_none_or(|(_, revision)| *revision != view.rows_revision)
         {
             // Keep the target UUID while adopting a page clamped after the catalog shrank.
             self.filter = view.filter.clone();
