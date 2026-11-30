@@ -104,6 +104,7 @@ impl CommandReceiver {
 
 #[derive(Clone)]
 pub(super) enum Command {
+    PlayOpenedEpisode(usize),
     Podcast(crate::podcast::Action),
     CurrentPodcast(crate::podcast::Action),
     ShowPodcastSubtitles(String),

@@ -12,9 +12,21 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone)]
 pub(crate) struct Track {
+    pub show: String,
     pub title: String,
     pub url: String,
+}
+
+impl Track {
+    pub fn display_title(&self) -> String {
+        if self.show.is_empty() {
+            self.title.clone()
+        } else {
+            format!("{} — {}", self.show, self.title)
+        }
+    }
 }
 
 fn episode_page(url: &Url) -> bool {
@@ -118,7 +130,8 @@ pub(crate) fn resolve(
         p.episodes
             .into_iter()
             .map(|e| Track {
-                title: format!("{} — {}", p.feed.title, e.title),
+                show: p.feed.title.clone(),
+                title: e.title,
                 url: e.url,
             })
             .collect()
@@ -154,15 +167,13 @@ fn parse_page(html: &str, base: &Url) -> Result<Track> {
     let title = meta("meta[property='og:title']")
         .or_else(|| schema["name"].as_str())
         .unwrap_or(base.path());
-    let title = match schema
+    let show = schema
         .pointer("/partOfSeries/name")
         .and_then(|v| v.as_str())
-    {
-        Some(show) => format!("{show} — {title}"),
-        None => title.to_owned(),
-    };
+        .unwrap_or_default();
     Ok(Track {
-        title,
+        show: show.to_owned(),
+        title: title.to_owned(),
         url: url.into(),
     })
 }
@@ -181,14 +192,14 @@ mod tests {
         assert!(!episode_page(&page.join("/episode/").unwrap()));
         let schema = r#"<script name="schema:podcast-show">{"name":"Title","associatedMedia":{"contentUrl":"/track"},"partOfSeries":{"name":"Show"}}</script>"#;
         let track = parse_page(schema, &page).unwrap();
-        assert_eq!(track.title, "Show — Title");
+        assert_eq!(track.display_title(), "Show — Title");
         assert_eq!(track.url, "https://www.xiaoyuzhoufm.com/track");
         let html = format!(
             "{schema}<meta property='og:audio' content='https://audio.test/one?a=b&amp;c=d'><meta property='og:title' content='OG'>"
         );
         let track = parse_page(&html, &page).unwrap();
         assert_eq!(track.url, "https://audio.test/one?a=b&c=d");
-        assert_eq!(track.title, "Show — OG");
+        assert_eq!(track.display_title(), "Show — OG");
         assert!(parse_page("<meta property='og:audio' content='file:///bad'>", &page).is_err());
     }
 }

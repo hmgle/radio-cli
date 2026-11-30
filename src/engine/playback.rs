@@ -12,6 +12,7 @@ pub(super) enum SourceKind {
 
 pub(super) struct PlaybackController {
     pub(super) resolving_url: Option<Background<ResolvedUrl>>,
+    pub(super) opened_podcast: Option<Vec<crate::podcast::direct::Track>>,
     pub(super) direct_tracks: std::vec::IntoIter<crate::podcast::direct::Track>,
     pub(super) sleep_deadline: Option<Instant>,
     pub(super) sleep_end: bool,
@@ -275,7 +276,7 @@ impl PlaybackController {
             .next()
             .context(DomainError::new(ErrorCode::NoStream))?;
         let station = Station {
-            name: crate::clean_text(&track.title),
+            name: crate::clean_text(&track.display_title()),
             url: track.url.clone(),
             custom: true,
             active: true,
@@ -1011,7 +1012,12 @@ impl PlaybackController {
         if let Some(result) = self.resolving_url.as_ref().and_then(Background::poll) {
             self.resolving_url = None;
             let started = result.and_then(|(url, tracks)| match tracks {
-                Some(tracks) => self.play_direct_tracks(session, recording, tracks.into_iter()),
+                Some(tracks) => {
+                    if session.background_media {
+                        self.opened_podcast = Some(tracks.clone());
+                    }
+                    self.play_direct_tracks(session, recording, tracks.into_iter())
+                }
                 None => self.play(session, recording, &url),
             });
             if let Err(error) = started {

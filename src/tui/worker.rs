@@ -63,6 +63,7 @@ struct PodcastPoll {
 
 #[derive(Clone)]
 pub(super) struct View {
+    pub opened_feed: Option<Arc<super::podcast::OpenedFeed>>,
     pub podcast_items: Arc<Vec<super::podcast::Item>>,
     pub podcast_total: usize,
     pub podcast_browse: bool,
@@ -156,6 +157,7 @@ impl View {
             page_failure: None,
             immediate_revision: 1,
             podcast_items: Arc::new(vec![]),
+            opened_feed: None,
             podcast_total: 0,
             podcast_browse: false,
             podcast_feed_title: String::new(),
@@ -638,6 +640,17 @@ pub(super) fn execute(
             data.podcast_total = snapshot.total;
             data.podcast_feed_title = snapshot.title;
             data.revision += 1;
+        }
+        Command::PlayOpenedEpisode(index) => {
+            let tracks = view
+                .lock()
+                .unwrap()
+                .opened_feed
+                .as_ref()
+                .and_then(|feed| feed.tracks.get(index..))
+                .unwrap_or_default()
+                .to_vec();
+            engine.play_direct_tracks(tracks)?;
         }
         Command::CurrentPodcast(action) => engine.current_podcast_action(action)?,
         Command::ShowPodcastSubtitles(id) => engine.show_podcast_subtitles(&id)?,
@@ -1140,6 +1153,11 @@ pub(super) fn run(
             )?;
             was_recording = engine.status().recording();
             let mut data = view.lock().unwrap();
+            if let Some(tracks) = engine.take_opened_podcast() {
+                data.opened_feed = Some(Arc::new(super::podcast::OpenedFeed::new(tracks)));
+                data.revision += 1;
+                data.immediate_revision += 1;
+            }
             data.update_subtitles(engine.subtitles());
             if &data.track_artwork != engine.track_artwork() {
                 data.track_artwork = engine.track_artwork().clone();

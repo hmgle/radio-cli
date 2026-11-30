@@ -89,10 +89,11 @@ pub(crate) fn run_with_url(
         crossterm::style::force_color_output(false);
     }
     let mut engine = Engine::new(config, stop.clone())?;
+    let mut app = App::restore(engine.store(), engine.config().settings.resume)?;
     if let Some(url) = url {
+        app.awaiting_opened_feed = true;
         engine.start_url_playback(url)?;
     }
-    let mut app = App::restore(engine.store(), engine.config().settings.resume)?;
     let view = Arc::new(Mutex::new(View::new(engine.status().clone())));
     let (sender, receiver) = command::channel(16);
     let worker_view = view.clone();

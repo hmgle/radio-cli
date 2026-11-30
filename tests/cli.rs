@@ -817,13 +817,14 @@ fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
         };
         let feed = support::Server::new(|_, stream| {
             support::response(stream, 200, "application/rss+xml",
-                b"<rss><channel><title>Test Show</title><item><title>Test Episode</title><enclosure url='/audio.mp3'/></item></channel></rss>");
+                b"<rss><channel><title>Test Show</title><item><title>Test Episode</title><enclosure url='/audio.mp3'/></item><item><title>SecondEpisode</title><enclosure url='/second.mp3'/></item></channel></rss>");
         });
+        store.set_meta("pref_source", "favorites").unwrap();
         let mpv = support::fake_mpv(dir.path());
         let config_path = dir.path().join("tui.toml");
         fs::write(
             &config_path,
-            toml::to_string(&serde_json::json!({"mpv":mpv})).unwrap(),
+            toml::to_string(&serde_json::json!({"mpv":mpv, "resume":"selection"})).unwrap(),
         )
         .unwrap();
         let mut cmd = radio_with(dir.path(), &config_path);
@@ -847,7 +848,7 @@ fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
         let rendered = if mode == "sigterm" {
             "radio"
         } else {
-            "Test Episode"
+            "SecondEpisode"
         };
         while !output.contains(rendered) && Instant::now() < deadline {
             if let Ok(n) = master.read(&mut buffer) {
@@ -866,6 +867,17 @@ fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
             }
         }
         if mode == "q" {
+            master.write_all(b"\x1b[B\r").unwrap();
+            while !fs::read_to_string(mpv.with_extension("commands"))
+                .unwrap_or_default()
+                .contains("/second.mp3")
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "Enter did not play the selected feed episode"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
             for sequence in output.split("\x1b[").skip(1) {
                 let end = sequence.bytes().find(|b| (0x40..=0x7e).contains(b));
                 assert_ne!(end, Some(b'm'), "NO_COLOR emitted SGR: {output}");

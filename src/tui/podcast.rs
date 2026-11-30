@@ -11,6 +11,38 @@ pub(super) struct Snapshot {
     pub title: String,
 }
 
+pub(super) struct OpenedFeed {
+    pub title: String,
+    pub items: Vec<Item>,
+    pub tracks: Vec<crate::podcast::direct::Track>,
+}
+
+impl OpenedFeed {
+    pub fn new(tracks: Vec<crate::podcast::direct::Track>) -> Self {
+        let title = tracks
+            .first()
+            .map(|t| crate::clean_text(&t.show))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| crate::t!("podcast_source").into());
+        let items = tracks
+            .iter()
+            .enumerate()
+            .map(|(index, t)| Item {
+                title: t.title.clone(),
+                url: t.url.clone(),
+                kind: "direct".into(),
+                id: index.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        Self {
+            title,
+            items,
+            tracks,
+        }
+    }
+}
+
 pub(super) fn is_transient(action: &Action) -> bool {
     matches!(
         action,
