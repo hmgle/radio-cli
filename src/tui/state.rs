@@ -529,6 +529,11 @@ enum PendingJump {
     Episode { request: u64, id: String },
 }
 
+enum PageIntent {
+    Navigate,
+    LoadCurrent,
+}
+
 pub(super) struct App {
     pub awaiting_opened_feed: bool,
     pub showing_opened_feed: bool,
@@ -966,12 +971,9 @@ impl App {
                 Ok(filter) => {
                     self.show_station_page();
                     self.filter = filter.clone();
-                    self.jump_selection = Some((uuid.clone(), view.rows_revision));
-                    self.selected_id = Some(uuid);
-                    self.list = ListState::default().with_selected(Some(0));
+                    self.reset_selection();
+                    self.jump_selection = Some((uuid, view.rows_revision));
                     self.rows_revision = u64::MAX;
-                    self.inspect_info = false;
-                    self.details_scroll = 0;
                     self.search_due = Some(Instant::now());
                     self.message = crate::t!("jump_loading").into();
                 }
@@ -1044,6 +1046,7 @@ impl App {
             let (uuid, _) = self.jump_selection.take().unwrap();
             if let Some(index) = view.rows.iter().position(|row| row.stationuuid == uuid) {
                 self.list.select(Some(index));
+                self.selected_id = Some(uuid);
                 if self.message == crate::t!("jump_loading") {
                     self.message = located_notice(view);
                 }
@@ -1184,6 +1187,9 @@ impl App {
         self.details_scroll = 0;
     }
     fn send(&mut self, sender: &CommandSender, command: Command) -> bool {
+        self.submit(sender, command, PageIntent::Navigate)
+    }
+    fn submit(&mut self, sender: &CommandSender, command: Command, intent: PageIntent) -> bool {
         let mut podcast_request = None;
         let mut directory = None;
         let command = match command {
@@ -1206,6 +1212,10 @@ impl App {
             Ok(()) => {
                 if browsing {
                     self.awaiting_opened_feed = false;
+                    match intent {
+                        PageIntent::Navigate => self.cancel_jump(),
+                        PageIntent::LoadCurrent => self.pending_jump = None,
+                    }
                 }
                 if let Some(request) = podcast_request {
                     self.showing_opened_feed = false;
@@ -1227,7 +1237,6 @@ impl App {
             self.search_due = None;
             return;
         }
-        self.pending_jump = None;
         if self.too_small {
             return;
         }
@@ -1257,7 +1266,8 @@ impl App {
         } else {
             Command::Search(self.filter.clone())
         };
-        if self.send(sender, command) {
+        // Loading the page returned by a lookup must preserve its target row.
+        if self.submit(sender, command, PageIntent::LoadCurrent) {
             self.search_due = None;
         } else {
             self.search_due = Some(Instant::now() + Duration::from_millis(200));
@@ -1724,11 +1734,7 @@ impl App {
         if origin.opened_feed {
             self.podcast_request = None;
         }
-        self.pending_jump = None;
-        self.jump_selection = None;
-        if self.message == crate::t!("jump_loading") {
-            self.message.clear();
-        }
+        self.cancel_jump();
         self.source = origin.source;
         self.podcast_feed = origin.feed;
         self.filter = origin.filter;
@@ -1851,6 +1857,16 @@ impl App {
         self.inspect_info = false;
     }
 
+    fn cancel_jump(&mut self) {
+        self.pending_jump = None;
+        self.jump_selection = None;
+        self.restore_selection = None;
+        self.playback_origin = None;
+        if self.message == crate::t!("jump_loading") {
+            self.message.clear();
+        }
+    }
+
     fn clear_filters(&mut self, sender: &CommandSender) {
         if let Some(options) = self.podcast_collection.as_mut() {
             options.status = "all".into();
@@ -1879,9 +1895,7 @@ impl App {
         self.remember_podcast();
         self.showing_opened_feed = false;
         self.awaiting_opened_feed = false;
-        self.pending_jump = None;
-        self.restore_selection = None;
-        self.jump_selection = None;
+        self.cancel_jump();
         self.positions[self.source.index()] = Some(SourcePosition {
             filter: self.filter.clone(),
             selected_id: self.selected_id.clone(),
@@ -2339,8 +2353,13 @@ impl App {
                         {
                             self.show_subtitle_panel();
                         }
-                        if let Command::Podcast(action) = &command {
+                        if let Command::Podcast(action) = &command
+                            && super::podcast::is_browse(action)
+                        {
                             use crate::podcast::{Action, DownloadAction, QueueAction};
+                            if !self.send(sender, command.clone()) {
+                                return withheld;
+                            }
                             match action {
                                 Action::Library { options } => {
                                     self.source = Source::Podcasts;
@@ -2404,6 +2423,8 @@ impl App {
                                 }
                                 _ => {}
                             }
+                            self.message = crate::t!("command_submitted").into();
+                            return withheld;
                         }
                         if matches!(
                             command,
@@ -2472,6 +2493,7 @@ impl App {
             self.pending_jump = Some(PendingJump::Episode { request, id });
             self.jump_selection = None;
             self.awaiting_opened_feed = false;
+            self.search_due = None;
             self.message = crate::t!("jump_loading").into();
         }
     }

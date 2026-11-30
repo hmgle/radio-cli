@@ -6481,6 +6481,85 @@ fn newer_episode_lookup_supersedes_station_result_in_same_snapshot() {
 }
 
 #[test]
+fn explicit_library_browse_supersedes_station_and_episode_lookups() {
+    for episode in [false, true] {
+        for lookup_delivered in [false, true] {
+            let (mut app, mut data) = podcast_action_view();
+            if !episode {
+                data.status.episode = None;
+            }
+            let (tx, rx) = command::channel(4);
+            for _ in 0..2 {
+                app.key(key(KeyCode::Char('\'')), &data, &tx);
+            }
+            match rx.try_recv().unwrap() {
+                Command::LocatePlaying { request, .. } => {
+                    data.located = Some(worker::LocatedStation {
+                        request,
+                        filter: Ok(Filter::default()),
+                    });
+                }
+                Command::LocateEpisode { request, .. } => {
+                    data.located_episode = Some((request, Ok(("located-feed".into(), 100))));
+                }
+                _ => panic!("expected a lookup"),
+            }
+            if lookup_delivered {
+                app.reconcile(&data);
+                app.flush_search(&tx);
+                rx.try_recv().unwrap();
+            }
+            app.key(key(KeyCode::Char(':')), &data, &tx);
+            app.editor.begin("podcast list");
+            app.key(key(KeyCode::Enter), &data, &tx);
+            let Command::PodcastRequest { action, request } = rx.try_recv().unwrap() else {
+                panic!("expected subscription list")
+            };
+            data.podcast_request = Some(request);
+            data.podcast_page = Some(action);
+            data.rows_revision += 1;
+            app.reconcile(&data);
+            assert_eq!(app.source, Source::Podcasts);
+            assert!(app.podcast_feed.is_none());
+            assert_eq!(app.length(&data), data.podcast_items.len());
+            assert!(app.search_due.is_none());
+            app.key(key(KeyCode::Esc), &data, &tx);
+            assert!(app.podcast_feed.is_none());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn rejected_library_browse_keeps_the_station_lookup() {
+    let mut app = App::default();
+    let mut data = view();
+    let (tx, rx) = command::channel(1);
+    for _ in 0..2 {
+        app.key(key(KeyCode::Char('\'')), &data, &tx);
+    }
+    let Command::LocatePlaying { request, .. } = rx.try_recv().unwrap() else {
+        panic!("expected station lookup")
+    };
+    tx.try_send(Command::Refresh).unwrap();
+    app.key(key(KeyCode::Char(':')), &data, &tx);
+    app.editor.begin("podcast list");
+    app.key(key(KeyCode::Enter), &data, &tx);
+    assert_eq!(app.source, Source::Stations);
+    assert!(matches!(rx.try_recv(), Ok(Command::Refresh)));
+    data.located = Some(worker::LocatedStation {
+        request,
+        filter: Ok(Filter {
+            offset: 100,
+            ..Filter::default()
+        }),
+    });
+    app.reconcile(&data);
+    assert_eq!(app.filter.offset, 100);
+    assert!(app.search_due.is_some());
+}
+
+#[test]
 fn explicit_library_browse_wins_over_late_startup_feed() {
     let (mut app, mut data) = podcast_action_view();
     let (tx, rx) = command::channel(4);
