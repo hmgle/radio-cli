@@ -8839,6 +8839,45 @@ fn opened_episode_locators_restore_the_absolute_feed_index() {
 }
 
 #[test]
+fn locating_a_library_episode_returns_to_the_opened_feed_on_escape() {
+    let (mut app, mut data) = podcast_action_view();
+    let (sender, receiver) = command::channel(8);
+    app.showing_opened_feed = true;
+    app.filter.query = "original filter".into();
+    app.list.select(Some(2));
+    app.mode = Mode::Command;
+    app.editor.begin("podcast current");
+    app.key(key(KeyCode::Enter), &data, &sender);
+    let Command::LocateEpisode { id, request, .. } = receiver.try_recv().unwrap() else {
+        panic!("expected episode lookup")
+    };
+    data.located_episode = Some((request, Ok(("library-feed".into(), 100))));
+    app.reconcile(&data);
+    assert!(!app.showing_opened_feed);
+    assert_eq!(app.podcast_feed.as_deref(), Some("library-feed"));
+    app.flush_search(&sender);
+    let Command::PodcastRequest { action, request } = receiver.try_recv().unwrap() else {
+        panic!("expected episode page")
+    };
+    data.podcast_request = Some(request);
+    data.podcast_page = Some(action);
+    data.podcast_items = vec![super::podcast::Item {
+        id: id.clone(),
+        kind: "episode".into(),
+        ..Default::default()
+    }]
+    .into();
+    app.reconcile(&data);
+    assert_eq!(app.list.selected(), Some(0));
+    assert_ne!(app.message, crate::t!("jump_loading"));
+    app.key(key(KeyCode::Esc), &data, &sender);
+    assert!(app.showing_opened_feed);
+    assert_eq!(app.filter.query, "original filter");
+    assert_eq!(app.list.selected(), Some(2));
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
 fn podcast_jump_restores_browsing_without_playback_commands() {
     let (mut app, mut data) = podcast_action_view();
     data.status.episode.as_mut().unwrap().feed_id = "playing-feed".into();

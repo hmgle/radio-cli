@@ -515,6 +515,7 @@ struct SourcePosition {
 
 #[derive(Clone)]
 struct PlaybackOrigin {
+    opened_feed: bool,
     source: Source,
     feed: Option<String>,
     filter: Filter,
@@ -928,12 +929,6 @@ impl App {
         {
             self.show_opened_episode(index);
         }
-        if self.showing_opened_feed {
-            let len = self.length(view);
-            self.list
-                .select((len > 0).then(|| self.list.selected().unwrap_or(0).min(len - 1)));
-            return;
-        }
         if let Some((request, id)) = self.pending_podcast_jump.clone()
             && let Some((response, result)) = &view.located_episode
             && request == *response
@@ -941,6 +936,7 @@ impl App {
             self.pending_podcast_jump = None;
             match result {
                 Ok((feed, offset)) => {
+                    self.showing_opened_feed = false;
                     self.source = Source::Podcasts;
                     self.podcast_collection = None;
                     self.podcast_directory = None;
@@ -957,6 +953,12 @@ impl App {
                 }
                 Err(error) => self.message = crate::clean_text(error),
             }
+        }
+        if self.showing_opened_feed {
+            let len = self.length(view);
+            self.list
+                .select((len > 0).then(|| self.list.selected().unwrap_or(0).min(len - 1)));
+            return;
         }
         if self.source.is_podcast() {
             // Pending navigation must not clamp a restored cursor to old rows.
@@ -1643,7 +1645,7 @@ impl App {
             .source
             .is_podcast()
             .then_some(())
-            .filter(|_| self.list_ready(view))
+            .filter(|_| !self.showing_opened_feed && self.list_ready(view))
             .and(view.podcast_page.as_ref())
             .filter(|action| super::podcast::is_transient(action))
             .map(|action| super::podcast::Snapshot {
@@ -1653,6 +1655,7 @@ impl App {
                 title: view.podcast_feed_title.clone(),
             });
         PlaybackOrigin {
+            opened_feed: self.showing_opened_feed,
             source: self.source,
             feed: self.podcast_feed.clone(),
             filter: self.filter.clone(),
@@ -1701,7 +1704,11 @@ impl App {
             self.search_due = None;
         } else {
             self.podcast_directory = None;
-            self.search_due = Some(Instant::now());
+            self.search_due = (!origin.opened_feed).then(Instant::now);
+        }
+        self.showing_opened_feed = origin.opened_feed;
+        if origin.opened_feed {
+            self.podcast_request = None;
         }
         self.pending_podcast_jump = None;
         self.source = origin.source;
@@ -2860,7 +2867,6 @@ impl App {
         if key.code == KeyCode::Esc
             && let Some((origin, focus)) = self.playback_origin.clone()
         {
-            self.showing_opened_feed = false;
             if self.restore_origin(origin, sender) {
                 self.playback_origin = None;
                 self.focus = focus;
