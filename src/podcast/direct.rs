@@ -158,7 +158,7 @@ pub(crate) fn resolve(
         .redirect(feed::redirect_policy())
         .build()
         .map_err(feed::network_error)?;
-    let mut known_feed = matches!(ext.as_str(), "rss" | "atom");
+    let mut head_declares_feed = false;
     if !page {
         let head = runtime.block_on(async {
             client
@@ -176,11 +176,13 @@ pub(crate) fn resolve(
             if audio_or_video(&r) {
                 return Ok(None);
             }
-            known_feed |= declared_feed(&r);
+            head_declares_feed = declared_feed(&r);
         }
     }
+    let unclassified = !page && !head_declares_feed;
+    let feed_suffix = matches!(ext.as_str(), "rss" | "atom");
     let probe_deadline =
-        (!page && !known_feed).then(|| Instant::now() + PROBE_TIMEOUT.min(request_timeout));
+        (unclassified && !feed_suffix).then(|| Instant::now() + PROBE_TIMEOUT.min(request_timeout));
     let result = runtime.block_on(async {
         let send = client.get(url).send();
         if let Some(deadline) = probe_deadline {
@@ -195,11 +197,11 @@ pub(crate) fn resolve(
     let response = match result {
         Some(Ok(r)) => r,
         None => return Ok(None),
-        Some(Err(_)) if probe_deadline.is_some() => return Ok(None),
+        Some(Err(_)) if unclassified => return Ok(None),
         Some(Err(e)) => return Err(feed::network_error(e)),
     };
     if !response.status().is_success() {
-        if probe_deadline.is_some() {
+        if unclassified {
             return Ok(None);
         }
         return Err(error(&format!(
@@ -337,23 +339,28 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn rejected_probes_for_unclassified_xml_urls_fall_back_to_playback() {
+    fn rejected_probes_for_unconfirmed_feeds_fall_back_to_playback() {
         let server = crate::test_support::Server::new(|request, stream| {
-            let status = if request.starts_with("HEAD ") {
-                405
+            if request.starts_with("HEAD /declared ") {
+                crate::test_support::response(stream, 200, "application/rss+xml", b"");
+            } else if request.starts_with("HEAD ") {
+                crate::test_support::response(stream, 405, "text/plain", b"");
             } else {
-                403
-            };
-            crate::test_support::response(stream, status, "text/plain", b"");
+                crate::test_support::response(stream, 403, "text/plain", b"");
+            }
         });
         let dir = tempfile::tempdir().unwrap();
         let config = crate::test_support::config(dir.path());
-        let url = format!("{}/live.xml", server.url);
-        assert!(
-            resolve(&config, &url, &AtomicBool::new(false))
-                .unwrap()
-                .is_none()
-        );
+        let stop = AtomicBool::new(false);
+        for path in ["live", "live.xml", "live.rss", "live.atom"] {
+            let url = format!("{}/{path}", server.url);
+            assert!(resolve(&config, &url, &stop).unwrap().is_none(), "{path}");
+        }
+        let declared = format!("{}/declared", server.url);
+        let err = resolve(&config, &declared, &stop)
+            .err()
+            .expect("declared feed error");
+        assert!(err.to_string().contains("403"));
     }
 
     #[test]
