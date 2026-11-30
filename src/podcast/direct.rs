@@ -230,6 +230,9 @@ pub(crate) fn resolve(
         return Ok(Some(parse_page(&html, &base)?));
     }
     let mut reader = BufReader::new(body.take(feed::PLAY_LIMIT + 1));
+    if !sniff && !may_start_xml(reader.fill_buf()?) {
+        return Ok(None);
+    }
     let prefix = if sniff {
         let Some(prefix) = feed_prefix(&mut reader).unwrap_or_default() else {
             return Ok(None);
@@ -255,18 +258,20 @@ pub(crate) fn resolve(
     )
 }
 
-// Inspect only the prolog and root. Replay these bytes to the feed parser so a
-// redirect, expiring URL, or server without HEAD support needs just one GET.
+fn may_start_xml(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_none_or(|b| matches!(b, b'<' | 0xef))
+}
+
+// Replay the prolog and root to the feed parser so detection and playback
+// resolution can use the same GET.
 fn feed_prefix(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
     use quick_xml::events::Event;
     let mut input = reader.take(16 * 1024);
     let mut prefix = Vec::new();
-    if input
-        .fill_buf()?
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_some_and(|b| !matches!(b, b'<' | 0xef))
-    {
+    if !may_start_xml(input.fill_buf()?) {
         return Ok(None);
     }
     while input.read_until(b'>', &mut prefix)? > 0 {
@@ -331,6 +336,31 @@ fn parse_page(html: &str, base: &Url) -> Result<Playlist> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn binary_audio_at_a_feed_path_goes_to_the_player() {
+        let wav = crate::test_support::fixture("pcm_s16le", "wav");
+        let server = crate::test_support::Server::new(move |request, stream| {
+            if request.starts_with("HEAD ") {
+                crate::test_support::response(stream, 405, "text/plain", b"");
+            } else {
+                crate::test_support::response(stream, 200, "application/octet-stream", &wav);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        for ext in ["rss", "atom", "xml"] {
+            assert!(
+                resolve(
+                    &config,
+                    &format!("{}/audio.{ext}", server.url),
+                    &AtomicBool::new(false)
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
 
     #[test]
     fn recognized_feed_reads_a_slow_xml_root_with_the_request_timeout() {
