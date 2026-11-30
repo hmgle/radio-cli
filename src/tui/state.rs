@@ -1867,6 +1867,16 @@ impl App {
         }
     }
 
+    fn begin_filter_edit(&mut self) {
+        self.awaiting_opened_feed = false;
+        if self.pending_jump.is_some()
+            || self.jump_selection.is_some()
+            || self.playback_origin.is_some()
+        {
+            self.cancel_jump();
+        }
+    }
+
     fn clear_filters(&mut self, sender: &CommandSender) {
         if let Some(options) = self.podcast_collection.as_mut() {
             options.status = "all".into();
@@ -3092,6 +3102,7 @@ impl App {
                 self.editor.begin("");
             }
             KeyCode::Char('/') if self.source != Source::Recordings => {
+                self.begin_filter_edit();
                 self.mode = Mode::Search;
                 self.search_origin = Some(SearchOrigin {
                     filter: self.filter.clone(),
@@ -3288,6 +3299,7 @@ impl App {
             }
             KeyCode::Char('f') => self.message = crate::t!("recordings_no_favorite").into(),
             KeyCode::Char('F') if self.source != Source::Recordings => {
+                self.begin_filter_edit();
                 self.filter_input
                     .set(self.filter.country.as_deref().unwrap_or(""));
                 self.facet_index = None;

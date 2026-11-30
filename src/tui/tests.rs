@@ -6580,6 +6580,60 @@ fn explicit_library_browse_wins_over_late_startup_feed() {
 }
 
 #[test]
+fn startup_feed_preserves_station_search_before_debounce() {
+    for typed in [false, true] {
+        let mut app = App::default();
+        app.awaiting_opened_feed = true;
+        let mut data = view();
+        let (tx, rx) = command::channel(4);
+        app.key(key(KeyCode::Char('/')), &data, &tx);
+        if typed {
+            for c in "jazz".chars() {
+                app.key(key(KeyCode::Char(c)), &data, &tx);
+            }
+        }
+        assert!(rx.try_recv().is_err());
+        data.opened_index = Some(0);
+        app.reconcile(&data);
+        assert_eq!(app.source, Source::Stations);
+        assert_eq!(app.mode, Mode::Search);
+        assert_eq!(app.filter.query, if typed { "jazz" } else { "" });
+        assert_eq!(app.editor.text, app.filter.query);
+        app.key(key(KeyCode::Enter), &data, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Command::Search(f)) if f == app.filter));
+    }
+}
+
+#[test]
+fn filter_editors_keep_late_navigation_out_of_the_draft() {
+    for editor in ['/', 'F'] {
+        let mut app = App::default();
+        let mut data = view();
+        let (tx, rx) = command::channel(4);
+        app.awaiting_opened_feed = true;
+        for _ in 0..2 {
+            app.key(key(KeyCode::Char('\'')), &data, &tx);
+        }
+        let Command::LocatePlaying { request, .. } = rx.try_recv().unwrap() else {
+            panic!("expected station lookup")
+        };
+        app.key(key(KeyCode::Char(editor)), &data, &tx);
+        data.opened_index = Some(0);
+        data.located = Some(worker::LocatedStation {
+            request,
+            filter: Ok(Filter {
+                offset: 100,
+                ..Filter::default()
+            }),
+        });
+        app.reconcile(&data);
+        assert_eq!(app.source, Source::Stations);
+        assert_eq!(app.filter.offset, 0);
+        assert!(app.search_due.is_none());
+    }
+}
+
+#[test]
 fn escape_from_station_lookup_ignores_late_results() {
     for lookup_already_delivered in [false, true] {
         let mut data = view();
