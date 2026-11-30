@@ -159,7 +159,7 @@ pub(crate) fn resolve(
         .build()
         .map_err(feed::network_error)?;
     let explicit = page || matches!(ext.as_str(), "rss" | "atom" | "xml");
-    let mut known_feed = false;
+    let mut known_feed = matches!(ext.as_str(), "rss" | "atom");
     if !page {
         let head = runtime.block_on(async {
             client
@@ -177,16 +177,17 @@ pub(crate) fn resolve(
             if audio_or_video(&r) {
                 return Ok(None);
             }
-            known_feed = declared_feed(&r);
+            known_feed |= declared_feed(&r);
         }
     }
-    let deadline = Instant::now() + PROBE_TIMEOUT.min(request_timeout);
+    let probe_deadline =
+        (!explicit && !known_feed).then(|| Instant::now() + PROBE_TIMEOUT.min(request_timeout));
     let result = runtime.block_on(async {
         let send = client.get(url).send();
-        if explicit || known_feed {
-            Some(send.await)
-        } else {
+        if let Some(deadline) = probe_deadline {
             timeout_at(deadline, send).await.ok()
+        } else {
+            Some(send.await)
         }
     });
     if stop.load(Ordering::Relaxed) {
@@ -212,12 +213,12 @@ pub(crate) fn resolve(
     if !page && audio_or_video(&response) {
         return Ok(None);
     }
-    let sniff = !page && !declared_feed(&response);
+    let sniff = !page && !known_feed && !declared_feed(&response);
     let body = Body {
         runtime: &runtime,
         response,
         chunk: Bytes::new(),
-        probe_deadline: sniff.then_some(deadline),
+        probe_deadline: if sniff { probe_deadline } else { None },
     };
     if page {
         const PAGE_LIMIT: u64 = 2 << 20;
@@ -330,6 +331,34 @@ fn parse_page(html: &str, base: &Url) -> Result<Playlist> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn recognized_feed_reads_a_slow_xml_root_with_the_request_timeout() {
+        let server = crate::test_support::Server::new(|request, stream| {
+            if request.starts_with("HEAD /feed.rss ") {
+                crate::test_support::response(stream, 405, "text/plain", b"");
+            } else if request.starts_with("HEAD ") {
+                crate::test_support::response(stream, 200, "application/rss+xml", b"");
+            } else {
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nConnection: close\r\n\r\n<rs").unwrap();
+                std::thread::sleep(Duration::from_millis(2600));
+                let _ = stream.write_all(b"s><channel><title>Show</title><item><enclosure url='/audio'/></item></channel></rss>");
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.request_timeout_secs = 12;
+        for path in ["feed.rss", "from-head"] {
+            let playlist = resolve(
+                &config,
+                &format!("{}/{path}", server.url),
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+            .expect(path);
+            assert_eq!(playlist.tracks[0].url, format!("{}/audio", server.url));
+        }
+    }
 
     #[test]
     fn slow_unclassified_body_releases_probe_before_the_feed_timeout() {
