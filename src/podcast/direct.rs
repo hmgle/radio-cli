@@ -8,7 +8,8 @@ use bytes::{Buf, Bytes};
 use reqwest::{Response, Url};
 use scraper::{Html, Selector};
 use std::{
-    io::{self, BufRead, BufReader, Cursor, Read},
+    cell::Cell,
+    io::{self, BufReader, Read},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -83,17 +84,25 @@ struct Body<'a> {
     response: Response,
     chunk: Bytes,
     probe_deadline: Option<Instant>,
+    feed_recognized: &'a Cell<bool>,
+    probe_bytes_left: usize,
 }
 
 impl Read for Body<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() {
+        let deadline = self.probe_deadline.filter(|_| !self.feed_recognized.get());
+        let capacity = if deadline.is_some() {
+            out.len().min(self.probe_bytes_left)
+        } else {
+            out.len()
+        };
+        if capacity == 0 {
             return Ok(0);
         }
         while self.chunk.is_empty() {
             let chunk = self.runtime.block_on(async {
                 let read = self.response.chunk();
-                match self.probe_deadline {
+                match deadline {
                     Some(deadline) => timeout_at(deadline, read)
                         .await
                         .map_err(|_| io::ErrorKind::TimedOut)?,
@@ -106,7 +115,10 @@ impl Read for Body<'_> {
             };
             self.chunk = chunk;
         }
-        let n = out.len().min(self.chunk.len());
+        let n = capacity.min(self.chunk.len());
+        if deadline.is_some() {
+            self.probe_bytes_left -= n;
+        }
         self.chunk.copy_to_slice(&mut out[..n]);
         Ok(n)
     }
@@ -214,12 +226,17 @@ pub(crate) fn resolve(
     if !page && audio_or_video(&response) {
         return Ok(None);
     }
-    let sniff = probe_deadline.is_some() && !declared_feed(&response);
+    let play = feed::DirectPlay {
+        stop,
+        feed_recognized: Cell::new(head_declares_feed || declared_feed(&response)),
+    };
     let body = Body {
         runtime: &runtime,
         response,
         chunk: Bytes::new(),
-        probe_deadline: if sniff { probe_deadline } else { None },
+        probe_deadline,
+        feed_recognized: &play.feed_recognized,
+        probe_bytes_left: 16 * 1024,
     };
     if page {
         const PAGE_LIMIT: u64 = 2 << 20;
@@ -230,22 +247,14 @@ pub(crate) fn resolve(
         }
         return Ok(Some(parse_page(&html, &base)?));
     }
-    let mut reader = BufReader::new(body.take(feed::PLAY_LIMIT + 1));
-    if !sniff && !may_start_xml(reader.fill_buf()?) {
-        return Ok(None);
+    let reader = BufReader::new(body.take(feed::PLAY_LIMIT + 1));
+    let parsed = feed::parse_reader(reader, &base, Some(&play));
+    if stop.load(Ordering::Relaxed) {
+        return Err(DomainError::new(ErrorCode::Cancelled).into());
     }
-    let prefix = if sniff {
-        let Some(prefix) = feed_prefix(&mut reader).unwrap_or_default() else {
-            return Ok(None);
-        };
-        reader.get_mut().get_mut().probe_deadline = None;
-        prefix
-    } else {
-        Vec::new()
-    };
-    let reader = Read::chain(Cursor::new(prefix), reader);
-    Ok(
-        feed::parse_reader(reader, &base, Some(stop))?.map(|p| Playlist {
+    match parsed {
+        Err(_) if !play.feed_recognized.get() => Ok(None),
+        result => Ok(result?.map(|p| Playlist {
             show: crate::clean_text(&p.feed.title),
             tracks: p
                 .episodes
@@ -255,40 +264,8 @@ pub(crate) fn resolve(
                     url: e.url,
                 })
                 .collect(),
-        }),
-    )
-}
-
-fn may_start_xml(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_none_or(|b| matches!(b, b'<' | 0xef))
-}
-
-// Replay the prolog and root to the feed parser so detection and playback
-// resolution can use the same GET.
-fn feed_prefix(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
-    use quick_xml::events::Event;
-    let mut input = reader.take(16 * 1024);
-    let mut prefix = Vec::new();
-    if !may_start_xml(input.fill_buf()?) {
-        return Ok(None);
+        })),
     }
-    while input.read_until(b'>', &mut prefix)? > 0 {
-        let mut xml = quick_xml::Reader::from_reader(prefix.as_slice());
-        loop {
-            match xml.read_event() {
-                Ok(Event::Start(e) | Event::Empty(e)) => {
-                    return Ok(matches!(e.local_name().as_ref(), "rss" | "feed").then_some(prefix));
-                }
-                Ok(Event::Text(t)) if !t.as_ref().trim().is_empty() => return Ok(None),
-                Ok(Event::Eof) | Err(_) => break,
-                _ => {}
-            }
-        }
-    }
-    Ok(None)
 }
 
 fn parse_page(html: &str, base: &Url) -> Result<Playlist> {
@@ -361,6 +338,72 @@ mod tests {
             .err()
             .expect("declared feed error");
         assert!(err.to_string().contains("403"));
+    }
+
+    #[test]
+    fn incomplete_bodies_fall_back_only_before_feed_recognition() {
+        let server = crate::test_support::Server::new(|request, stream| {
+            if request.starts_with("HEAD ") {
+                crate::test_support::response(stream, 405, "text/plain", b"");
+                return;
+            }
+            if request.starts_with("GET /empty") {
+                crate::test_support::response(stream, 200, "application/octet-stream", b"");
+                return;
+            }
+            let prefix = if request.starts_with("GET /confirmed") {
+                "<rss>"
+            } else {
+                "<rs"
+            };
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 80\r\nConnection: close\r\n\r\n{prefix}").unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let stop = AtomicBool::new(false);
+        for ext in ["xml", "rss", "atom"] {
+            for path in ["empty", "partial"] {
+                let url = format!("{}/{path}.{ext}", server.url);
+                assert!(resolve(&config, &url, &stop).unwrap().is_none(), "{url}");
+            }
+            let url = format!("{}/confirmed.{ext}", server.url);
+            assert!(resolve(&config, &url, &stop).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn feed_suffix_allows_a_root_beyond_the_short_probe_budget() {
+        let xml = format!(
+            "<!--{}--><rss><channel><title>Show</title><item><enclosure url='/episode'/></item></channel></rss>",
+            "x".repeat(20 * 1024)
+        );
+        let server = crate::test_support::Server::new(move |request, stream| {
+            if request.starts_with("HEAD ") {
+                crate::test_support::response(stream, 405, "text/plain", b"");
+            } else {
+                crate::test_support::response(
+                    stream,
+                    200,
+                    "application/octet-stream",
+                    xml.as_bytes(),
+                );
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let stop = AtomicBool::new(false);
+        for (path, is_feed) in [
+            ("stream", false),
+            ("stream.rss", true),
+            ("stream.atom", true),
+        ] {
+            let url = format!("{}/{path}", server.url);
+            assert_eq!(
+                resolve(&config, &url, &stop).unwrap().is_some(),
+                is_feed,
+                "{path}"
+            );
+        }
     }
 
     #[test]

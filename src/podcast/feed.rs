@@ -8,6 +8,7 @@ use reqwest::{
 };
 use scraper::{Html, Selector};
 use std::{
+    cell::Cell,
     error::Error as _,
     io::{self, BufRead, Read},
     sync::{
@@ -314,12 +315,27 @@ pub(crate) fn parse(data: &[u8], base: &Url) -> Result<Preview> {
 
 pub(super) const PLAY_LIMIT: u64 = 32 * 1024 * 1024;
 
+pub(super) struct DirectPlay<'a> {
+    pub stop: &'a AtomicBool,
+    pub feed_recognized: Cell<bool>,
+}
+
 /// A direct play probe can encounter other XML media, such as a DASH manifest.
 pub(super) fn parse_reader(
-    input: impl BufRead,
+    mut input: impl BufRead,
     base: &Url,
-    direct_play: Option<&AtomicBool>,
+    direct_play: Option<&DirectPlay<'_>>,
 ) -> Result<Option<Preview>> {
+    // A raw media stream can run indefinitely without an XML delimiter.
+    if direct_play.is_some()
+        && input
+            .fill_buf()?
+            .iter()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_some_and(|b| !matches!(b, b'<' | 0xef))
+    {
+        return Ok(None);
+    }
     let invalid = || error(crate::t!("podcast_invalid_feed"));
     let mut reader = NsReader::from_reader(input);
     let mut buffer = Vec::new();
@@ -334,7 +350,7 @@ pub(super) fn parse_reader(
     let mut count = 0;
     let mut root = String::new();
     loop {
-        if direct_play.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+        if direct_play.is_some_and(|play| play.stop.load(Ordering::Relaxed)) {
             return Err(DomainError::new(ErrorCode::Cancelled).into());
         }
         buffer.clear();
@@ -357,6 +373,9 @@ pub(super) fn parse_reader(
                         return Err(invalid());
                     }
                     root = name.clone();
+                    if let Some(play) = direct_play {
+                        play.feed_recognized.set(true);
+                    }
                 }
                 if stack.len() >= 64 {
                     return Err(error(crate::t!("podcast_limit")));
@@ -478,6 +497,9 @@ pub(super) fn parse_reader(
             }
             Event::End(_) => finish(&mut stack, &mut f, &mut current, &mut episodes),
             Event::Text(t) => {
+                if direct_play.is_some() && root.is_empty() && !t.as_ref().trim().is_empty() {
+                    return Ok(None);
+                }
                 if let Some(n) = stack.last_mut() {
                     n.text.push_str(t.as_ref());
                 }
