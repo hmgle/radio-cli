@@ -327,15 +327,32 @@ fn direct_play_streams_large_extensionless_feeds_in_source_order() {
 
 #[test]
 fn direct_play_uses_the_configured_timeout_after_recognizing_a_feed() {
-    let server = support::Server::new(|request, stream| {
+    let served = std::sync::Mutex::new(std::collections::HashSet::new());
+    let server = support::Server::new(move |request, stream| {
         if request.starts_with("HEAD ") {
             support::response(stream, 405, "text/plain", b"");
             return;
         }
-        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n<rss>").unwrap();
+        let path = request.split_whitespace().nth(1).unwrap();
+        if !served.lock().unwrap().insert(path.to_owned()) {
+            support::response(stream, 410, "text/plain", b"");
+            return;
+        }
+        let (root, body) = if path == "/slow.xml" {
+            (
+                "<feed xmlns='http://www.w3.org/2005/Atom'>",
+                "<title>Atom</title><entry><link rel='enclosure' href='/episode-eof-atom'/></entry></feed>",
+            )
+        } else {
+            (
+                "<rss>",
+                "<channel><title>Slow feed</title><item><enclosure url='/episode-eof'/></item></channel></rss>",
+            )
+        };
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n{root}").unwrap();
         stream.flush().unwrap();
         thread::sleep(Duration::from_millis(5500));
-        let _ = stream.write_all(b"<channel><title>Slow feed</title><item><enclosure url='/episode-eof'/></item></channel></rss>");
+        let _ = stream.write_all(body.as_bytes());
     });
     let dir = tempfile::tempdir().unwrap();
     let mpv = support::fake_mpv(dir.path());
@@ -345,20 +362,22 @@ fn direct_play_uses_the_configured_timeout_after_recognizing_a_feed() {
         toml::to_string(&serde_json::json!({"mpv":mpv,"request_timeout_secs":12})).unwrap(),
     )
     .unwrap();
-    let output = radio_with(dir.path(), &config)
-        .args(["play", &server.url])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        fs::read_to_string(mpv.with_extension("commands"))
-            .unwrap()
-            .contains("/episode-eof")
-    );
+    for (path, episode) in [("slow", "/episode-eof"), ("slow.xml", "/episode-eof-atom")] {
+        let output = radio_with(dir.path(), &config)
+            .args(["play", &format!("{}/{path}", server.url)])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            fs::read_to_string(mpv.with_extension("commands"))
+                .unwrap()
+                .contains(episode)
+        );
+    }
 }
 
 #[test]

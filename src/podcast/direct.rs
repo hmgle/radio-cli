@@ -181,7 +181,7 @@ pub(crate) fn resolve(
         }
     }
     let probe_deadline =
-        (!explicit && !known_feed).then(|| Instant::now() + PROBE_TIMEOUT.min(request_timeout));
+        (!page && !known_feed).then(|| Instant::now() + PROBE_TIMEOUT.min(request_timeout));
     let result = runtime.block_on(async {
         let send = client.get(url).send();
         if let Some(deadline) = probe_deadline {
@@ -213,7 +213,7 @@ pub(crate) fn resolve(
     if !page && audio_or_video(&response) {
         return Ok(None);
     }
-    let sniff = !page && !known_feed && !declared_feed(&response);
+    let sniff = probe_deadline.is_some() && !declared_feed(&response);
     let body = Body {
         runtime: &runtime,
         response,
@@ -367,18 +367,36 @@ mod tests {
         let server = crate::test_support::Server::new(|request, stream| {
             if request.starts_with("HEAD /feed.rss ") {
                 crate::test_support::response(stream, 405, "text/plain", b"");
-            } else if request.starts_with("HEAD ") {
+            } else if request.starts_with("HEAD /from-head ") {
                 crate::test_support::response(stream, 200, "application/rss+xml", b"");
+            } else if request.starts_with("HEAD ") {
+                crate::test_support::response(stream, 405, "text/plain", b"");
             } else {
-                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nConnection: close\r\n\r\n<rs").unwrap();
+                let (prefix, suffix) = if request.starts_with("GET /feed.xml ") {
+                    (
+                        b"<rss>".as_slice(),
+                        b"<channel><title>Show</title><item><enclosure url='/audio'/></item></channel></rss>".as_slice(),
+                    )
+                } else {
+                    (
+                        b"<rs".as_slice(),
+                        b"s><channel><title>Show</title><item><enclosure url='/audio'/></item></channel></rss>".as_slice(),
+                    )
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                stream.write_all(prefix).unwrap();
                 std::thread::sleep(Duration::from_millis(2600));
-                let _ = stream.write_all(b"s><channel><title>Show</title><item><enclosure url='/audio'/></item></channel></rss>");
+                let _ = stream.write_all(suffix);
             }
         });
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::test_support::config(dir.path());
         config.settings.request_timeout_secs = 12;
-        for path in ["feed.rss", "from-head"] {
+        for path in ["feed.rss", "from-head", "feed.xml"] {
             let playlist = resolve(
                 &config,
                 &format!("{}/{path}", server.url),
@@ -406,14 +424,20 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::test_support::config(dir.path());
-        config.settings.request_timeout_secs = 12;
-        let started = Instant::now();
-        assert!(
-            resolve(&config, &server.url, &AtomicBool::new(false))
+        config.settings.request_timeout_secs = 6;
+        for path in ["stream", "stream.xml"] {
+            let started = Instant::now();
+            assert!(
+                resolve(
+                    &config,
+                    &format!("{}/{path}", server.url),
+                    &AtomicBool::new(false),
+                )
                 .unwrap()
                 .is_none()
-        );
-        assert!(started.elapsed() < Duration::from_secs(5));
+            );
+            assert!(started.elapsed() < Duration::from_secs(5), "{path}");
+        }
     }
 
     #[test]
