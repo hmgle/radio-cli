@@ -181,9 +181,7 @@ impl PlaybackController {
             vec![input],
             SourceKind::Episode,
         )?;
-        self.show_settings = settings;
-        session.status.skip_back = self.show_settings.skip_back.unwrap_or(15);
-        session.status.skip_forward = self.show_settings.skip_forward.unwrap_or(15);
+        self.apply_show_settings(session, settings);
         session.status.podcast_auto_next = session.podcast_auto_next;
         self.resume_pending = e.position_ms > 0;
         session.status.episode = Some(e.clone());
@@ -192,6 +190,16 @@ impl PlaybackController {
         self.auto_next = session.podcast_auto_next;
         Ok(())
     }
+    fn apply_show_settings(
+        &mut self,
+        session: &mut Session,
+        settings: crate::podcast::ShowSettings,
+    ) {
+        session.status.skip_back = settings.skip_back.unwrap_or(15);
+        session.status.skip_forward = settings.skip_forward.unwrap_or(15);
+        self.show_settings = settings;
+    }
+
     pub(super) fn save_episode(&mut self, session: &mut Session, completed: bool) -> Result<()> {
         if let Some(e) = self.episode.as_mut() {
             e.completed |= completed;
@@ -292,6 +300,7 @@ impl PlaybackController {
             SourceKind::DirectPodcast,
         )?;
         self.direct_episode = Some((playlist, index));
+        self.apply_show_settings(session, Default::default());
         Ok(())
     }
 

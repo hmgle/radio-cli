@@ -1249,6 +1249,63 @@ mod tests {
     }
 
     #[test]
+    fn direct_episode_seek_steps_reset_after_subscribed_playback() {
+        use crate::podcast::{
+            Episode, Feed, Preview,
+            direct::{Playlist, Track},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = crate::test_support::fake_mpv(dir.path())
+            .to_string_lossy()
+            .into_owned();
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        let preview = Preview {
+            feed: Feed {
+                url: "https://example.test/feed".into(),
+                ..Default::default()
+            },
+            episodes: vec![Episode {
+                url: "https://example.test/subscribed.mp3".into(),
+                ..Default::default()
+            }],
+        };
+        let feed = engine
+            .store()
+            .podcast_subscribe(&preview, &preview.feed.url)
+            .unwrap();
+        engine
+            .store()
+            .podcast_set_setting(&feed.id, "skip_back", "5")
+            .unwrap();
+        engine
+            .store()
+            .podcast_set_setting(&feed.id, "skip_forward", "30")
+            .unwrap();
+        let episode = engine.store().podcast_episodes(&feed.id).unwrap().remove(0);
+        let playlist = Arc::new(Playlist {
+            show: "Direct".into(),
+            tracks: vec![Track {
+                title: "Episode".into(),
+                url: "https://example.test/direct.mp3".into(),
+            }],
+        });
+        for _ in 0..2 {
+            engine.play_episode(&episode.id, false, None).unwrap();
+            assert_eq!(
+                (engine.status().skip_back, engine.status().skip_forward),
+                (5, 30)
+            );
+            engine.play_direct_episode(playlist.clone(), 0).unwrap();
+            assert_eq!(
+                (engine.status().skip_back, engine.status().skip_forward),
+                (15, 15)
+            );
+        }
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
     fn queue_completion_refreshes_candidates_after_concurrent_edits() {
         use crate::podcast::{Episode, Feed, Preview, QueueAction};
         for edit in ["clear", "remove", "move", "readd"] {
