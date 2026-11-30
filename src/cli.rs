@@ -39,9 +39,6 @@ pub struct Cli {
     /// Emit one versioned success/error envelope (legacy --json is unchanged).
     #[arg(long, global = true, conflicts_with = "json")]
     pub json_v2: bool,
-    /// Open the TUI and play an HTTP(S) stream, podcast feed, or episode.
-    #[arg(value_name = "URL", value_parser = playback_url)]
-    pub url: Option<String>,
     #[command(subcommand)]
     pub command: Option<Action>,
 }
@@ -54,7 +51,18 @@ fn playback_url(value: &str) -> Result<String, String> {
 
 impl Cli {
     pub fn try_parse_localized() -> Result<Self, clap::Error> {
-        let args: Vec<_> = std::env::args_os().collect();
+        let mut args: Vec<_> = std::env::args_os().collect();
+        // Global flags also work after "tui". Let Clap find their values
+        // (including URL-valued --api-url) before recognizing the shorthand.
+        if let Ok(matches) = Self::command()
+            .allow_external_subcommands(true)
+            .try_get_matches_from(&args)
+            && matches
+                .subcommand_name()
+                .is_some_and(|name| playback_url(name).is_ok())
+        {
+            args.insert(1, "tui".into());
+        }
         let preview = Self::command()
             .disable_help_flag(true)
             .arg(
@@ -385,15 +393,6 @@ thread_local! {
 
 fn run_inner(mut cli: Cli) -> Result<()> {
     cli.json |= cli.json_v2;
-    if let Some(url) = cli.url.take() {
-        if cli.command.is_some() {
-            bail!(
-                crate::error::DomainError::new(crate::error::ErrorCode::UsageError)
-                    .with("detail", crate::t!("cli_url_with_command"))
-            );
-        }
-        cli.command = Some(Action::Tui { url: Some(url) });
-    }
     let preview_config = Config::load(cli.config.as_deref(), cli.data_dir.as_deref(), None).ok();
     crate::messages::preview(
         cli.lang.as_deref(),
