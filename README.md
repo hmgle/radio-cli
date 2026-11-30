@@ -248,7 +248,7 @@ Playback, recording, and diagnostics:
 
 | Command | Purpose |
 | --- | --- |
-| `radio play <UUID\|URL>` | Play a saved station or audition an HTTP(S) stream |
+| `radio play <UUID\|URL>` | Play a station, HTTP(S) stream, podcast feed, or Xiaoyuzhou episode |
 | `radio record <UUID> [--duration D] [--output-dir DIR]` | Record a saved station until stopped or the duration expires |
 | `radio recordings list [PAGE]` | List recording records |
 | `radio recordings recover` | Retry pending finalization of interrupted recordings |
@@ -274,6 +274,10 @@ radio search jazz --country FR --min-bitrate 128
 radio search 新闻 --language chinese
 radio random --country CN
 radio play https://example.com/live.mp3
+# Play up to 300 audio episodes in feed order, without subscribing
+radio play https://feeds.simplecast.com/54nAGcIl
+# Play just the episode from its Xiaoyuzhou share link
+radio play 'https://www.xiaoyuzhoufm.com/episode/<episode-id>'
 radio station add "My Station" https://example.com/live \
   --backup-url https://example.com/backup
 radio record <UUID> --duration 30m --output-dir ./recordings

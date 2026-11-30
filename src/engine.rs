@@ -350,6 +350,7 @@ impl Engine {
                 confirmed: false,
                 session_started: false,
                 source_kind: playback::SourceKind::Catalog,
+                direct_tracks: Default::default(),
                 local_recording_id: None,
                 reconnect_attempts: 0,
                 reconnect_due: None,
@@ -414,6 +415,14 @@ impl Engine {
         self.session
             .save_preference("podcast_auto_next", if on { "on" } else { "off" })
     }
+    pub(crate) fn play_direct_tracks(
+        &mut self,
+        tracks: Vec<crate::podcast::direct::Track>,
+    ) -> Result<()> {
+        self.playback
+            .play_direct_tracks(&mut self.session, &mut self.recording, tracks.into_iter())
+    }
+
     pub fn play(&mut self, uuid: &str) -> Result<()> {
         let result = self
             .playback

@@ -194,8 +194,7 @@ pub enum Action {
         uuid: String,
     },
     Play {
-        /// Station UUID or an HTTP(S) stream URL to audition without saving.
-        #[arg(value_name = "UUID|URL")]
+        #[arg(value_name = "UUID|URL", help = crate::t!("cli_play_target"))]
         uuid: String,
     },
     Random(Search),
@@ -381,6 +380,7 @@ fn run_inner(mut cli: Cli) -> Result<()> {
             .and_then(|c| c.settings.language.as_deref()),
     );
     if let Some(Action::Completions { shell }) = cli.command.as_ref() {
+        crate::messages::preview(Some("en"), None);
         let mut bytes = Vec::new();
         clap_complete::generate(*shell, &mut Cli::command(), "radio", &mut bytes);
         return emit_generated(bytes, cli.json);
@@ -689,7 +689,30 @@ fn run_inner(mut cli: Cli) -> Result<()> {
         Action::Play { uuid } => {
             drop(store);
             let mut engine = Engine::new(config, stop.clone())?;
-            engine.play(&uuid)?;
+            if uuid::Uuid::parse_str(&uuid).is_ok() {
+                engine.play(&uuid)?;
+            } else {
+                crate::config::validate_url(&uuid)?;
+                let config = engine.config().clone();
+                let target = uuid.clone();
+                let resolve =
+                    crate::process::Background::start("radio-resolve-url", move |cancel| {
+                        crate::podcast::direct::resolve(&config, &target, &cancel)
+                    })?;
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    if let Some(result) = resolve.poll() {
+                        match result? {
+                            Some(tracks) => engine.play_direct_tracks(tracks)?,
+                            None => engine.play(&uuid)?,
+                        }
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
             playback_loop(&mut engine, &stop)?;
         }
         Action::Random(search) => {

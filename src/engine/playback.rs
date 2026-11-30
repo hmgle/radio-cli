@@ -1,14 +1,17 @@
 use super::*;
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SourceKind {
     Catalog,
     Ephemeral,
+    DirectPodcast,
     Local,
     Episode,
 }
 
 pub(super) struct PlaybackController {
+    pub(super) direct_tracks: std::vec::IntoIter<crate::podcast::direct::Track>,
     pub(super) sleep_deadline: Option<Instant>,
     pub(super) sleep_end: bool,
     pub(super) show_settings: crate::podcast::ShowSettings,
@@ -259,6 +262,33 @@ impl PlaybackController {
         )
     }
 
+    pub(super) fn play_direct_tracks(
+        &mut self,
+        session: &mut Session,
+        recording: &mut RecordingController,
+        mut tracks: std::vec::IntoIter<crate::podcast::direct::Track>,
+    ) -> Result<()> {
+        let track = tracks
+            .next()
+            .context(DomainError::new(ErrorCode::NoStream))?;
+        let station = Station {
+            name: crate::clean_text(&track.title),
+            url: track.url.clone(),
+            custom: true,
+            active: true,
+            ..Default::default()
+        };
+        self.play_source(
+            session,
+            recording,
+            station,
+            vec![track.url],
+            SourceKind::DirectPodcast,
+        )?;
+        self.direct_tracks = tracks;
+        Ok(())
+    }
+
     /// TUI-only opt-in restoration; CLI media commands remain explicit.
     pub(super) fn resume_last_station(
         &mut self,
@@ -351,6 +381,7 @@ impl PlaybackController {
         self.confirmed = false;
         self.session_started = false;
         self.source_kind = source_kind;
+        self.direct_tracks = Default::default();
         self.local_recording_id = None;
         self.reconnect_attempts = 0;
         self.reconnect_window.clear();
@@ -788,6 +819,21 @@ impl PlaybackController {
                                 }
                             }
                             Event::End(reason) if reason == "redirect" => {}
+                            Event::End(reason)
+                                if self.source_kind == SourceKind::DirectPodcast
+                                    && reason == "eof" =>
+                            {
+                                if self.direct_tracks.len() > 0
+                                    && !session.stop.load(Ordering::Relaxed)
+                                {
+                                    let tracks = std::mem::take(&mut self.direct_tracks);
+                                    self.play_direct_tracks(session, recording, tracks)?;
+                                } else {
+                                    self.stop_playback(session, recording)?;
+                                    session.status.message = crate::t!("podcast_finished").into();
+                                }
+                                break;
+                            }
                             Event::End(reason)
                                 if self.source_kind == SourceKind::Episode && reason == "eof" =>
                             {

@@ -5,6 +5,7 @@ mod extras;
 mod library;
 pub use extras::{Bookmark, Chapter, ShowSettings};
 pub use library::LibraryQuery;
+pub(crate) mod direct;
 mod download;
 mod download_files;
 mod feed;

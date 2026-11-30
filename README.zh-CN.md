@@ -218,7 +218,7 @@ radio podcast play EPISODE_ID
 
 | 命令 | 用途 |
 | --- | --- |
-| `radio play <UUID\|URL>` | 播放已保存电台，或试听 HTTP(S) 流 |
+| `radio play <UUID\|URL>` | 播放电台、HTTP(S) 流、播客订阅源或小宇宙单集 |
 | `radio record <UUID> [--duration D] [--output-dir DIR]` | 录制已保存电台，直到停止或达到时长 |
 | `radio recordings list [PAGE]` | 列出录音记录 |
 | `radio recordings recover` | 重试中断录音的待收尾发布 |
@@ -244,6 +244,10 @@ radio search jazz --country FR --min-bitrate 128
 radio search 新闻 --language chinese
 radio random --country CN
 radio play https://example.com/live.mp3
+# 按订阅源顺序播放最多 300 期有音频的节目，无需订阅
+radio play https://feeds.simplecast.com/54nAGcIl
+# 用小宇宙分享链接播放指定单集
+radio play 'https://www.xiaoyuzhoufm.com/episode/<episode-id>'
 radio station add "我的电台" https://example.com/live \
   --backup-url https://example.com/backup
 radio record <UUID> --duration 30m --output-dir ./recordings

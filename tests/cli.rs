@@ -269,6 +269,63 @@ fn cli_roundtrip_and_invalid_inputs() {
 }
 
 #[test]
+fn direct_play_streams_large_extensionless_feeds_in_source_order() {
+    let mut feed = "<rss><channel><title>Show</title><!--".to_owned();
+    feed.push_str(&" ".repeat(10 * 1024 * 1024));
+    feed.push_str(
+        "--><item><title>No enclosure</title></item>\
+        <item><title>First</title><enclosure url='live-eof-a'/></item>\
+        <item><title>Second</title><enclosure url='live-eof-b'/></item></channel></rss>",
+    );
+    let server = support::Server::new(move |request, stream| {
+        if request.starts_with("HEAD /feed ") {
+            support::response(stream, 200, "Application/XML; charset=UTF-8", b"");
+        } else if request.starts_with("GET /feed ") {
+            support::response(stream, 200, "application/xml", feed.as_bytes());
+        } else {
+            support::response(stream, 405, "text/plain", b"");
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mpv = support::fake_mpv(dir.path());
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        toml::to_string(&serde_json::json!({"mpv": mpv})).unwrap(),
+    )
+    .unwrap();
+    let output = radio_with(dir.path(), &config)
+        .args(["play", &format!("{}/feed", server.url)])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let commands = fs::read_to_string(mpv.with_extension("commands")).unwrap();
+    let loads: Vec<_> = commands
+        .lines()
+        .filter(|l| l.contains("loadfile"))
+        .collect();
+    assert_eq!(loads.len(), 2);
+    assert!(loads[0].contains("/live-eof-a"));
+    assert!(loads[1].contains("/live-eof-b"));
+
+    let output = radio_with(dir.path(), &config)
+        .args(["play", &format!("{}/fail-live", server.url)])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        fs::read_to_string(mpv.with_extension("commands"))
+            .unwrap()
+            .lines()
+            .any(|line| line.contains("loadfile") && line.contains("/fail-live"))
+    );
+}
+
+#[test]
 fn direct_play_rejects_invalid_urls_with_the_domain_error() {
     let dir = tempfile::tempdir().unwrap();
     let output = radio(dir.path())

@@ -9,7 +9,7 @@ use reqwest::{
 use scraper::{Html, Selector};
 use std::{
     error::Error as _,
-    io::{self, Read},
+    io::{self, BufRead, Read},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -306,8 +306,20 @@ pub(crate) fn parse(data: &[u8], base: &Url) -> Result<Preview> {
     if data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]) {
         return Err(error(crate::t!("podcast_invalid_feed")));
     }
+    parse_reader(data, base, None)?.ok_or_else(|| error(crate::t!("podcast_invalid_feed")))
+}
+
+pub(super) const PLAY_LIMIT: u64 = 32 * 1024 * 1024;
+
+/// A direct play probe can encounter other XML media, such as a DASH manifest.
+pub(super) fn parse_reader(
+    input: impl BufRead,
+    base: &Url,
+    direct_play: Option<&AtomicBool>,
+) -> Result<Option<Preview>> {
     let invalid = || error(crate::t!("podcast_invalid_feed"));
-    let mut reader = NsReader::from_reader(data);
+    let mut reader = NsReader::from_reader(input);
+    let mut buffer = Vec::new();
     reader.config_mut().check_end_names = true;
     let mut stack: Vec<Node> = vec![];
     let mut f = Feed {
@@ -319,12 +331,25 @@ pub(crate) fn parse(data: &[u8], base: &Url) -> Result<Preview> {
     let mut count = 0;
     let mut root = String::new();
     loop {
-        match reader.read_event().map_err(|_| invalid())? {
+        if direct_play.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return Err(DomainError::new(ErrorCode::Cancelled).into());
+        }
+        buffer.clear();
+        let event = reader.read_event_into(&mut buffer).map_err(|_| invalid())?;
+        if direct_play.is_some() && reader.buffer_position() > PLAY_LIMIT {
+            return Err(error(crate::t!("podcast_limit")));
+        }
+        let empty = matches!(event, Event::Empty(_));
+        match event {
             Event::Start(e) | Event::Empty(e) => {
-                let empty =
-                    data.get(reader.buffer_position().saturating_sub(2) as usize) == Some(&b'/');
                 let name = e.local_name().as_ref().to_owned();
                 if stack.is_empty() {
+                    if direct_play.is_some()
+                        && root.is_empty()
+                        && !matches!(name.as_str(), "rss" | "feed")
+                    {
+                        return Ok(None);
+                    }
                     if !root.is_empty() || !matches!(name.as_str(), "rss" | "feed") {
                         return Err(invalid());
                     }
@@ -472,11 +497,14 @@ pub(crate) fn parse(data: &[u8], base: &Url) -> Result<Preview> {
             Event::Eof => break,
             _ => {}
         }
+        if direct_play.is_some() && episodes.len() == 300 {
+            return Ok(Some(Preview { feed: f, episodes }));
+        }
     }
     if !stack.is_empty() || root.is_empty() || f.title.is_empty() || episodes.is_empty() {
         return Err(invalid());
     }
-    Ok(Preview { feed: f, episodes })
+    Ok(Some(Preview { feed: f, episodes }))
 }
 fn finish(
     stack: &mut Vec<Node>,
