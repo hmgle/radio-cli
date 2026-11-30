@@ -954,6 +954,28 @@ impl App {
                 Err(error) => self.message = crate::clean_text(error),
             }
         }
+        if let Some((request, _)) = &self.pending_jump
+            && let Some(located) = &view.located
+            && *request == located.request
+        {
+            let (_, uuid) = self.pending_jump.take().unwrap();
+            match &located.filter {
+                Ok(filter) => {
+                    self.show_station_page();
+                    self.filter = filter.clone();
+                    self.jump_selection = Some((uuid.clone(), view.rows_revision));
+                    self.selected_id = Some(uuid);
+                    self.list = ListState::default().with_selected(Some(0));
+                    self.rows_revision = u64::MAX;
+                    self.inspect_info = false;
+                    self.details_scroll = 0;
+                    self.search_due = Some(Instant::now());
+                    self.message = crate::t!("jump_loading").into();
+                }
+                Err(error) => self.message = crate::clean_text(error),
+            }
+        }
+
         if self.showing_opened_feed {
             let len = self.length(view);
             self.list
@@ -993,9 +1015,11 @@ impl App {
             }
             return;
         }
-        if view.page.as_ref().is_some_and(|p| {
-            p.requested == self.filter && p.phase == super::worker::PagePhase::Ready
-        }) && self.filter != view.filter
+        if self.jump_selection.is_none()
+            && view.page.as_ref().is_some_and(|p| {
+                p.requested == self.filter && p.phase == super::worker::PagePhase::Ready
+            })
+            && self.filter != view.filter
         {
             self.filter = view.filter.clone();
             self.reset_selection();
@@ -1008,28 +1032,6 @@ impl App {
                 matching_facets(&view.facets[*selected], &self.facet_prefix, *selected == 0)
                     .iter()
                     .position(|facet| facet.value == values[*selected]);
-        }
-
-        if let Some((request, _)) = &self.pending_jump
-            && let Some(located) = &view.located
-            && *request == located.request
-        {
-            let (_, uuid) = self.pending_jump.take().unwrap();
-            match &located.filter {
-                Ok(filter) => {
-                    self.source = Source::Stations;
-                    self.filter = filter.clone();
-                    self.jump_selection = Some((uuid.clone(), view.rows_revision));
-                    self.selected_id = Some(uuid);
-                    self.list = ListState::default().with_selected(Some(0));
-                    self.rows_revision = u64::MAX;
-                    self.inspect_info = false;
-                    self.details_scroll = 0;
-                    self.search_due = Some(Instant::now());
-                    self.message = crate::t!("jump_loading").into();
-                }
-                Err(error) => self.message = crate::clean_text(error),
-            }
         }
 
         if let Some((_, revision)) = &self.jump_selection {
@@ -2455,6 +2457,19 @@ impl App {
             self.message = crate::t!("jump_loading").into();
         }
     }
+    fn show_station_page(&mut self) {
+        self.source = Source::Stations;
+        self.awaiting_opened_feed = false;
+        self.showing_opened_feed = false;
+        self.podcast_request = None;
+        self.podcast_feed = None;
+        self.podcast_collection = None;
+        self.podcast_directory = None;
+        self.pending_podcast_jump = None;
+        self.restore_selection = None;
+        self.search_due = None;
+    }
+
     fn jump_to_playing(&mut self, view: &View, sender: &CommandSender) {
         if let Some(index) = view.opened_index {
             if !self.showing_opened_feed && self.playback_origin.is_none() {
@@ -2478,6 +2493,10 @@ impl App {
             self.message = crate::t!("jump_not_playing").into();
             return;
         };
+        if self.source.is_podcast() && self.playback_origin.is_none() {
+            self.playback_origin = Some((self.browsing_origin(view), self.focus));
+        }
+        self.pending_podcast_jump = None;
         self.pending_jump = None;
         self.jump_selection = None;
         self.focus = Focus::List;
@@ -2489,6 +2508,9 @@ impl App {
                 .iter()
                 .position(|row| row.stationuuid == station.stationuuid)
         {
+            if self.source.is_podcast() {
+                self.show_station_page();
+            }
             self.list.select(Some(index));
             self.selected_id = Some(station.stationuuid.clone());
             self.message = located_notice(view);

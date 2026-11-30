@@ -6451,6 +6451,51 @@ fn facets_query_only_the_latest_field_and_bound_results() {
 }
 
 #[test]
+fn jump_from_an_opened_feed_selects_the_station_in_cached_and_fetched_pages() {
+    for cached in [true, false] {
+        let mut data = view();
+        let playing = data.status.station.clone().unwrap();
+        let mut app = App::default();
+        app.source = Source::Podcasts;
+        app.showing_opened_feed = true;
+        app.filter = data.filter.clone();
+        if cached {
+            Arc::make_mut(&mut data.rows).push(playing.clone());
+        }
+        let (tx, rx) = command::channel(4);
+        for _ in 0..2 {
+            app.key(key(KeyCode::Char('\'')), &data, &tx);
+        }
+        if !cached {
+            let Command::LocatePlaying { request, .. } = rx.try_recv().unwrap() else {
+                panic!("expected station lookup")
+            };
+            assert!(app.showing_opened_feed);
+            data.located = Some(worker::LocatedStation {
+                request,
+                filter: Ok(app.filter.clone()),
+            });
+            app.reconcile(&data);
+            app.flush_search(&tx);
+            assert!(matches!(rx.try_recv(), Ok(Command::Search(_))));
+            Arc::make_mut(&mut data.rows).push(playing.clone());
+            data.rows_revision += 1;
+        }
+        app.reconcile(&data);
+        assert_eq!(app.source, Source::Stations);
+        assert!(!app.showing_opened_feed);
+        assert_eq!(
+            app.selected(&data).unwrap().stationuuid,
+            playing.stationuuid
+        );
+        assert_ne!(app.message, crate::t!("jump_loading"));
+        app.key(key(KeyCode::Esc), &data, &tx);
+        assert!(app.showing_opened_feed);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
 fn jump_shortcut_selects_the_playing_row_without_replaying() {
     let mut data = view();
     Arc::make_mut(&mut data.rows).push(data.status.station.clone().unwrap());
