@@ -12,19 +12,22 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone)]
-pub(crate) struct Track {
+pub(crate) struct Playlist {
     pub show: String,
+    pub tracks: Vec<Track>,
+}
+
+pub(crate) struct Track {
     pub title: String,
     pub url: String,
 }
 
-impl Track {
-    pub fn display_title(&self) -> String {
+impl Playlist {
+    pub fn display_title(&self, track: &Track) -> String {
         if self.show.is_empty() {
-            self.title.clone()
+            track.title.clone()
         } else {
-            format!("{} — {}", self.show, self.title)
+            format!("{} — {}", self.show, track.title)
         }
     }
 }
@@ -44,7 +47,7 @@ pub(crate) fn resolve(
     config: &Config,
     target: &str,
     stop: &AtomicBool,
-) -> Result<Option<Vec<Track>>> {
+) -> Result<Option<Playlist>> {
     let Ok(url) = feed::url(target, None) else {
         return Ok(None);
     };
@@ -110,7 +113,7 @@ pub(crate) fn resolve(
         if html.len() as u64 > PAGE_LIMIT {
             return Err(error(crate::t!("podcast_limit")));
         }
-        return Ok(Some(vec![parse_page(&html, &base)?]));
+        return Ok(Some(parse_page(&html, &base)?));
     }
     let mime = response
         .headers()
@@ -127,16 +130,19 @@ pub(crate) fn resolve(
         return Ok(None);
     };
     let reader = Cursor::new(prefix).chain(reader);
-    Ok(feed::parse_reader(reader, &base, Some(stop))?.map(|p| {
-        p.episodes
-            .into_iter()
-            .map(|e| Track {
-                show: p.feed.title.clone(),
-                title: e.title,
-                url: e.url,
-            })
-            .collect()
-    }))
+    Ok(
+        feed::parse_reader(reader, &base, Some(stop))?.map(|p| Playlist {
+            show: crate::clean_text(&p.feed.title),
+            tracks: p
+                .episodes
+                .into_iter()
+                .map(|e| Track {
+                    title: crate::clean_text(&e.title),
+                    url: e.url,
+                })
+                .collect(),
+        }),
+    )
 }
 
 // Inspect only the prolog and root. Replay these bytes to the feed parser so a
@@ -169,7 +175,7 @@ fn feed_prefix(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
-fn parse_page(html: &str, base: &Url) -> Result<Track> {
+fn parse_page(html: &str, base: &Url) -> Result<Playlist> {
     let doc = Html::parse_document(html);
     let meta = |selector| {
         doc.select(&Selector::parse(selector).unwrap())
@@ -202,10 +208,12 @@ fn parse_page(html: &str, base: &Url) -> Result<Track> {
         .pointer("/partOfSeries/name")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    Ok(Track {
-        show: show.to_owned(),
-        title: title.to_owned(),
-        url: url.into(),
+    Ok(Playlist {
+        show: crate::clean_text(show),
+        tracks: vec![Track {
+            title: crate::clean_text(title),
+            url: url.into(),
+        }],
     })
 }
 
@@ -223,14 +231,14 @@ mod tests {
         assert!(!episode_page(&page.join("/episode/").unwrap()));
         let schema = r#"<script name="schema:podcast-show">{"name":"Title","associatedMedia":{"contentUrl":"/track"},"partOfSeries":{"name":"Show"}}</script>"#;
         let track = parse_page(schema, &page).unwrap();
-        assert_eq!(track.display_title(), "Show — Title");
-        assert_eq!(track.url, "https://www.xiaoyuzhoufm.com/track");
+        assert_eq!(track.display_title(&track.tracks[0]), "Show — Title");
+        assert_eq!(track.tracks[0].url, "https://www.xiaoyuzhoufm.com/track");
         let html = format!(
             "{schema}<meta property='og:audio' content='https://audio.test/one?a=b&amp;c=d'><meta property='og:title' content='OG'>"
         );
         let track = parse_page(&html, &page).unwrap();
-        assert_eq!(track.url, "https://audio.test/one?a=b&c=d");
-        assert_eq!(track.display_title(), "Show — OG");
+        assert_eq!(track.tracks[0].url, "https://audio.test/one?a=b&c=d");
+        assert_eq!(track.display_title(&track.tracks[0]), "Show — OG");
         assert!(parse_page("<meta property='og:audio' content='file:///bad'>", &page).is_err());
     }
 }

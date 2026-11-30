@@ -14,17 +14,18 @@ pub(super) struct Snapshot {
 pub(super) struct OpenedFeed {
     pub title: String,
     pub items: Vec<Item>,
-    pub tracks: Vec<crate::podcast::direct::Track>,
+    pub playlist: std::sync::Arc<crate::podcast::direct::Playlist>,
 }
 
 impl OpenedFeed {
-    pub fn new(tracks: Vec<crate::podcast::direct::Track>) -> Self {
-        let title = tracks
-            .first()
-            .map(|t| crate::clean_text(&t.show))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| crate::t!("podcast_source").into());
-        let items = tracks
+    pub fn new(playlist: std::sync::Arc<crate::podcast::direct::Playlist>) -> Self {
+        let title = if playlist.show.is_empty() {
+            crate::t!("podcast_source").into()
+        } else {
+            playlist.show.clone()
+        };
+        let items = playlist
+            .tracks
             .iter()
             .enumerate()
             .map(|(index, t)| Item {
@@ -38,7 +39,7 @@ impl OpenedFeed {
         Self {
             title,
             items,
-            tracks,
+            playlist,
         }
     }
 }

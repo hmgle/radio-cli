@@ -350,9 +350,8 @@ impl Engine {
                 confirmed: false,
                 session_started: false,
                 source_kind: playback::SourceKind::Catalog,
-                direct_tracks: Default::default(),
+                direct_episode: None,
                 resolving_url: None,
-                opened_podcast: None,
                 local_recording_id: None,
                 reconnect_attempts: 0,
                 reconnect_due: None,
@@ -430,16 +429,17 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn take_opened_podcast(&mut self) -> Option<Vec<crate::podcast::direct::Track>> {
-        self.playback.opened_podcast.take()
+    pub(crate) fn direct_episode(&self) -> Option<&(Arc<crate::podcast::direct::Playlist>, usize)> {
+        self.playback.direct_episode.as_ref()
     }
 
-    pub(crate) fn play_direct_tracks(
+    pub(crate) fn play_direct_episode(
         &mut self,
-        tracks: Vec<crate::podcast::direct::Track>,
+        playlist: Arc<crate::podcast::direct::Playlist>,
+        index: usize,
     ) -> Result<()> {
         self.playback
-            .play_direct_tracks(&mut self.session, &mut self.recording, tracks.into_iter())
+            .play_direct_episode(&mut self.session, &mut self.recording, playlist, index)
     }
 
     pub fn play(&mut self, uuid: &str) -> Result<()> {

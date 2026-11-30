@@ -8791,6 +8791,54 @@ fn podcast_feed_escape_preserves_subtitles_without_a_playback_jump() {
 }
 
 #[test]
+fn opened_episode_locators_restore_the_absolute_feed_index() {
+    use crate::podcast::direct::{Playlist, Track};
+    let mut data = view();
+    let mut app = App::default();
+    let (sender, receiver) = command::channel(8);
+    data.opened_feed = Some(Arc::new(super::podcast::OpenedFeed::new(Arc::new(
+        Playlist {
+            show: "Show".into(),
+            tracks: ["First", "Second"]
+                .map(|title| Track {
+                    title: title.into(),
+                    url: "https://media.test/shared".into(),
+                })
+                .into(),
+        },
+    ))));
+    data.opened_index = Some(1);
+    for command_line in [false, true] {
+        if command_line {
+            app.mode = Mode::Command;
+            app.editor.begin("podcast current");
+            app.key(key(KeyCode::Enter), &data, &sender);
+        } else {
+            for _ in 0..2 {
+                app.key(key(KeyCode::Char('\'')), &data, &sender);
+            }
+        }
+        assert!(app.showing_opened_feed);
+        assert_eq!(app.list.selected(), Some(1));
+        assert!(receiver.try_recv().is_err());
+        app.key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::ALT),
+            &data,
+            &sender,
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::Podcast(crate::podcast::Action::Relative {
+                seconds: 15.0
+            }))
+        ));
+        app.key(key(KeyCode::Esc), &data, &sender);
+        assert!(!app.showing_opened_feed);
+        for _ in receiver.try_iter() {}
+    }
+}
+
+#[test]
 fn podcast_jump_restores_browsing_without_playback_commands() {
     let (mut app, mut data) = podcast_action_view();
     data.status.episode.as_mut().unwrap().feed_id = "playing-feed".into();

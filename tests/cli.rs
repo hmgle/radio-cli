@@ -274,8 +274,8 @@ fn direct_play_streams_large_extensionless_feeds_in_source_order() {
     feed.push_str(&" ".repeat(10 * 1024 * 1024));
     feed.push_str(
         "--><item><title>No enclosure</title></item>\
-        <item><title>First</title><enclosure url='live-eof-a'/></item>\
-        <item><title>Second</title><enclosure url='live-eof-b'/></item></channel></rss>",
+        <item><title>First</title><enclosure url='episode-eof-a'/></item>\
+        <item><title>Second</title><enclosure url='episode-eof-b'/></item></channel></rss>",
     );
     let server = support::Server::new(move |request, stream| {
         if request.starts_with("GET /feed ") {
@@ -309,8 +309,8 @@ fn direct_play_streams_large_extensionless_feeds_in_source_order() {
         .filter(|l| l.contains("loadfile"))
         .collect();
     assert_eq!(loads.len(), 2);
-    assert!(loads[0].contains("/live-eof-a"));
-    assert!(loads[1].contains("/live-eof-b"));
+    assert!(loads[0].contains("/episode-eof-a"));
+    assert!(loads[1].contains("/episode-eof-b"));
 
     let output = radio_with(dir.path(), &config)
         .args(["play", &format!("{}/fail.wav.xml", server.url)])
@@ -881,6 +881,30 @@ fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
             for sequence in output.split("\x1b[").skip(1) {
                 let end = sequence.bytes().find(|b| (0x40..=0x7e).contains(b));
                 assert_ne!(end, Some(b'm'), "NO_COLOR emitted SGR: {output}");
+            }
+            // Wait for mpv's file-loaded event before submitting a seek.
+            while fs::read_to_string(mpv.with_extension("commands"))
+                .unwrap_or_default()
+                .split("/second.mp3")
+                .nth(1)
+                .is_none_or(|log| !log.contains("\"pause\",false"))
+            {
+                assert!(Instant::now() < deadline, "second episode did not start");
+                thread::sleep(Duration::from_millis(20));
+            }
+            master.write_all(b":podcast seek 0:07\r\x1b[1;3C").unwrap();
+            loop {
+                let log = fs::read_to_string(mpv.with_extension("commands")).unwrap();
+                if log.contains("\"seek\",7.0,\"absolute+exact\"")
+                    && log.contains("\"seek\",15.0,\"relative+exact\"")
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "missing direct episode seek: {log}"
+                );
+                thread::sleep(Duration::from_millis(20));
             }
         }
         // Exercise resize handling before leaving.

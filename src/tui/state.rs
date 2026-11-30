@@ -905,19 +905,28 @@ impl App {
             view.page_ready(&self.filter)
         }
     }
+    fn show_opened_episode(&mut self, index: usize) {
+        self.awaiting_opened_feed = false;
+        self.showing_opened_feed = true;
+        self.source = Source::Podcasts;
+        self.focus = Focus::List;
+        self.filter = Filter::default();
+        self.podcast_request = None;
+        self.podcast_feed = None;
+        self.podcast_collection = None;
+        self.podcast_directory = None;
+        self.search_due = None;
+        self.pending_podcast_jump = None;
+        self.pending_jump = None;
+        self.reset_selection();
+        self.list.select(Some(index));
+    }
+
     pub fn reconcile(&mut self, view: &View) {
-        if self.awaiting_opened_feed && view.opened_feed.is_some() {
-            self.awaiting_opened_feed = false;
-            self.showing_opened_feed = true;
-            self.source = Source::Podcasts;
-            self.focus = Focus::List;
-            self.filter = Filter::default();
-            self.podcast_request = None;
-            self.podcast_feed = None;
-            self.podcast_collection = None;
-            self.podcast_directory = None;
-            self.search_due = None;
-            self.reset_selection();
+        if self.awaiting_opened_feed
+            && let Some(index) = view.opened_index
+        {
+            self.show_opened_episode(index);
         }
         if self.showing_opened_feed {
             let len = self.length(view);
@@ -2440,6 +2449,13 @@ impl App {
         }
     }
     fn jump_to_playing(&mut self, view: &View, sender: &CommandSender) {
+        if let Some(index) = view.opened_index {
+            if !self.showing_opened_feed && self.playback_origin.is_none() {
+                self.playback_origin = Some((self.browsing_origin(view), self.focus));
+            }
+            self.show_opened_episode(index);
+            return;
+        }
         if let Some(episode) = &view.status.episode {
             self.locate_episode(episode.id.clone(), view, sender);
             return;
@@ -2827,7 +2843,7 @@ impl App {
         if key.modifiers.contains(KeyModifiers::ALT)
             && matches!(key.code, KeyCode::Left | KeyCode::Right)
         {
-            if view.status.episode.is_some() {
+            if view.status.episode.is_some() || view.opened_index.is_some() {
                 self.send(
                     sender,
                     Command::Podcast(crate::podcast::Action::Relative {
@@ -2844,6 +2860,7 @@ impl App {
         if key.code == KeyCode::Esc
             && let Some((origin, focus)) = self.playback_origin.clone()
         {
+            self.showing_opened_feed = false;
             if self.restore_origin(origin, sender) {
                 self.playback_origin = None;
                 self.focus = focus;

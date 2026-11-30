@@ -1,4 +1,5 @@
 use super::*;
+use crate::podcast::direct::Playlist;
 use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,8 +13,7 @@ pub(super) enum SourceKind {
 
 pub(super) struct PlaybackController {
     pub(super) resolving_url: Option<Background<ResolvedUrl>>,
-    pub(super) opened_podcast: Option<Vec<crate::podcast::direct::Track>>,
-    pub(super) direct_tracks: std::vec::IntoIter<crate::podcast::direct::Track>,
+    pub(super) direct_episode: Option<(Arc<Playlist>, usize)>,
     pub(super) sleep_deadline: Option<Instant>,
     pub(super) sleep_end: bool,
     pub(super) show_settings: crate::podcast::ShowSettings,
@@ -50,7 +50,7 @@ pub(super) struct PlaybackController {
     pub(super) failure: Option<DomainError>,
 }
 
-type ResolvedUrl = (String, Option<Vec<crate::podcast::direct::Track>>);
+type ResolvedUrl = (String, Option<Playlist>);
 
 impl PlaybackController {
     pub(super) fn set_sleep(&mut self, session: &mut Session, value: &str) -> Result<()> {
@@ -206,7 +206,7 @@ impl PlaybackController {
         Ok(())
     }
     pub(super) fn seek_relative(&mut self, session: &mut Session, seconds: f64) -> Result<()> {
-        if self.episode.is_none() || !session.status.seekable || !self.loaded {
+        if !session.status.seekable || !self.loaded {
             bail!(crate::podcast::error(crate::t!("podcast_no_seek")));
         }
         self.seek_request = Some(
@@ -218,7 +218,7 @@ impl PlaybackController {
         Ok(())
     }
     pub(super) fn seek_episode(&mut self, session: &mut Session, pos: u64) -> Result<()> {
-        if self.episode.is_none() || !session.status.seekable || !self.loaded {
+        if !session.status.seekable || !self.loaded {
             bail!(crate::podcast::error(crate::t!("podcast_no_seek")));
         }
         let player = self
@@ -266,17 +266,19 @@ impl PlaybackController {
         )
     }
 
-    pub(super) fn play_direct_tracks(
+    pub(super) fn play_direct_episode(
         &mut self,
         session: &mut Session,
         recording: &mut RecordingController,
-        mut tracks: std::vec::IntoIter<crate::podcast::direct::Track>,
+        playlist: Arc<Playlist>,
+        index: usize,
     ) -> Result<()> {
-        let track = tracks
-            .next()
+        let track = playlist
+            .tracks
+            .get(index)
             .context(DomainError::new(ErrorCode::NoStream))?;
         let station = Station {
-            name: crate::clean_text(&track.display_title()),
+            name: crate::clean_text(&playlist.display_title(track)),
             url: track.url.clone(),
             custom: true,
             active: true,
@@ -286,10 +288,10 @@ impl PlaybackController {
             session,
             recording,
             station,
-            vec![track.url],
+            vec![track.url.clone()],
             SourceKind::DirectPodcast,
         )?;
-        self.direct_tracks = tracks;
+        self.direct_episode = Some((playlist, index));
         Ok(())
     }
 
@@ -386,7 +388,7 @@ impl PlaybackController {
         self.session_started = false;
         self.source_kind = source_kind;
         self.resolving_url = None;
-        self.direct_tracks = Default::default();
+        self.direct_episode = None;
         self.local_recording_id = None;
         self.reconnect_attempts = 0;
         self.reconnect_window.clear();
@@ -427,7 +429,10 @@ impl PlaybackController {
         self.resume_blocked = false;
         self.seek_request = None;
         self.resume_pending = self.episode.as_ref().is_some_and(|e| e.position_ms > 0);
-        let episode = self.source_kind == SourceKind::Episode;
+        let episode = matches!(
+            self.source_kind,
+            SourceKind::Episode | SourceKind::DirectPodcast
+        );
         session.artwork.cancel();
         let artwork_done = session.artwork.completion();
         session.config.settings.volume = session.status.volume;
@@ -654,7 +659,9 @@ impl PlaybackController {
                                 self.player_failed(session, recording, error.into())?;
                                 break;
                             }
-                            Event::Loaded if self.episode.is_some() => {
+                            Event::Loaded
+                                if self.episode.is_some() || self.direct_episode.is_some() =>
+                            {
                                 self.loaded = true;
                                 if let Some(p) = self.player.as_mut() {
                                     p.request(serde_json::json!([
@@ -671,7 +678,9 @@ impl PlaybackController {
                                     ]))?;
                                 }
                             }
-                            Event::Seekable(can) if self.episode.is_some() => {
+                            Event::Seekable(can)
+                                if self.episode.is_some() || self.direct_episode.is_some() =>
+                            {
                                 session.status.seekable = can;
                             }
                             Event::Position(pos) if self.episode.is_some() => {
@@ -828,11 +837,16 @@ impl PlaybackController {
                                 if self.source_kind == SourceKind::DirectPodcast
                                     && reason == "eof" =>
                             {
-                                if self.direct_tracks.len() > 0
+                                if let Some((playlist, index)) = self.direct_episode.take()
+                                    && index + 1 < playlist.tracks.len()
                                     && !session.stop.load(Ordering::Relaxed)
                                 {
-                                    let tracks = std::mem::take(&mut self.direct_tracks);
-                                    self.play_direct_tracks(session, recording, tracks)?;
+                                    self.play_direct_episode(
+                                        session,
+                                        recording,
+                                        playlist,
+                                        index + 1,
+                                    )?;
                                 } else {
                                     self.stop_playback(session, recording)?;
                                     session.status.message = crate::t!("podcast_finished").into();
@@ -989,6 +1003,7 @@ impl PlaybackController {
         recording: &mut RecordingController,
     ) -> Result<()> {
         self.resolving_url = None;
+        self.direct_episode = None;
         self.save_episode(session, false)?;
         self.reconnect_due = None;
         self.reconnect_attempts = 0;
@@ -1012,11 +1027,8 @@ impl PlaybackController {
         if let Some(result) = self.resolving_url.as_ref().and_then(Background::poll) {
             self.resolving_url = None;
             let started = result.and_then(|(url, tracks)| match tracks {
-                Some(tracks) => {
-                    if session.background_media {
-                        self.opened_podcast = Some(tracks.clone());
-                    }
-                    self.play_direct_tracks(session, recording, tracks.into_iter())
+                Some(playlist) => {
+                    self.play_direct_episode(session, recording, Arc::new(playlist), 0)
                 }
                 None => self.play(session, recording, &url),
             });

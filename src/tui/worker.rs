@@ -64,6 +64,7 @@ struct PodcastPoll {
 #[derive(Clone)]
 pub(super) struct View {
     pub opened_feed: Option<Arc<super::podcast::OpenedFeed>>,
+    pub opened_index: Option<usize>,
     pub podcast_items: Arc<Vec<super::podcast::Item>>,
     pub podcast_total: usize,
     pub podcast_browse: bool,
@@ -158,6 +159,7 @@ impl View {
             immediate_revision: 1,
             podcast_items: Arc::new(vec![]),
             opened_feed: None,
+            opened_index: None,
             podcast_total: 0,
             podcast_browse: false,
             podcast_feed_title: String::new(),
@@ -642,15 +644,15 @@ pub(super) fn execute(
             data.revision += 1;
         }
         Command::PlayOpenedEpisode(index) => {
-            let tracks = view
+            let playlist = view
                 .lock()
                 .unwrap()
                 .opened_feed
                 .as_ref()
-                .and_then(|feed| feed.tracks.get(index..))
-                .unwrap_or_default()
-                .to_vec();
-            engine.play_direct_tracks(tracks)?;
+                .map(|f| f.playlist.clone());
+            if let Some(playlist) = playlist {
+                engine.play_direct_episode(playlist, index)?;
+            }
         }
         Command::CurrentPodcast(action) => engine.current_podcast_action(action)?,
         Command::ShowPodcastSubtitles(id) => engine.show_podcast_subtitles(&id)?,
@@ -1153,8 +1155,20 @@ pub(super) fn run(
             )?;
             was_recording = engine.status().recording();
             let mut data = view.lock().unwrap();
-            if let Some(tracks) = engine.take_opened_podcast() {
-                data.opened_feed = Some(Arc::new(super::podcast::OpenedFeed::new(tracks)));
+            let current = engine.direct_episode();
+            if let Some((playlist, _)) = current
+                && data
+                    .opened_feed
+                    .as_ref()
+                    .is_none_or(|f| !Arc::ptr_eq(&f.playlist, playlist))
+            {
+                data.opened_feed =
+                    Some(Arc::new(super::podcast::OpenedFeed::new(playlist.clone())));
+                data.revision += 1;
+            }
+            let index = current.map(|(_, index)| *index);
+            if data.opened_index != index {
+                data.opened_index = index;
                 data.revision += 1;
                 data.immediate_revision += 1;
             }

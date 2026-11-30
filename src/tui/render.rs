@@ -547,15 +547,7 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
             ""
         }
     );
-    let opened_episode = view.opened_feed.as_ref().is_some_and(|feed| {
-        view.status.episode.is_none()
-            && view
-                .status
-                .station
-                .as_ref()
-                .is_some_and(|s| s.stationuuid.is_empty())
-            && feed.tracks.iter().any(|t| t.url == view.status.source_url)
-    });
+    let opened_episode = view.opened_index.is_some();
     let player_text = if let Some(e) = &view.status.episode {
         format!(
             "{}\n{} / {} · {:.2}×\n{}",
@@ -825,7 +817,10 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
                 .iter()
                 .map(|i| {
                     let current =
-                        (i.kind == "direct" && i.url == view.status.source_url)
+                        (i.kind == "direct"
+                            && view
+                                .opened_index
+                                .is_some_and(|index| Some(index) == i.id.parse().ok()))
                             || view.status.episode.as_ref().is_some_and(|e| {
                                 match i.kind.as_str() {
                                     "feed" => e.feed_id == i.id,
