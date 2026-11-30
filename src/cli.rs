@@ -205,6 +205,9 @@ pub enum Action {
         /// Start playing this stream, podcast feed, or episode.
         #[arg(value_name = "URL", value_parser = playback_url)]
         url: Option<String>,
+        /// Pass the URL directly to mpv, skipping podcast detection.
+        #[arg(long, requires = "url")]
+        no_probe: bool,
     },
     Sync {
         #[arg(long)]
@@ -217,6 +220,9 @@ pub enum Action {
     Play {
         #[arg(value_name = "UUID|URL", help = crate::t!("cli_play_target"))]
         uuid: String,
+        /// Pass the URL directly to mpv, skipping podcast detection.
+        #[arg(long)]
+        no_probe: bool,
     },
     Random(Search),
     Favorites {
@@ -419,9 +425,10 @@ fn run_inner(mut cli: Cli) -> Result<()> {
     }
     let action = match cli.command {
         Some(action) => action,
-        None if io::stdin().is_terminal() && io::stdout().is_terminal() => {
-            Action::Tui { url: None }
-        }
+        None if io::stdin().is_terminal() && io::stdout().is_terminal() => Action::Tui {
+            url: None,
+            no_probe: false,
+        },
         None => {
             Cli::command().print_help()?;
             println!();
@@ -517,9 +524,9 @@ fn run_inner(mut cli: Cli) -> Result<()> {
                 }
             }
         }
-        Action::Tui { url } => {
+        Action::Tui { url, no_probe } => {
             drop(store);
-            crate::tui::run_with_url(config, stop, url)?;
+            crate::tui::run_with_url(config, stop, url, no_probe)?;
         }
         Action::Doctor => doctor(&config, cli.json, &stop)?,
         Action::Subtitles { action } => emit(&crate::speech::manage(&config, action, &stop)?)?,
@@ -709,13 +716,13 @@ fn run_inner(mut cli: Cli) -> Result<()> {
                 }
             }
         }
-        Action::Play { uuid } => {
+        Action::Play { uuid, no_probe } => {
             drop(store);
             let mut engine = Engine::new(config, stop.clone())?;
-            if uuid::Uuid::parse_str(&uuid).is_ok() {
+            if no_probe || uuid::Uuid::parse_str(&uuid).is_ok() {
                 engine.play(&uuid)?;
             } else {
-                engine.start_url_playback(uuid)?;
+                engine.start_url_playback(uuid, false)?;
             }
             playback_loop(&mut engine, &stop)?;
         }

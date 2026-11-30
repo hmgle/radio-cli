@@ -491,7 +491,7 @@ pub(super) fn parse(
         Some(Action::Podcast { action }) => Parsed::Worker(Command::Podcast(action)),
         Some(Action::Sync { accept_shrink }) => Parsed::Worker(Command::Sync(accept_shrink)),
         Some(Action::Search(search)) => Parsed::Search(search.filter()),
-        Some(Action::Play { uuid }) => Parsed::Worker(Command::Play(uuid)),
+        Some(Action::Play { uuid, .. }) => Parsed::Worker(Command::Play(uuid)),
         Some(Action::Random(search)) => Parsed::Worker(Command::Random(search.filter())),
         Some(Action::Info { uuid }) => Parsed::Worker(Command::Info(uuid, 0)),
         Some(Action::History(page)) => Parsed::Source(Source::History, page),

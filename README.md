@@ -274,6 +274,8 @@ radio search jazz --country FR --min-bitrate 128
 radio search 新闻 --language chinese
 radio random --country CN
 radio play https://example.com/live.mp3
+# Skip probing for single-use audio links (also available with tui)
+radio play --no-probe 'https://example.com/one-time-stream'
 # Open the TUI and start playback (also accepts a Xiaoyuzhou episode URL)
 radio https://feeds.simplecast.com/54nAGcIl
 # Equivalent explicit TUI command

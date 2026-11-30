@@ -43,6 +43,17 @@ fn episode_page(url: &Url) -> bool {
         .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
+fn audio_or_video(response: &reqwest::blocking::Response) -> bool {
+    let mime = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("audio/") || mime.starts_with("video/")
+}
+
 pub(crate) fn resolve(
     config: &Config,
     target: &str,
@@ -80,13 +91,21 @@ pub(crate) fn resolve(
     }
     let client = feed::client(config)?;
     let explicit = page || matches!(ext.as_str(), "rss" | "atom" | "xml");
-    let mut request = client.get(url);
-    if !explicit {
-        request = request.timeout(Duration::from_secs(
-            config.settings.request_timeout_secs.min(5),
-        ));
+    if !page {
+        let head = client
+            .head(url.clone())
+            .timeout(Duration::from_secs(
+                config.settings.request_timeout_secs.min(5),
+            ))
+            .send();
+        if stop.load(Ordering::Relaxed) {
+            return Err(DomainError::new(ErrorCode::Cancelled).into());
+        }
+        if head.is_ok_and(|r| r.status().is_success() && audio_or_video(&r)) {
+            return Ok(None);
+        }
     }
-    let result = request.send();
+    let result = client.get(url).send();
     if stop.load(Ordering::Relaxed) {
         return Err(DomainError::new(ErrorCode::Cancelled).into());
     }
@@ -115,14 +134,7 @@ pub(crate) fn resolve(
         }
         return Ok(Some(parse_page(&html, &base)?));
     }
-    let mime = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if mime.starts_with("audio/") || mime.starts_with("video/") {
+    if audio_or_video(&response) {
         return Ok(None);
     }
     let mut reader = BufReader::new(response.take(feed::PLAY_LIMIT + 1));

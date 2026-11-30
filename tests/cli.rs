@@ -326,6 +326,42 @@ fn direct_play_streams_large_extensionless_feeds_in_source_order() {
 }
 
 #[test]
+fn direct_play_uses_the_configured_timeout_after_recognizing_a_feed() {
+    let server = support::Server::new(|request, stream| {
+        if request.starts_with("HEAD ") {
+            support::response(stream, 405, "text/plain", b"");
+            return;
+        }
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nConnection: close\r\n\r\n<rss>").unwrap();
+        stream.flush().unwrap();
+        thread::sleep(Duration::from_millis(5500));
+        let _ = stream.write_all(b"<channel><title>Slow feed</title><item><enclosure url='/episode-eof'/></item></channel></rss>");
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mpv = support::fake_mpv(dir.path());
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        toml::to_string(&serde_json::json!({"mpv":mpv,"request_timeout_secs":12})).unwrap(),
+    )
+    .unwrap();
+    let output = radio_with(dir.path(), &config)
+        .args(["play", &server.url])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        fs::read_to_string(mpv.with_extension("commands"))
+            .unwrap()
+            .contains("/episode-eof")
+    );
+}
+
+#[test]
 fn direct_play_rejects_invalid_urls_with_the_domain_error() {
     let dir = tempfile::tempdir().unwrap();
     let output = radio(dir.path())

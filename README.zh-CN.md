@@ -244,6 +244,8 @@ radio search jazz --country FR --min-bitrate 128
 radio search 新闻 --language chinese
 radio random --country CN
 radio play https://example.com/live.mp3
+# 一次性音频地址可以用 --no-probe 跳过探测，tui 也支持这个选项
+radio play --no-probe 'https://example.com/one-time-stream'
 # 打开 TUI 并播放，也可传入小宇宙单集分享链接
 radio https://feeds.simplecast.com/54nAGcIl
 # 等价的显式 TUI 命令

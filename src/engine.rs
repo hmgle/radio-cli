@@ -416,12 +416,16 @@ impl Engine {
         self.session
             .save_preference("podcast_auto_next", if on { "on" } else { "off" })
     }
-    pub(crate) fn start_url_playback(&mut self, url: String) -> Result<()> {
+    pub(crate) fn start_url_playback(&mut self, url: String, no_probe: bool) -> Result<()> {
         crate::config::validate_url(&url)?;
         let config = self.config().clone();
         self.playback.resolving_url =
             Some(Background::start("radio-resolve-url", move |cancel| {
-                let tracks = crate::podcast::direct::resolve(&config, &url, &cancel)?;
+                let tracks = if no_probe {
+                    None
+                } else {
+                    crate::podcast::direct::resolve(&config, &url, &cancel)?
+                };
                 Ok((url, tracks))
             })?);
         self.session.status.playback_state = PlaybackState::Connecting;

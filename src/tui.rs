@@ -68,13 +68,14 @@ impl Drop for Screen {
 }
 
 pub fn run(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
-    run_with_url(config, stop, None)
+    run_with_url(config, stop, None, false)
 }
 
 pub(crate) fn run_with_url(
     config: Config,
     stop: Arc<AtomicBool>,
     url: Option<String>,
+    no_probe: bool,
 ) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!(crate::t!("tui_requires_terminal"));
@@ -91,8 +92,8 @@ pub(crate) fn run_with_url(
     let mut engine = Engine::new(config, stop.clone())?;
     let mut app = App::restore(engine.store(), engine.config().settings.resume)?;
     if let Some(url) = url {
-        app.awaiting_opened_feed = true;
-        engine.start_url_playback(url)?;
+        app.awaiting_opened_feed = !no_probe;
+        engine.start_url_playback(url, no_probe)?;
     }
     let view = Arc::new(Mutex::new(View::new(engine.status().clone())));
     let (sender, receiver) = command::channel(16);

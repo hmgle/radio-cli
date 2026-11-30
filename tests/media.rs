@@ -639,6 +639,69 @@ fn mpv_config(dir: &std::path::Path) -> Option<radio_cli::config::Config> {
 }
 
 #[test]
+fn single_use_audio_leaves_the_first_get_for_mpv() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let Some(config) = mpv_config(dir.path()) else {
+        return;
+    };
+    let path = dir.path().join("radio.toml");
+    fs::write(
+        &path,
+        toml::to_string(&serde_json::json!({"mpv":config.settings.mpv})).unwrap(),
+    )
+    .unwrap();
+    let wav = support::fixture("pcm_s16le", "wav");
+    for no_probe in [false, true] {
+        let gets = Arc::new(AtomicUsize::new(0));
+        let heads = Arc::new(AtomicUsize::new(0));
+        let (requests, probes, audio) = (gets.clone(), heads.clone(), wav.clone());
+        let server = Server::new(move |req, stream| {
+            if req.starts_with("HEAD ") {
+                probes.fetch_add(1, Ordering::Relaxed);
+                response(stream, 200, "audio/wav", b"");
+            } else if requests.fetch_add(1, Ordering::Relaxed) == 0 {
+                response(stream, 200, "audio/wav", &audio);
+            } else {
+                response(stream, 410, "text/plain", b"");
+            }
+        });
+        let log = dir.path().join("stderr");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_radio"));
+        cmd.arg("--config")
+            .arg(&path)
+            .arg("--data-dir")
+            .arg(dir.path())
+            .args(["--lang", "en", "play"]);
+        if no_probe {
+            cmd.arg("--no-probe");
+        }
+        let mut child = cmd
+            .arg(&server.url)
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let played = loop {
+            if fs::read_to_string(&log).unwrap().contains("| Playing") {
+                break true;
+            }
+            if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGTERM);
+        }
+        child.wait().unwrap();
+        assert!(played, "{}", fs::read_to_string(&log).unwrap());
+        assert_eq!(gets.load(Ordering::Relaxed), 1);
+        assert_eq!(heads.load(Ordering::Relaxed), usize::from(!no_probe));
+    }
+}
+
+#[test]
 fn mpv_ipc_reads_icy_titles_and_reaps_child() {
     exercise_icy_player(false, b"Local test", "Local test");
 }
