@@ -6481,6 +6481,26 @@ fn newer_episode_lookup_supersedes_station_result_in_same_snapshot() {
 }
 
 #[test]
+fn explicit_library_browse_wins_over_late_startup_feed() {
+    let (mut app, mut data) = podcast_action_view();
+    let (tx, rx) = command::channel(4);
+    app.awaiting_opened_feed = true;
+    app.mode = Mode::Command;
+    app.editor.begin("podcast list");
+    app.key(key(KeyCode::Enter), &data, &tx);
+    let Command::PodcastRequest { action, request } = rx.try_recv().unwrap() else {
+        panic!("expected subscription list")
+    };
+    data.podcast_page = Some(action);
+    data.podcast_request = Some(request);
+    app.reconcile(&data);
+    data.opened_index = Some(0);
+    app.reconcile(&data);
+    assert_eq!(app.source, Source::Podcasts);
+    assert!(!app.showing_opened_feed);
+}
+
+#[test]
 fn escape_from_station_lookup_ignores_late_results() {
     for lookup_already_delivered in [false, true] {
         let mut data = view();

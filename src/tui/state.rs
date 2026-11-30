@@ -1195,8 +1195,18 @@ impl App {
             }
             command => command,
         };
+        let browsing = matches!(
+            command,
+            Command::PodcastRequest { .. }
+                | Command::Search(_)
+                | Command::Recordings(_)
+                | Command::RestorePodcast { .. }
+        );
         match sender.try_send(command) {
             Ok(()) => {
+                if browsing {
+                    self.awaiting_opened_feed = false;
+                }
                 if let Some(request) = podcast_request {
                     self.showing_opened_feed = false;
                     self.podcast_request = Some(request);
