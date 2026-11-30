@@ -6451,6 +6451,37 @@ fn facets_query_only_the_latest_field_and_bound_results() {
 }
 
 #[test]
+fn escape_from_station_lookup_ignores_late_results() {
+    for lookup_already_delivered in [false, true] {
+        let mut data = view();
+        let mut app = App::default();
+        app.source = Source::Podcasts;
+        app.showing_opened_feed = true;
+        let (tx, rx) = command::channel(4);
+        for _ in 0..2 {
+            app.key(key(KeyCode::Char('\'')), &data, &tx);
+        }
+        let Command::LocatePlaying { request, .. } = rx.try_recv().unwrap() else {
+            panic!("expected station lookup")
+        };
+        data.located = Some(worker::LocatedStation {
+            request,
+            filter: Ok(app.filter.clone()),
+        });
+        if lookup_already_delivered {
+            app.reconcile(&data);
+        }
+        app.key(key(KeyCode::Esc), &data, &tx);
+        data.rows_revision += 1;
+        app.reconcile(&data);
+        assert!(app.showing_opened_feed);
+        assert_eq!(app.source, Source::Podcasts);
+        assert_ne!(app.message, crate::t!("jump_loading"));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
 fn jump_from_an_opened_feed_selects_the_station_in_cached_and_fetched_pages() {
     for cached in [true, false] {
         let mut data = view();

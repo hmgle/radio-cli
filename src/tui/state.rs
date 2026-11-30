@@ -1713,6 +1713,11 @@ impl App {
             self.podcast_request = None;
         }
         self.pending_podcast_jump = None;
+        self.pending_jump = None;
+        self.jump_selection = None;
+        if self.message == crate::t!("jump_loading") {
+            self.message.clear();
+        }
         self.source = origin.source;
         self.podcast_feed = origin.feed;
         self.filter = origin.filter;
