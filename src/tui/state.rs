@@ -2319,6 +2319,7 @@ impl App {
                         };
                     }
                     Parsed::Search(mut filter) => {
+                        self.cancel_jump();
                         filter.favorites = self.source == Source::Favorites;
                         filter.history = self.source == Source::History;
                         if self.source == Source::Recordings {

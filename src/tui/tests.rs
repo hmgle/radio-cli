@@ -6531,6 +6531,31 @@ fn explicit_library_browse_supersedes_station_and_episode_lookups() {
 }
 
 #[test]
+fn explicit_search_supersedes_a_pending_station_lookup() {
+    let mut app = App::default();
+    let mut data = view();
+    let (tx, rx) = command::channel(4);
+    for _ in 0..2 {
+        app.key(key(KeyCode::Char('\'')), &data, &tx);
+    }
+    let Command::LocatePlaying { request, .. } = rx.try_recv().unwrap() else {
+        panic!("expected station lookup")
+    };
+    app.mode = Mode::Command;
+    app.editor.begin("search jazz");
+    app.key(key(KeyCode::Enter), &data, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Command::Search(filter)) if filter.query == "jazz"));
+    data.located = Some(worker::LocatedStation {
+        request,
+        filter: Ok(Filter::default()),
+    });
+    app.reconcile(&data);
+    assert_eq!(app.source, Source::Stations);
+    assert_eq!(app.filter.query, "jazz");
+    assert!(app.search_due.is_none());
+}
+
+#[test]
 fn rejected_library_browse_keeps_the_station_lookup() {
     let mut app = App::default();
     let mut data = view();
