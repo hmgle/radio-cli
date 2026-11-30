@@ -32,7 +32,7 @@ impl OpenedFeed {
                 title: t.title.clone(),
                 url: t.url.clone(),
                 kind: "direct".into(),
-                id: index.to_string(),
+                opened_index: Some(index),
                 ..Default::default()
             })
             .collect();
@@ -87,6 +87,7 @@ pub(super) struct Item {
     pub input: bool,
     pub local_feed_id: Option<String>,
     pub id: String,
+    pub opened_index: Option<usize>,
     pub title: String,
     pub description: String,
     pub url: String,
@@ -168,6 +169,7 @@ pub(super) fn items(value: &Value) -> Vec<Item> {
             let download_state = v["download_state"].as_str().or_else(|| v["state"].as_str());
             Item {
                 command: v["command"].as_str().map(str::to_owned),
+                opened_index: None,
                 input: v["input"].as_bool().unwrap_or(false),
                 local_feed_id: v["local_feed_id"].as_str().map(str::to_owned),
                 id: if kind == "download" {

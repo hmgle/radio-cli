@@ -1104,8 +1104,10 @@ impl App {
                 .get(self.list.selected().unwrap_or(0))
                 // Search and discovery rows have no local ID. Preserve their
                 // index rather than restoring every row to the first empty ID.
-                .filter(|item| !item.id.is_empty())
-                .map(|i| i.id.clone());
+                .and_then(|item| match item.opened_index {
+                    Some(index) => Some(format!("opened:{index}")),
+                    None => (!item.id.is_empty()).then(|| item.id.clone()),
+                });
         }
         if self.source == Source::Recordings {
             view.recordings_for(&self.filter)
@@ -1785,18 +1787,16 @@ impl App {
                 }
                 return;
             }
+            if let Some(index) = item.opened_index {
+                self.send(sender, Command::PlayOpenedEpisode(index));
+                return;
+            }
             let kind = if item.local_feed_id.is_some() {
                 "feed"
             } else {
                 item.kind.as_str()
             };
             let action = match kind {
-                "direct" => {
-                    if let Ok(index) = item.id.parse() {
-                        self.send(sender, Command::PlayOpenedEpisode(index));
-                    }
-                    return;
-                }
                 "feed" => {
                     let id = item
                         .local_feed_id
@@ -2225,6 +2225,25 @@ impl App {
                 self.message = crate::t!("podcast_current_required").into();
                 return false;
             };
+            let feed_command = words.get(1).is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "unsubscribe" | "settings" | "episodes" | "refresh"
+                )
+            });
+            let id = if feed_command {
+                if item.kind == "feed" {
+                    Some(item.id.as_str())
+                } else {
+                    item.local_feed_id.as_deref()
+                }
+            } else {
+                Some(item.id.as_str())
+            };
+            let Some(id) = id.filter(|id| !id.is_empty()) else {
+                self.message = crate::t!("podcast_library_selection_required").into();
+                return false;
+            };
             words.retain(|s| s != "--selected");
             let index = if words
                 .get(1)
@@ -2238,7 +2257,7 @@ impl App {
                 self.message = crate::t!("podcast_current_required").into();
                 return false;
             }
-            words.insert(index, item.id.clone());
+            words.insert(index, id.to_owned());
             line = shell_words::join(words);
         }
         match command::parse(

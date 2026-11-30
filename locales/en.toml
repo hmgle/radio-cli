@@ -550,6 +550,7 @@ subtitle_info_title = "Details · v: subtitles"
 podcast_subtitle_progress = "Transcribing episode · {seconds}s of audio processed"
 
 podcast_current_required = "Play a podcast first, or select an episode and press P for actions"
+podcast_library_selection_required = "Select a matching item from your podcast library for this command"
 podcast_subtitle_busy = "A subtitle task is running or stopping; use :subtitles cancel or wait"
 podcast_subtitle_downloading = "Preparing subtitles · downloading episode audio"
 podcast_subtitle_done = "Subtitles ready for {title} · {count} segments"

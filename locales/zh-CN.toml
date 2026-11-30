@@ -549,6 +549,7 @@ subtitle_info_title = "详情 · v：字幕"
 podcast_subtitle_progress = "正在转写单集 · 已处理 {seconds} 秒音频"
 
 podcast_current_required = "请先播放播客，或在单集列表选择后按 P 打开操作"
+podcast_library_selection_required = "请在播客库中选择此命令所需的条目"
 podcast_subtitle_busy = "字幕任务正在运行或停止；可用 :subtitles cancel 取消或稍后重试"
 podcast_subtitle_downloading = "正在准备字幕 · 下载单集音频"
 podcast_subtitle_done = "《{title}》字幕已就绪 · {count} 个句段"

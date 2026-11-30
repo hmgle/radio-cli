@@ -55,6 +55,27 @@ fn podcast_action_view() -> (App, View) {
 }
 
 #[test]
+fn selected_unsubscribe_targets_only_local_feeds() {
+    for (kind, local_id, expected) in [
+        ("episode", None, None),
+        ("url", None, None),
+        ("url", Some("local-show"), Some("local-show")),
+        ("feed", None, Some("selected")),
+    ] {
+        let (mut app, mut data) = podcast_action_view();
+        let item = &mut Arc::make_mut(&mut data.podcast_items)[0];
+        item.kind = kind.into();
+        item.local_feed_id = local_id.map(str::to_owned);
+        let (sender, receiver) = command::channel(4);
+        app.mode = Mode::Command;
+        app.editor.begin("podcast unsubscribe --selected");
+        app.key(key(KeyCode::Enter), &data, &sender);
+        assert_eq!(app.confirmation.as_ref().map(|c| c.id.as_str()), expected);
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[test]
 fn targetless_podcast_commands_use_the_player_even_when_another_row_is_selected() {
     for line in [
         "subtitles transcribe",
@@ -9226,6 +9247,20 @@ fn opened_episode_locators_restore_the_absolute_feed_index() {
         assert!(app.showing_opened_feed);
         assert_eq!(app.list.selected(), Some(1));
         assert!(receiver.try_recv().is_err());
+        app.key(key(KeyCode::Char(':')), &data, &sender);
+        app.editor.set("podcast unsubscribe --selected");
+        app.key(key(KeyCode::Enter), &data, &sender);
+        assert!(
+            app.confirmation.is_none(),
+            "temporary track index became a library target"
+        );
+        assert!(receiver.try_recv().is_err());
+        app.key(key(KeyCode::Esc), &data, &sender);
+        app.key(key(KeyCode::Enter), &data, &sender);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::PlayOpenedEpisode(1))
+        ));
         app.key(
             KeyEvent::new(KeyCode::Right, KeyModifiers::ALT),
             &data,

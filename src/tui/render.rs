@@ -817,10 +817,7 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
                 .iter()
                 .map(|i| {
                     let current =
-                        (i.kind == "direct"
-                            && view
-                                .opened_index
-                                .is_some_and(|index| Some(index) == i.id.parse().ok()))
+                        (i.opened_index.is_some() && i.opened_index == view.opened_index)
                             || view.status.episode.as_ref().is_some_and(|e| {
                                 match i.kind.as_str() {
                                     "feed" => e.feed_id == i.id,
