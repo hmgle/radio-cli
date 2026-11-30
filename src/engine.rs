@@ -351,6 +351,7 @@ impl Engine {
                 session_started: false,
                 source_kind: playback::SourceKind::Catalog,
                 direct_tracks: Default::default(),
+                resolving_url: None,
                 local_recording_id: None,
                 reconnect_attempts: 0,
                 reconnect_due: None,
@@ -415,12 +416,17 @@ impl Engine {
         self.session
             .save_preference("podcast_auto_next", if on { "on" } else { "off" })
     }
-    pub(crate) fn play_direct_tracks(
-        &mut self,
-        tracks: Vec<crate::podcast::direct::Track>,
-    ) -> Result<()> {
-        self.playback
-            .play_direct_tracks(&mut self.session, &mut self.recording, tracks.into_iter())
+    pub(crate) fn start_url_playback(&mut self, url: String) -> Result<()> {
+        crate::config::validate_url(&url)?;
+        let config = self.config().clone();
+        self.playback.resolving_url =
+            Some(Background::start("radio-resolve-url", move |cancel| {
+                let tracks = crate::podcast::direct::resolve(&config, &url, &cancel)?;
+                Ok((url, tracks))
+            })?);
+        self.session.status.playback_state = PlaybackState::Connecting;
+        self.session.status.message = crate::t!("playback_connecting").into();
+        Ok(())
     }
 
     pub fn play(&mut self, uuid: &str) -> Result<()> {
@@ -995,7 +1001,8 @@ impl Engine {
     }
 
     pub fn playback_active(&self) -> bool {
-        self.playback.player.is_some()
+        self.playback.resolving_url.is_some()
+            || self.playback.player.is_some()
             || self.playback.player_start.is_some()
             || self.playback.refresh_task.is_some()
             || self.playback.reconnect_due.is_some()

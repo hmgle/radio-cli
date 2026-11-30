@@ -11,6 +11,7 @@ pub(super) enum SourceKind {
 }
 
 pub(super) struct PlaybackController {
+    pub(super) resolving_url: Option<Background<ResolvedUrl>>,
     pub(super) direct_tracks: std::vec::IntoIter<crate::podcast::direct::Track>,
     pub(super) sleep_deadline: Option<Instant>,
     pub(super) sleep_end: bool,
@@ -47,6 +48,8 @@ pub(super) struct PlaybackController {
     pub(super) random_tried: Vec<String>,
     pub(super) failure: Option<DomainError>,
 }
+
+type ResolvedUrl = (String, Option<Vec<crate::podcast::direct::Track>>);
 
 impl PlaybackController {
     pub(super) fn set_sleep(&mut self, session: &mut Session, value: &str) -> Result<()> {
@@ -381,6 +384,7 @@ impl PlaybackController {
         self.confirmed = false;
         self.session_started = false;
         self.source_kind = source_kind;
+        self.resolving_url = None;
         self.direct_tracks = Default::default();
         self.local_recording_id = None;
         self.reconnect_attempts = 0;
@@ -983,6 +987,7 @@ impl PlaybackController {
         session: &mut Session,
         recording: &mut RecordingController,
     ) -> Result<()> {
+        self.resolving_url = None;
         self.save_episode(session, false)?;
         self.reconnect_due = None;
         self.reconnect_attempts = 0;
@@ -1003,6 +1008,17 @@ impl PlaybackController {
         recording: &mut RecordingController,
     ) -> Result<()> {
         self.retiring.retain(|task| task.poll().is_none());
+        if let Some(result) = self.resolving_url.as_ref().and_then(Background::poll) {
+            self.resolving_url = None;
+            let started = result.and_then(|(url, tracks)| match tracks {
+                Some(tracks) => self.play_direct_tracks(session, recording, tracks.into_iter()),
+                None => self.play(session, recording, &url),
+            });
+            if let Err(error) = started {
+                self.exhausted(session, recording, &format!("{error:#}"))?;
+                return Err(error);
+            }
+        }
         if let Some(completed) = self.queue_completions.poll(
             &session.config.data_dir.join("radio.db"),
             session._lock.clone(),

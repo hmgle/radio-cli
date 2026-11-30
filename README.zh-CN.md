@@ -244,6 +244,10 @@ radio search jazz --country FR --min-bitrate 128
 radio search 新闻 --language chinese
 radio random --country CN
 radio play https://example.com/live.mp3
+# 打开 TUI 并播放，也可传入小宇宙单集分享链接
+radio https://feeds.simplecast.com/54nAGcIl
+# 等价的显式 TUI 命令
+radio tui https://feeds.simplecast.com/54nAGcIl
 # 按订阅源顺序播放最多 300 期有音频的节目，无需订阅
 radio play https://feeds.simplecast.com/54nAGcIl
 # 用小宇宙分享链接播放指定单集

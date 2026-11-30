@@ -815,8 +815,25 @@ fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
                 termios,
             )
         };
-        let mut child = radio(dir.path())
-            .arg("tui")
+        let feed = support::Server::new(|_, stream| {
+            support::response(stream, 200, "application/rss+xml",
+                b"<rss><channel><title>Test Show</title><item><title>Test Episode</title><enclosure url='/audio.mp3'/></item></channel></rss>");
+        });
+        let mpv = support::fake_mpv(dir.path());
+        let config_path = dir.path().join("tui.toml");
+        fs::write(
+            &config_path,
+            toml::to_string(&serde_json::json!({"mpv":mpv})).unwrap(),
+        )
+        .unwrap();
+        let mut cmd = radio_with(dir.path(), &config_path);
+        if mode != "q" {
+            cmd.arg("tui");
+        }
+        if mode != "sigterm" {
+            cmd.arg(format!("{}/feed.rss", feed.url));
+        }
+        let mut child = cmd
             .env("TERM", "xterm-256color")
             .env("NO_COLOR", if mode == "q" { "1" } else { "" })
             .stdin(slave.try_clone().unwrap())
@@ -827,13 +844,27 @@ fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut output = String::new();
         let mut buffer = [0; 8192];
-        while !output.contains("radio") && Instant::now() < deadline {
+        let rendered = if mode == "sigterm" {
+            "radio"
+        } else {
+            "Test Episode"
+        };
+        while !output.contains(rendered) && Instant::now() < deadline {
             if let Ok(n) = master.read(&mut buffer) {
                 output.push_str(&String::from_utf8_lossy(&buffer[..n]));
             }
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(output.contains("radio"), "TUI did not render: {output}");
+        assert!(output.contains(rendered), "TUI did not render: {output}");
+        if mode != "sigterm" {
+            while !fs::read_to_string(mpv.with_extension("commands"))
+                .unwrap_or_default()
+                .contains("/audio.mp3")
+            {
+                assert!(Instant::now() < deadline, "TUI did not start episode audio");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
         if mode == "q" {
             for sequence in output.split("\x1b[").skip(1) {
                 let end = sequence.bytes().find(|b| (0x40..=0x7e).contains(b));

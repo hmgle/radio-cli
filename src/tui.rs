@@ -68,6 +68,14 @@ impl Drop for Screen {
 }
 
 pub fn run(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
+    run_with_url(config, stop, None)
+}
+
+pub(crate) fn run_with_url(
+    config: Config,
+    stop: Arc<AtomicBool>,
+    url: Option<String>,
+) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!(crate::t!("tui_requires_terminal"));
     }
@@ -80,7 +88,10 @@ pub fn run(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
     if theme == crate::config::Theme::Mono {
         crossterm::style::force_color_output(false);
     }
-    let engine = Engine::new(config, stop.clone())?;
+    let mut engine = Engine::new(config, stop.clone())?;
+    if let Some(url) = url {
+        engine.start_url_playback(url)?;
+    }
     let mut app = App::restore(engine.store(), engine.config().settings.resume)?;
     let view = Arc::new(Mutex::new(View::new(engine.status().clone())));
     let (sender, receiver) = command::channel(16);

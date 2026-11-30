@@ -39,8 +39,17 @@ pub struct Cli {
     /// Emit one versioned success/error envelope (legacy --json is unchanged).
     #[arg(long, global = true, conflicts_with = "json")]
     pub json_v2: bool,
+    /// Open the TUI and play an HTTP(S) stream, podcast feed, or episode.
+    #[arg(value_name = "URL", value_parser = playback_url)]
+    pub url: Option<String>,
     #[command(subcommand)]
     pub command: Option<Action>,
+}
+
+fn playback_url(value: &str) -> Result<String, String> {
+    crate::config::validate_url(value)
+        .map(|()| value.to_owned())
+        .map_err(|error| error.to_string())
 }
 
 impl Cli {
@@ -184,7 +193,11 @@ pub enum Action {
     Countries(FacetArgs),
     Languages(FacetArgs),
     Tags(FacetArgs),
-    Tui,
+    Tui {
+        /// Start playing this stream, podcast feed, or episode.
+        #[arg(value_name = "URL", value_parser = playback_url)]
+        url: Option<String>,
+    },
     Sync {
         #[arg(long)]
         accept_shrink: bool,
@@ -372,6 +385,15 @@ thread_local! {
 
 fn run_inner(mut cli: Cli) -> Result<()> {
     cli.json |= cli.json_v2;
+    if let Some(url) = cli.url.take() {
+        if cli.command.is_some() {
+            bail!(
+                crate::error::DomainError::new(crate::error::ErrorCode::UsageError)
+                    .with("detail", crate::t!("cli_url_with_command"))
+            );
+        }
+        cli.command = Some(Action::Tui { url: Some(url) });
+    }
     let preview_config = Config::load(cli.config.as_deref(), cli.data_dir.as_deref(), None).ok();
     crate::messages::preview(
         cli.lang.as_deref(),
@@ -390,7 +412,7 @@ fn run_inner(mut cli: Cli) -> Result<()> {
         clap_mangen::Man::new(Cli::command()).render(&mut bytes)?;
         return emit_generated(bytes, cli.json);
     }
-    if cli.json_v2 && matches!(cli.command, None | Some(Action::Tui)) {
+    if cli.json_v2 && matches!(cli.command, None | Some(Action::Tui { .. })) {
         bail!(
             crate::error::DomainError::new(crate::error::ErrorCode::UsageError)
                 .with("detail", "--json-v2 requires a noninteractive subcommand")
@@ -398,7 +420,9 @@ fn run_inner(mut cli: Cli) -> Result<()> {
     }
     let action = match cli.command {
         Some(action) => action,
-        None if io::stdin().is_terminal() && io::stdout().is_terminal() => Action::Tui,
+        None if io::stdin().is_terminal() && io::stdout().is_terminal() => {
+            Action::Tui { url: None }
+        }
         None => {
             Cli::command().print_help()?;
             println!();
@@ -494,9 +518,9 @@ fn run_inner(mut cli: Cli) -> Result<()> {
                 }
             }
         }
-        Action::Tui => {
+        Action::Tui { url } => {
             drop(store);
-            crate::tui::run(config, stop)?;
+            crate::tui::run_with_url(config, stop, url)?;
         }
         Action::Doctor => doctor(&config, cli.json, &stop)?,
         Action::Subtitles { action } => emit(&crate::speech::manage(&config, action, &stop)?)?,
@@ -692,26 +716,7 @@ fn run_inner(mut cli: Cli) -> Result<()> {
             if uuid::Uuid::parse_str(&uuid).is_ok() {
                 engine.play(&uuid)?;
             } else {
-                crate::config::validate_url(&uuid)?;
-                let config = engine.config().clone();
-                let target = uuid.clone();
-                let resolve =
-                    crate::process::Background::start("radio-resolve-url", move |cancel| {
-                        crate::podcast::direct::resolve(&config, &target, &cancel)
-                    })?;
-                loop {
-                    if stop.load(Ordering::Relaxed) {
-                        return Ok(());
-                    }
-                    if let Some(result) = resolve.poll() {
-                        match result? {
-                            Some(tracks) => engine.play_direct_tracks(tracks)?,
-                            None => engine.play(&uuid)?,
-                        }
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
+                engine.start_url_playback(uuid)?;
             }
             playback_loop(&mut engine, &stop)?;
         }

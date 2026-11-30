@@ -274,6 +274,10 @@ radio search jazz --country FR --min-bitrate 128
 radio search 新闻 --language chinese
 radio random --country CN
 radio play https://example.com/live.mp3
+# Open the TUI and start playback (also accepts a Xiaoyuzhou episode URL)
+radio https://feeds.simplecast.com/54nAGcIl
+# Equivalent explicit TUI command
+radio tui https://feeds.simplecast.com/54nAGcIl
 # Play up to 300 audio episodes in feed order, without subscribing
 radio play https://feeds.simplecast.com/54nAGcIl
 # Play just the episode from its Xiaoyuzhou share link

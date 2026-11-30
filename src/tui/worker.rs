@@ -933,7 +933,9 @@ pub(super) fn run(
     let queries = query::Worker::start(&engine.config().data_dir.join("radio.db"), &view)?;
     view.lock().unwrap().queries = Some(queries.sender.clone());
     refresh(&engine, &filter, &view)?;
-    if let Err(error) = engine.resume_last_station() {
+    if !engine.playback_active()
+        && let Err(error) = engine.resume_last_station()
+    {
         view.lock()
             .unwrap()
             .log(&crate::t!("resume_playback_failed", "detail" => format!("{error:#}")));
