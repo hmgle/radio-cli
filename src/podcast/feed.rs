@@ -326,15 +326,24 @@ pub(super) fn parse_reader(
     base: &Url,
     direct_play: Option<&DirectPlay<'_>>,
 ) -> Result<Option<Preview>> {
-    // A raw media stream can run indefinitely without an XML delimiter.
-    if direct_play.is_some()
-        && input
+    if direct_play.is_some() {
+        // The network can split the UTF-8 BOM across multiple buffers.
+        if input.fill_buf()?.first() == Some(&0xef) {
+            let mut bom = [0; 3];
+            input.read_exact(&mut bom)?;
+            if bom != [0xef, 0xbb, 0xbf] {
+                return Ok(None);
+            }
+        }
+        // A raw media stream can run indefinitely without an XML delimiter.
+        if input
             .fill_buf()?
             .iter()
             .find(|b| !b.is_ascii_whitespace())
-            .is_some_and(|b| !matches!(b, b'<' | 0xef))
-    {
-        return Ok(None);
+            .is_some_and(|b| *b != b'<')
+        {
+            return Ok(None);
+        }
     }
     let invalid = || error(crate::t!("podcast_invalid_feed"));
     let mut reader = NsReader::from_reader(input);
@@ -783,6 +792,29 @@ mod tests {
             &Url::parse("https://example.test/a/feed").unwrap(),
         )
     }
+    #[test]
+    fn direct_feeds_accept_a_utf8_bom_split_across_reads() {
+        let base = Url::parse("https://example.test/feed").unwrap();
+        let stop = AtomicBool::new(false);
+        for xml in [
+            "<rss><channel><title>Show</title><item><enclosure url='/audio'/></item></channel></rss>",
+            "<feed><title>Show</title><entry><link rel='enclosure' href='/audio'/></entry></feed>",
+        ] {
+            let document = format!("\u{feff}<?xml version='1.0'?>{xml}");
+            for capacity in [1, 2, 3] {
+                let play = DirectPlay {
+                    stop: &stop,
+                    feed_recognized: Cell::new(false),
+                };
+                let reader = io::BufReader::with_capacity(capacity, document.as_bytes());
+                let preview = parse_reader(reader, &base, Some(&play))
+                    .unwrap()
+                    .expect("feed");
+                assert_eq!(preview.episodes[0].url, "https://example.test/audio");
+            }
+        }
+    }
+
     #[test]
     fn transcript_namespace_aliases_and_relative_urls_are_preserved() {
         let p = parse_xml(r#"<rss xmlns:p="https://podcastindex.org/namespace/1.0" xmlns:other="https://example.test"><channel><title>Show</title><item><title>Episode</title><enclosure url="audio.mp3"/><p:transcript url="captions.vtt" type="text/vtt" language="zh"/><other:transcript url="wrong.srt" type="application/x-subrip"/></item></channel></rss>"#).unwrap();
