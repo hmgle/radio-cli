@@ -332,7 +332,7 @@ fn direct_play_uses_the_configured_timeout_after_recognizing_a_feed() {
             support::response(stream, 405, "text/plain", b"");
             return;
         }
-        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nConnection: close\r\n\r\n<rss>").unwrap();
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n<rss>").unwrap();
         stream.flush().unwrap();
         thread::sleep(Duration::from_millis(5500));
         let _ = stream.write_all(b"<channel><title>Slow feed</title><item><enclosure url='/episode-eof'/></item></channel></rss>");
@@ -359,6 +359,55 @@ fn direct_play_uses_the_configured_timeout_after_recognizing_a_feed() {
             .unwrap()
             .contains("/episode-eof")
     );
+}
+
+#[test]
+fn declared_feeds_accept_long_xml_prologs() {
+    let comment = format!("<!--{}-->", " ".repeat(19 * 1024));
+    let server = support::Server::new(move |request, stream| {
+        if request.starts_with("HEAD ") {
+            support::response(stream, 405, "text/plain", b"");
+        } else if request.starts_with("GET /rss ") {
+            let feed = format!(
+                "{comment}<rss><channel><title>RSS</title><item><enclosure url='/episode-eof-rss'/></item></channel></rss>"
+            );
+            support::response(
+                stream,
+                200,
+                "Application/RSS+XML; charset=utf-8",
+                feed.as_bytes(),
+            );
+        } else {
+            let feed = format!(
+                "{comment}<feed xmlns='http://www.w3.org/2005/Atom'><title>Atom</title><entry><link rel='enclosure' href='/episode-eof-atom'/></entry></feed>"
+            );
+            support::response(stream, 200, "application/atom+xml", feed.as_bytes());
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mpv = support::fake_mpv(dir.path());
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        toml::to_string(&serde_json::json!({"mpv":mpv})).unwrap(),
+    )
+    .unwrap();
+    for kind in ["rss", "atom"] {
+        let output = radio_with(dir.path(), &config)
+            .args(["play", &format!("{}/{kind}", server.url)])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            fs::read_to_string(mpv.with_extension("commands"))
+                .unwrap()
+                .contains(&format!("/episode-eof-{kind}"))
+        );
+    }
 }
 
 #[test]

@@ -4,12 +4,17 @@ use crate::{
     error::{DomainError, ErrorCode},
 };
 use anyhow::Result;
-use reqwest::Url;
+use bytes::{Buf, Bytes};
+use reqwest::{Response, Url};
 use scraper::{Html, Selector};
 use std::{
-    io::{BufRead, BufReader, Cursor, Read},
+    io::{self, BufRead, BufReader, Cursor, Read},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
+};
+use tokio::{
+    runtime::Runtime,
+    time::{Instant, timeout_at},
 };
 
 pub(crate) struct Playlist {
@@ -43,15 +48,68 @@ fn episode_page(url: &Url) -> bool {
         .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
-fn audio_or_video(response: &reqwest::blocking::Response) -> bool {
-    let mime = response
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn media_type(response: &Response) -> &str {
+    response
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
         .trim()
-        .to_ascii_lowercase();
-    mime.starts_with("audio/") || mime.starts_with("video/")
+}
+
+fn audio_or_video(response: &Response) -> bool {
+    media_type(response)
+        .split_once('/')
+        .is_some_and(|(kind, _)| {
+            kind.eq_ignore_ascii_case("audio") || kind.eq_ignore_ascii_case("video")
+        })
+}
+
+fn declared_feed(response: &Response) -> bool {
+    ["application/rss+xml", "application/atom+xml"]
+        .iter()
+        .any(|mime| media_type(response).eq_ignore_ascii_case(mime))
+}
+
+// Feed parsing uses std::io::Read. Bound network waits while sniffing, then
+// continue reading the same response under reqwest's configured GET timeout.
+struct Body<'a> {
+    runtime: &'a Runtime,
+    response: Response,
+    chunk: Bytes,
+    probe_deadline: Option<Instant>,
+}
+
+impl Read for Body<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        while self.chunk.is_empty() {
+            let chunk = self.runtime.block_on(async {
+                let read = self.response.chunk();
+                match self.probe_deadline {
+                    Some(deadline) => timeout_at(deadline, read)
+                        .await
+                        .map_err(|_| io::ErrorKind::TimedOut)?,
+                    None => read.await,
+                }
+                .map_err(io::Error::other)
+            })?;
+            let Some(chunk) = chunk else {
+                return Ok(0);
+            };
+            self.chunk = chunk;
+        }
+        let n = out.len().min(self.chunk.len());
+        self.chunk.copy_to_slice(&mut out[..n]);
+        Ok(n)
+    }
 }
 
 pub(crate) fn resolve(
@@ -89,30 +147,56 @@ pub(crate) fn resolve(
     {
         return Ok(None);
     }
-    let client = feed::client(config)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let request_timeout = Duration::from_secs(config.settings.request_timeout_secs);
+    let client = reqwest::Client::builder()
+        .user_agent(crate::USER_AGENT)
+        .connect_timeout(Duration::from_secs(config.settings.connect_timeout_secs))
+        .timeout(request_timeout)
+        .redirect(feed::redirect_policy())
+        .build()
+        .map_err(feed::network_error)?;
     let explicit = page || matches!(ext.as_str(), "rss" | "atom" | "xml");
+    let mut known_feed = false;
     if !page {
-        let head = client
-            .head(url.clone())
-            .timeout(Duration::from_secs(
-                config.settings.request_timeout_secs.min(5),
-            ))
-            .send();
+        let head = runtime.block_on(async {
+            client
+                .head(url.clone())
+                .timeout(PROBE_TIMEOUT.min(request_timeout))
+                .send()
+                .await
+        });
         if stop.load(Ordering::Relaxed) {
             return Err(DomainError::new(ErrorCode::Cancelled).into());
         }
-        if head.is_ok_and(|r| r.status().is_success() && audio_or_video(&r)) {
-            return Ok(None);
+        if let Ok(r) = head
+            && r.status().is_success()
+        {
+            if audio_or_video(&r) {
+                return Ok(None);
+            }
+            known_feed = declared_feed(&r);
         }
     }
-    let result = client.get(url).send();
+    let deadline = Instant::now() + PROBE_TIMEOUT.min(request_timeout);
+    let result = runtime.block_on(async {
+        let send = client.get(url).send();
+        if explicit || known_feed {
+            Some(send.await)
+        } else {
+            timeout_at(deadline, send).await.ok()
+        }
+    });
     if stop.load(Ordering::Relaxed) {
         return Err(DomainError::new(ErrorCode::Cancelled).into());
     }
     let response = match result {
-        Ok(r) => r,
-        Err(_) if !explicit => return Ok(None),
-        Err(e) => return Err(feed::network_error(e)),
+        Some(Ok(r)) => r,
+        None => return Ok(None),
+        Some(Err(_)) if !explicit => return Ok(None),
+        Some(Err(e)) => return Err(feed::network_error(e)),
     };
     if !response.status().is_success() {
         if !explicit {
@@ -125,23 +209,36 @@ pub(crate) fn resolve(
         )));
     }
     let base = response.url().clone();
+    if !page && audio_or_video(&response) {
+        return Ok(None);
+    }
+    let sniff = !page && !declared_feed(&response);
+    let body = Body {
+        runtime: &runtime,
+        response,
+        chunk: Bytes::new(),
+        probe_deadline: sniff.then_some(deadline),
+    };
     if page {
         const PAGE_LIMIT: u64 = 2 << 20;
         let mut html = String::new();
-        response.take(PAGE_LIMIT + 1).read_to_string(&mut html)?;
+        body.take(PAGE_LIMIT + 1).read_to_string(&mut html)?;
         if html.len() as u64 > PAGE_LIMIT {
             return Err(error(crate::t!("podcast_limit")));
         }
         return Ok(Some(parse_page(&html, &base)?));
     }
-    if audio_or_video(&response) {
-        return Ok(None);
-    }
-    let mut reader = BufReader::new(response.take(feed::PLAY_LIMIT + 1));
-    let Some(prefix) = feed_prefix(&mut reader).unwrap_or_default() else {
-        return Ok(None);
+    let mut reader = BufReader::new(body.take(feed::PLAY_LIMIT + 1));
+    let prefix = if sniff {
+        let Some(prefix) = feed_prefix(&mut reader).unwrap_or_default() else {
+            return Ok(None);
+        };
+        reader.get_mut().get_mut().probe_deadline = None;
+        prefix
+    } else {
+        Vec::new()
     };
-    let reader = Cursor::new(prefix).chain(reader);
+    let reader = Read::chain(Cursor::new(prefix), reader);
     Ok(
         feed::parse_reader(reader, &base, Some(stop))?.map(|p| Playlist {
             show: crate::clean_text(&p.feed.title),
@@ -232,6 +329,33 @@ fn parse_page(html: &str, base: &Url) -> Result<Playlist> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn slow_unclassified_body_releases_probe_before_the_feed_timeout() {
+        let server = crate::test_support::Server::new(|request, stream| {
+            if request.starts_with("HEAD ") {
+                crate::test_support::response(stream, 405, "text/plain", b"");
+                return;
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n").unwrap();
+            // Hold the body open until the resolver drops the GET connection.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let _ = stream.read(&mut [0; 1]);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.request_timeout_secs = 12;
+        let started = Instant::now();
+        assert!(
+            resolve(&config, &server.url, &AtomicBool::new(false))
+                .unwrap()
+                .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn xiaoyuzhou_matches_episode_share_links_and_resolves_page_audio() {

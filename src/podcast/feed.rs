@@ -38,22 +38,25 @@ pub(crate) fn url(value: &str, base: Option<&Url>) -> Result<Url> {
     u.set_fragment(None);
     Ok(u)
 }
+pub(super) fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|a| {
+        if a.previous().len() >= 5
+            || !matches!(a.url().scheme(), "http" | "https")
+            || !a.url().username().is_empty()
+            || a.url().password().is_some()
+        {
+            a.stop()
+        } else {
+            a.follow()
+        }
+    })
+}
 pub(crate) fn client(config: &Config) -> Result<Client> {
     Client::builder()
         .user_agent(crate::USER_AGENT)
         .connect_timeout(Duration::from_secs(config.settings.connect_timeout_secs))
         .timeout(Duration::from_secs(config.settings.request_timeout_secs))
-        .redirect(reqwest::redirect::Policy::custom(|a| {
-            if a.previous().len() >= 5
-                || !matches!(a.url().scheme(), "http" | "https")
-                || !a.url().username().is_empty()
-                || a.url().password().is_some()
-            {
-                a.stop()
-            } else {
-                a.follow()
-            }
-        }))
+        .redirect(redirect_policy())
         .build()
         .map_err(network_error)
 }
