@@ -1020,14 +1020,15 @@ impl App {
             }
             return;
         }
-        if self.jump_selection.is_none()
-            && view.page.as_ref().is_some_and(|p| {
-                p.requested == self.filter && p.phase == super::worker::PagePhase::Ready
-            })
-            && self.filter != view.filter
+        if view.page.as_ref().is_some_and(|p| {
+            p.requested == self.filter && p.phase == super::worker::PagePhase::Ready
+        }) && self.filter != view.filter
         {
+            // Keep the target UUID while adopting a page clamped after the catalog shrank.
             self.filter = view.filter.clone();
-            self.reset_selection();
+            if self.jump_selection.is_none() {
+                self.reset_selection();
+            }
         }
         if let Some((selected, values)) = &self.filter_edit
             && *selected < 3

@@ -6875,6 +6875,63 @@ fn jump_locates_a_filtered_out_station_on_another_page() {
 }
 
 #[test]
+fn jump_finishes_when_a_shrunken_catalog_returns_an_earlier_page() {
+    for target_remains in [false, true] {
+        let mut data = view();
+        let target = data.status.station.clone().unwrap();
+        let mut app = App::default();
+        app.jump_binding = "gp".into();
+        let (tx, rx) = command::channel(4);
+        app.key(key(KeyCode::Char('g')), &data, &tx);
+        app.key(key(KeyCode::Char('p')), &data, &tx);
+        let request = match rx.try_recv().unwrap() {
+            Command::LocatePlaying { request, .. } => request,
+            _ => panic!("expected station lookup"),
+        };
+        let requested = Filter {
+            offset: 100,
+            limit: 100,
+            ..Filter::default()
+        };
+        data.located = Some(worker::LocatedStation {
+            request,
+            filter: Ok(requested.clone()),
+        });
+        app.reconcile(&data);
+        app.flush_search(&tx);
+        assert!(matches!(rx.try_recv(), Ok(Command::Search(filter)) if filter == requested));
+
+        let mut rows = vec![station("Remaining Station")];
+        if target_remains {
+            rows.push(target.clone());
+        }
+        data.filter = Filter {
+            limit: 100,
+            ..Filter::default()
+        };
+        data.rows = rows.into();
+        data.total = data.rows.len();
+        data.rows_revision += 1;
+        data.page = Some(worker::PageState {
+            generation: 1,
+            requested,
+            phase: worker::PagePhase::Ready,
+        });
+        app.reconcile(&data);
+
+        assert_eq!(app.filter.offset, 0);
+        assert!(app.search_due.is_none());
+        if target_remains {
+            assert_eq!(app.list.selected(), Some(1));
+            assert_eq!(app.selected(&data).unwrap().stationuuid, target.stationuuid);
+            assert_ne!(app.message, crate::t!("jump_loading"));
+        } else {
+            assert_eq!(app.message, crate::t!("jump_unavailable"));
+        }
+    }
+}
+
+#[test]
 fn jump_waits_for_a_fresh_page_even_when_the_filter_is_unchanged() {
     let mut data = view();
     let (tx, rx) = command::channel(2);
