@@ -87,6 +87,9 @@ pub(super) struct View {
     pub geo_revision: u64,
     store_revision: Option<ListRevision>,
     refresh_requested: bool,
+    catalog_request: u64,
+    // Background refreshes retain the identity of the explicit page request.
+    pub rows_request: Option<u64>,
     page_retry_at: Option<Instant>,
     page_retry_attempt: u32,
     // Keep failure history across automatic retries for log deduplication and
@@ -153,6 +156,8 @@ impl View {
             geo_revision: 0,
             store_revision: None,
             refresh_requested: false,
+            catalog_request: 0,
+            rows_request: None,
             page_retry_at: None,
             page_retry_attempt: 0,
             page_failure: None,
@@ -199,6 +204,21 @@ impl View {
                 limit: 100,
                 ..Filter::default()
             },
+        }
+    }
+    fn request_refresh(&mut self) {
+        self.refresh_requested = true;
+        self.page_retry_at = None;
+        self.page_retry_attempt = 0;
+    }
+    pub fn catalog_page_returned(&self, request: u64) -> bool {
+        self.rows_request == Some(request) && self.page_ready(&self.filter)
+    }
+    fn refresh_filter(&self, requested: &Filter) -> Filter {
+        if self.rows_request == Some(self.catalog_request) {
+            self.filter.clone()
+        } else {
+            requested.clone()
         }
     }
     pub fn page_ready(&self, filter: &Filter) -> bool {
@@ -270,6 +290,7 @@ impl View {
         self.immediate_revision += 1;
     }
     fn page_succeeded(&mut self) {
+        self.rows_request = Some(self.catalog_request);
         self.page_retry_at = None;
         self.page_retry_attempt = 0;
         self.page_failure = None;
@@ -461,7 +482,8 @@ pub(super) fn refresh(engine: &Engine, filter: &Filter, view: &Arc<Mutex<View>>)
     let result = refresh_page(engine, filter, view);
     if let Err(error) = &result {
         let mut data = view.lock().unwrap();
-        data.fail_page(filter, format!("{error:#}"));
+        let filter = data.refresh_filter(filter);
+        data.fail_page(&filter, format!("{error:#}"));
     }
     result
 }
@@ -476,15 +498,16 @@ fn refresh_page(engine: &Engine, filter: &Filter, view: &Arc<Mutex<View>>) -> Re
             data.store_revision = Some(store_revision);
             data.refresh_requested = false;
             data.page_retry_at = None;
+            let filter = data.refresh_filter(filter);
             let generation = sender.page(filter.clone(), store_revision, note);
-            let phase = if data.page_ready(filter) {
+            let phase = if data.page_ready(&filter) {
                 PagePhase::Refreshing
             } else {
                 PagePhase::Loading
             };
             data.page = Some(PageState {
                 generation,
-                requested: filter.clone(),
+                requested: filter,
                 phase,
             });
             data.revision += 1;
@@ -527,13 +550,6 @@ fn refresh_page(engine: &Engine, filter: &Filter, view: &Arc<Mutex<View>>) -> Re
     Ok(())
 }
 
-fn request_refresh(view: &Arc<Mutex<View>>) {
-    let mut data = view.lock().unwrap();
-    data.refresh_requested = true;
-    data.page_retry_at = None;
-    data.page_retry_attempt = 0;
-}
-
 pub(super) fn refresh_if_needed(
     engine: &Engine,
     filter: &Filter,
@@ -549,7 +565,8 @@ pub(super) fn refresh_if_needed(
                 || recording_ended
                 || data.page_retry_at.is_none_or(|at| Instant::now() >= at)
             {
-                data.fail_page(filter, format!("{error:#}"));
+                let filter = data.refresh_filter(filter);
+                data.fail_page(&filter, format!("{error:#}"));
             }
             return Ok(());
         }
@@ -592,8 +609,7 @@ fn favorite_changed(store: &Store, view: &Arc<Mutex<View>>, uuid: &str, add: boo
     if let Some(station) = data.inspected.as_mut().filter(|s| s.stationuuid == uuid) {
         station.favorite = add;
     }
-    drop(data);
-    request_refresh(view);
+    data.request_refresh();
     Ok(())
 }
 
@@ -771,7 +787,7 @@ pub(super) fn execute(
                 data.facets_loading = false;
             }
         }
-        Command::Search(value) => {
+        Command::Search(value, request) => {
             view.lock().unwrap().stop_podcast_poll(engine);
             let source = if value.geo.is_some() {
                 super::state::Source::Explore
@@ -786,8 +802,10 @@ pub(super) fn execute(
                 view.lock().unwrap().fail_operation(&format!("{error:#}"));
             }
             *filter = value;
-            view.lock().unwrap().inspected = None;
-            request_refresh(view);
+            let mut data = view.lock().unwrap();
+            data.inspected = None;
+            data.catalog_request = request;
+            data.request_refresh();
         }
         Command::Play(uuid) => engine.play(&uuid)?,
         Command::PlayRecording(id) => engine.play_recording(&id)?,
@@ -854,8 +872,9 @@ pub(super) fn execute(
                     crate::t!("station_backups_updated", "uuid" => uuid, "urls" => urls.join(" · "))
                 }
             };
-            view.lock().unwrap().log(&output);
-            request_refresh(view);
+            let mut data = view.lock().unwrap();
+            data.log(&output);
+            data.request_refresh();
         }
         Command::Sync(accept_shrink) => {
             if job.is_some() {
@@ -894,16 +913,18 @@ pub(super) fn execute(
                 bail!(crate::t!("catalog_task_missing"));
             }
         }
-        Command::Recordings(value) => {
+        Command::Recordings(value, request) => {
             view.lock().unwrap().stop_podcast_poll(engine);
             if let Err(error) = engine.save_preference("pref_source", "recordings") {
                 view.lock().unwrap().fail_operation(&format!("{error:#}"));
             }
             *filter = value;
             filter.recordings = true;
-            request_refresh(view);
+            let mut data = view.lock().unwrap();
+            data.catalog_request = request;
+            data.request_refresh();
         }
-        Command::Refresh => request_refresh(view),
+        Command::Refresh => view.lock().unwrap().request_refresh(),
         Command::Backups(uuid) => load_backups(engine.store(), &uuid, view),
         Command::Info(uuid, request) => {
             let result = match engine
@@ -976,12 +997,7 @@ pub(super) fn run(
     let mut was_recording = false;
     let result = (|| -> Result<()> {
         while !stop.load(Ordering::Relaxed) {
-            let received = commands.recv_timeout(Duration::from_millis(100));
-            let explicit_page = matches!(
-                received.as_ref(),
-                Ok(Command::Search(_) | Command::Recordings(_))
-            );
-            match received {
+            match commands.recv_timeout(Duration::from_millis(100)) {
                 Ok(command) => {
                     if let Err(error) = execute(command, &mut engine, &mut filter, &mut job, &view)
                     {
@@ -1030,9 +1046,9 @@ pub(super) fn run(
                 };
                 let text = data.task.clone();
                 data.log(&text);
+                data.request_refresh();
                 drop(data);
                 drop(active);
-                request_refresh(&view);
             }
             let repeat = {
                 let mut data = view.lock().unwrap();
@@ -1141,16 +1157,6 @@ pub(super) fn run(
             engine.request_artwork(view.lock().unwrap().artwork_station.clone());
             if let Err(error) = engine.tick() {
                 view.lock().unwrap().fail_operation(&format!("{error:#}"));
-            }
-            if !explicit_page {
-                let data = view.lock().unwrap();
-                if data
-                    .page
-                    .as_ref()
-                    .is_some_and(|p| p.requested == filter && p.phase == PagePhase::Ready)
-                {
-                    filter = data.filter.clone();
-                }
             }
             refresh_if_needed(
                 &engine,
@@ -1288,9 +1294,9 @@ mod tests {
             let initial_offset = wait_for_request(&requested, 1);
             let new_offset = if initial_offset.is_some() {
                 let command = if explicit_search {
-                    command::Command::Search(requested.clone())
+                    command::Command::Search(requested.clone(), 1)
                 } else if recordings_page {
-                    command::Command::Recordings(requested.clone())
+                    command::Command::Recordings(requested.clone(), 1)
                 } else {
                     command::Command::Station(crate::service::StationCommand::Add {
                         name: "Station 100".into(),

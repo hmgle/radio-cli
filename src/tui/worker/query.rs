@@ -703,11 +703,14 @@ mod tests {
         .unwrap();
         assert_eq!(engine.status().volume, 37);
         worker::execute(
-            Command::Search(Filter {
-                query: "missing".into(),
-                limit: 100,
-                ..Filter::default()
-            }),
+            Command::Search(
+                Filter {
+                    query: "missing".into(),
+                    limit: 100,
+                    ..Filter::default()
+                },
+                1,
+            ),
             &mut engine,
             &mut filter,
             &mut job,
@@ -1037,11 +1040,14 @@ mod tests {
             worker::refresh_if_needed(&engine, &filter, &view, false).unwrap();
             waiting.recv_timeout(Duration::from_secs(3)).unwrap();
             worker::execute(
-                Command::Search(Filter {
-                    query: "latest request".into(),
-                    limit: 100,
-                    ..Filter::default()
-                }),
+                Command::Search(
+                    Filter {
+                        query: "latest request".into(),
+                        limit: 100,
+                        ..Filter::default()
+                    },
+                    1,
+                ),
                 &mut engine,
                 &mut filter,
                 &mut None,
@@ -1274,11 +1280,14 @@ mod tests {
         worker::refresh_if_needed(&engine, &filter, &view, false).unwrap();
         let mut job = None;
         for command in [
-            Command::Search(Filter {
-                query: "needle".into(),
-                ..filter.clone()
-            }),
-            Command::Recordings(filter.clone()),
+            Command::Search(
+                Filter {
+                    query: "needle".into(),
+                    ..filter.clone()
+                },
+                1,
+            ),
+            Command::Recordings(filter.clone(), 2),
             Command::Refresh,
         ] {
             worker::execute(command, &mut engine, &mut filter, &mut job, &view).unwrap();

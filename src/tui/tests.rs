@@ -1192,6 +1192,7 @@ fn view() -> View {
         source_url: "https://example.com/backup".into(),
     });
     data.rows = vec![selected, station("Another Station")].into();
+    data.rows_request = Some(0);
     data.page = Some(worker::PageState {
         generation: 0,
         requested: data.filter.clone(),
@@ -1756,7 +1757,7 @@ fn territory_filter_displays_names_but_selects_original_codes() {
     app.key(key(KeyCode::Down), &data, &sender);
     app.key(key(KeyCode::Enter), &data, &sender);
     assert_eq!(app.filter.country.as_deref(), Some("TW"));
-    assert!(matches!(receiver.try_recv(), Ok(Command::Search(filter))
+    assert!(matches!(receiver.try_recv(), Ok(Command::Search(filter, _))
         if filter.country.as_deref() == Some("TW")));
 
     app.key(key(KeyCode::Char('F')), &data, &sender);
@@ -2273,10 +2274,11 @@ fn source_preferences_are_persisted_by_the_owner_and_restored_when_enabled() {
         ..Filter::default()
     };
     let mut job = None;
-    for source in Source::ALL
-        .into_iter()
-        .filter(|source| !source.is_podcast())
-    {
+    for (request, source) in (1..).zip(
+        Source::ALL
+            .into_iter()
+            .filter(|source| !source.is_podcast()),
+    ) {
         let value = Filter {
             geo: (source == Source::Explore)
                 .then_some(crate::geo::GeoFilter::Cell(crate::geo::GeoBounds::default())),
@@ -2286,9 +2288,9 @@ fn source_preferences_are_persisted_by_the_owner_and_restored_when_enabled() {
             ..Filter::default()
         };
         let command = if source == Source::Recordings {
-            Command::Recordings(value)
+            Command::Recordings(value, request)
         } else {
-            Command::Search(value)
+            Command::Search(value, request)
         };
         worker::execute(command, &mut engine, &mut filter, &mut job, &data).unwrap();
         assert_eq!(
@@ -2334,7 +2336,7 @@ fn filter_popup_selects_local_candidates_with_the_keyboard() {
     app.key(key(KeyCode::Enter), &data, &sender);
     assert_eq!(app.filter.country.as_deref(), Some("FR"));
     assert!(
-        matches!(receiver.try_recv(), Ok(Command::Search(filter)) if filter.country.as_deref() == Some("FR"))
+        matches!(receiver.try_recv(), Ok(Command::Search(filter, _)) if filter.country.as_deref() == Some("FR"))
     );
 }
 
@@ -2392,7 +2394,7 @@ fn clear_filters_keeps_source_and_pagination_size() {
             }
         );
         assert!(app.filter_edit.is_none());
-        assert!(matches!(receiver.try_recv(), Ok(Command::Search(_))));
+        assert!(matches!(receiver.try_recv(), Ok(Command::Search(..))));
     }
 }
 
@@ -2640,7 +2642,7 @@ fn modes_route_text_without_triggering_normal_actions_and_restore_search() {
     let searches: Vec<_> = receiver
         .try_iter()
         .filter_map(|c| {
-            if let Command::Search(filter) = c {
+            if let Command::Search(filter, _) = c {
                 Some(filter.query)
             } else {
                 None
@@ -2993,7 +2995,7 @@ fn full_queue_retries_every_view_query_with_latest_filter() {
     data.total = 200;
     for action in 0..5 {
         let (tx, rx) = command::channel(1);
-        tx.send(Command::Search(data.filter.clone())).unwrap();
+        tx.send(Command::Search(data.filter.clone(), 1)).unwrap();
         let mut app = App::default();
         match action {
             0 => app.key(key(KeyCode::Char(']')), &data, &tx),
@@ -3018,8 +3020,8 @@ fn full_queue_retries_every_view_query_with_latest_filter() {
         app.flush_search(&tx);
         assert!(app.search_due.is_none());
         match rx.recv().unwrap() {
-            Command::Search(filter) => assert_eq!(filter, app.filter),
-            Command::Recordings(_) => assert_eq!(app.source, Source::Recordings),
+            Command::Search(filter, _) => assert_eq!(filter, app.filter),
+            Command::Recordings(..) => assert_eq!(app.source, Source::Recordings),
             _ => panic!("expected retryable query"),
         }
     }
@@ -3342,10 +3344,12 @@ fn slow_recording_verification_does_not_hold_media_controls_or_shutdown() {
 #[test]
 fn priority_controls_bypass_a_full_query_queue() {
     let (sender, receiver) = command::channel(1);
-    sender.try_send(Command::Search(Filter::default())).unwrap();
+    sender
+        .try_send(Command::Search(Filter::default(), 1))
+        .unwrap();
     sender.try_send(Command::Stop).unwrap();
     assert!(matches!(receiver.try_recv().unwrap(), Command::Stop));
-    assert!(matches!(receiver.try_recv().unwrap(), Command::Search(_)));
+    assert!(matches!(receiver.try_recv().unwrap(), Command::Search(..)));
 }
 
 #[test]
@@ -3548,7 +3552,7 @@ fn source_commands_submit_only_the_requested_page() {
         app.editor.set(line);
         app.key(key(KeyCode::Enter), &data, &sender);
         let filter = match receiver.try_recv().unwrap() {
-            Command::Search(filter) | Command::Recordings(filter) => filter,
+            Command::Search(filter, _) | Command::Recordings(filter, _) => filter,
             _ => panic!("expected a source query"),
         };
         assert_eq!(app.source, source);
@@ -4676,7 +4680,7 @@ fn escaping_the_search_restores_the_page_and_selected_row() {
     let searches: Vec<_> = rx
         .try_iter()
         .filter_map(|c| match c {
-            Command::Search(filter) => Some((filter.query, filter.offset)),
+            Command::Search(filter, _) => Some((filter.query, filter.offset)),
             _ => None,
         })
         .collect();
@@ -4728,7 +4732,7 @@ fn confirming_a_search_keeps_the_new_query_and_starts_at_the_first_page() {
     app.key(key(KeyCode::Char('z')), &data, &tx);
     app.key(key(KeyCode::Enter), &data, &tx);
     assert_eq!((app.filter.query.as_str(), app.filter.offset), ("z", 0));
-    assert!(matches!(rx.try_recv(), Ok(Command::Search(f)) if f.query == "z" && f.offset == 0));
+    assert!(matches!(rx.try_recv(), Ok(Command::Search(f, _)) if f.query == "z" && f.offset == 0));
 
     // A later, untouched search does not remember the old origin.
     app.key(key(KeyCode::Char('/')), &data, &tx);
@@ -4740,7 +4744,7 @@ fn confirming_a_search_keeps_the_new_query_and_starts_at_the_first_page() {
 fn searched_offsets(rx: &command::CommandReceiver) -> Vec<usize> {
     rx.try_iter()
         .filter_map(|c| match c {
-            Command::Search(filter) => Some(filter.offset),
+            Command::Search(filter, _) => Some(filter.offset),
             _ => None,
         })
         .collect()
@@ -5276,7 +5280,7 @@ fn station_refresh_does_not_read_recordings_until_that_source_is_selected() {
     };
     let mut job = None;
     worker::execute(
-        Command::Search(filter.clone()),
+        Command::Search(filter.clone(), 1),
         &mut engine,
         &mut filter,
         &mut job,
@@ -5287,7 +5291,7 @@ fn station_refresh_does_not_read_recordings_until_that_source_is_selected() {
     assert_eq!(data.lock().unwrap().rows.len(), 1);
     assert_eq!(data.lock().unwrap().recordings_revision, 0);
     worker::execute(
-        Command::Recordings(filter.clone()),
+        Command::Recordings(filter.clone(), 2),
         &mut engine,
         &mut filter,
         &mut job,
@@ -6026,7 +6030,7 @@ fn owner_coalesces_refreshes_and_loads_only_selected_backups() {
     };
     let mut job = None;
     worker::execute(
-        Command::Search(filter.clone()),
+        Command::Search(filter.clone(), 1),
         &mut engine,
         &mut filter,
         &mut job,
@@ -6111,7 +6115,7 @@ fn chinese_country_prefix_candidates_render_and_select_codes() {
     assert_eq!(app.facet_index, Some(0));
     app.key(key(KeyCode::Enter), &data, &sender);
     assert_eq!(app.filter.country.as_deref(), Some("CN"));
-    assert!(matches!(receiver.try_recv(), Ok(Command::Search(filter))
+    assert!(matches!(receiver.try_recv(), Ok(Command::Search(filter, _))
         if filter.country.as_deref() == Some("CN")));
 }
 
@@ -6151,7 +6155,7 @@ fn country_alias_prefix_candidates_render_and_select_original_codes() {
         assert_eq!(app.facet_prefix, prefix);
         app.key(key(KeyCode::Enter), &data, &sender);
         assert_eq!(app.filter.country.as_deref(), Some(selected));
-        assert!(matches!(receiver.try_recv(), Ok(Command::Search(filter))
+        assert!(matches!(receiver.try_recv(), Ok(Command::Search(filter, _))
             if filter.country.as_deref() == Some(selected)));
     }
 }
@@ -6256,7 +6260,7 @@ fn narrow_details_focus_and_recording_random_match_the_visible_source() {
     assert_eq!(app.filter_summary.width, 0);
     app.key(key(KeyCode::Char('n')), &data, &tx);
     assert_eq!(app.source, Source::Stations);
-    assert!(matches!(rx.recv().unwrap(), Command::Search(_)));
+    assert!(matches!(rx.recv().unwrap(), Command::Search(..)));
     assert!(matches!(rx.recv().unwrap(), Command::Random(filter) if !filter.recordings));
 }
 
@@ -6544,7 +6548,7 @@ fn explicit_search_supersedes_a_pending_station_lookup() {
     app.mode = Mode::Command;
     app.editor.begin("search jazz");
     app.key(key(KeyCode::Enter), &data, &tx);
-    assert!(matches!(rx.try_recv(), Ok(Command::Search(filter)) if filter.query == "jazz"));
+    assert!(matches!(rx.try_recv(), Ok(Command::Search(filter, _)) if filter.query == "jazz"));
     data.located = Some(worker::LocatedStation {
         request,
         filter: Ok(Filter::default()),
@@ -6625,7 +6629,7 @@ fn startup_feed_preserves_station_search_before_debounce() {
         assert_eq!(app.filter.query, if typed { "jazz" } else { "" });
         assert_eq!(app.editor.text, app.filter.query);
         app.key(key(KeyCode::Enter), &data, &tx);
-        assert!(matches!(rx.try_recv(), Ok(Command::Search(f)) if f == app.filter));
+        assert!(matches!(rx.try_recv(), Ok(Command::Search(f, _)) if f == app.filter));
     }
 }
 
@@ -6716,7 +6720,10 @@ fn jump_from_an_opened_feed_selects_the_station_in_cached_and_fetched_pages() {
             });
             app.reconcile(&data);
             app.flush_search(&tx);
-            assert!(matches!(rx.try_recv(), Ok(Command::Search(_))));
+            let Command::Search(_, request) = rx.try_recv().unwrap() else {
+                panic!("expected station query")
+            };
+            data.rows_request = Some(request);
             Arc::make_mut(&mut data.rows).push(playing.clone());
             data.rows_revision += 1;
         }
@@ -6814,7 +6821,7 @@ fn jump_locates_a_filtered_out_station_on_another_page() {
     };
     let mut job = None;
     worker::execute(
-        Command::Search(filter.clone()),
+        Command::Search(filter.clone(), 0),
         &mut engine,
         &mut filter,
         &mut job,
@@ -6876,7 +6883,8 @@ fn jump_locates_a_filtered_out_station_on_another_page() {
 
 #[test]
 fn jump_finishes_when_a_shrunken_catalog_returns_an_earlier_page() {
-    for target_remains in [false, true] {
+    for (target_remains, refreshed) in [(false, false), (true, false), (false, true), (true, true)]
+    {
         let mut data = view();
         let target = data.status.station.clone().unwrap();
         let mut app = App::default();
@@ -6899,7 +6907,11 @@ fn jump_finishes_when_a_shrunken_catalog_returns_an_earlier_page() {
         });
         app.reconcile(&data);
         app.flush_search(&tx);
-        assert!(matches!(rx.try_recv(), Ok(Command::Search(filter)) if filter == requested));
+        let Command::Search(filter, request) = rx.try_recv().unwrap() else {
+            panic!("expected station query")
+        };
+        assert_eq!(filter, requested);
+        data.rows_request = Some(request);
 
         let mut rows = vec![station("Remaining Station")];
         if target_remains {
@@ -6913,8 +6925,12 @@ fn jump_finishes_when_a_shrunken_catalog_returns_an_earlier_page() {
         data.total = data.rows.len();
         data.rows_revision += 1;
         data.page = Some(worker::PageState {
-            generation: 1,
-            requested,
+            generation: if refreshed { 2 } else { 1 },
+            requested: if refreshed {
+                data.filter.clone()
+            } else {
+                requested
+            },
             phase: worker::PagePhase::Ready,
         });
         app.reconcile(&data);
@@ -6967,7 +6983,7 @@ fn jump_ignores_page_clamping_from_a_preceding_catalog_query() {
     assert_eq!(app.filter.offset, 100);
 
     app.flush_search(&tx);
-    assert!(matches!(rx.try_recv(), Ok(Command::Search(filter)) if filter == target_filter));
+    assert!(matches!(rx.try_recv(), Ok(Command::Search(filter, _)) if filter == target_filter));
 }
 
 #[test]
@@ -6988,8 +7004,12 @@ fn jump_waits_for_a_fresh_page_even_when_the_filter_is_unchanged() {
     });
     app.reconcile(&data);
     app.flush_search(&tx);
-    rx.try_recv().unwrap();
+    let Command::Search(_, request) = rx.try_recv().unwrap() else {
+        panic!("expected station query")
+    };
+    data.rows_revision += 1; // The preceding request refreshed again.
     app.reconcile(&data); // A slow refresh must not replace the target UUID with row zero.
+    data.rows_request = Some(request);
     Arc::make_mut(&mut data.rows).push(data.status.station.clone().unwrap());
     data.rows_revision += 1;
     app.reconcile(&data);
@@ -7043,7 +7063,10 @@ fn jump_locates_the_last_requested_station_after_a_failure_without_replaying() {
     });
     app.reconcile(&data);
     app.flush_search(&tx);
-    assert!(matches!(rx.try_recv(), Ok(Command::Search(_))));
+    let Command::Search(_, request) = rx.try_recv().unwrap() else {
+        panic!("expected station query")
+    };
+    data.rows_request = Some(request);
     Arc::make_mut(&mut data.rows).push(data.status.station.clone().unwrap());
     data.rows_revision += 1;
     app.reconcile(&data);
@@ -7106,7 +7129,7 @@ fn small_terminal_blocks_actions_and_defers_search_until_visible() {
         assert!(app.search_due.is_some());
         app.update_size(80, 24);
         app.flush_search(&sender);
-        assert!(matches!(receiver.try_recv(), Ok(Command::Search(_))));
+        assert!(matches!(receiver.try_recv(), Ok(Command::Search(..))));
         assert!(app.search_due.is_none());
     }
     let mut app = App::default();
@@ -7299,7 +7322,7 @@ fn page_failure_disables_stale_objects_and_retries_the_current_filter() {
         app.key(key(KeyCode::Esc), &data, &sender);
         app.key(key(KeyCode::F(5)), &data, &sender);
         let filter = match receiver.try_recv().unwrap() {
-            Command::Search(f) | Command::Recordings(f) => f,
+            Command::Search(f, _) | Command::Recordings(f, _) => f,
             _ => panic!("expected retry"),
         };
         assert_eq!(filter, app.filter);
@@ -7410,7 +7433,9 @@ fn mouse_hits_only_clear_label_and_modal_wheel_stays_in_modal() {
         &data,
         &sender,
     );
-    assert!(matches!(receiver.try_recv(), Ok(Command::Search(filter)) if filter.query.is_empty()));
+    assert!(
+        matches!(receiver.try_recv(), Ok(Command::Search(filter, _)) if filter.query.is_empty())
+    );
     app.help = true;
     app.mouse(
         event(MouseEventKind::ScrollDown, clear.x, clear.y),
@@ -7541,9 +7566,9 @@ fn source_preference_write_failure_does_not_block_list_queries() {
         };
         worker::execute(
             if recordings {
-                Command::Recordings(requested.clone())
+                Command::Recordings(requested.clone(), 2)
             } else {
-                Command::Search(requested.clone())
+                Command::Search(requested.clone(), 1)
             },
             &mut engine,
             &mut filter,
@@ -7584,7 +7609,7 @@ fn explore_click_selects_exact_cell_without_playing_and_ignores_gutters() {
     app.mouse(click(area.x + 2, area.y + 2), &data, &sender);
     assert_eq!(app.map.cursor, point);
     assert_eq!(app.filter.geo, Some(crate::geo::GeoFilter::Cell(expected)));
-    assert!(matches!(receiver.try_recv(), Ok(Command::Search(_))));
+    assert!(matches!(receiver.try_recv(), Ok(Command::Search(..))));
     assert!(receiver.try_recv().is_err());
     app.mouse(click(area.x - 1, area.y), &data, &sender);
     assert!(receiver.try_recv().is_err());
@@ -7669,7 +7694,7 @@ fn explore_narrow_layout_and_country_selection_remain_keyboard_accessible() {
     app.key(key(KeyCode::Enter), &data, &sender);
     assert_eq!(app.filter.geo, Some(crate::geo::GeoFilter::Missing));
     assert_eq!(app.filter.country.as_deref(), Some(""));
-    assert!(matches!(receiver.try_recv(), Ok(Command::Search(_))));
+    assert!(matches!(receiver.try_recv(), Ok(Command::Search(..))));
     app.key(key(KeyCode::Char('c')), &data, &sender);
     assert!(app.map.chooser);
     app.key(key(KeyCode::Esc), &data, &sender);
@@ -7745,7 +7770,7 @@ fn explore_refresh_keeps_the_matching_map_visible_and_resubmits_once() {
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
     assert!(app.update_map(&mut live, &data, &sender));
-    assert!(matches!(receiver.try_recv(), Ok(Command::Search(_))));
+    assert!(matches!(receiver.try_recv(), Ok(Command::Search(..))));
     let submitted = app.map.submitted.clone();
     let request = submitted.as_ref().unwrap().0.clone();
     data.map_image = Some(Arc::new(super::map::Image {
@@ -7766,7 +7791,7 @@ fn explore_refresh_keeps_the_matching_map_visible_and_resubmits_once() {
     terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
     let before = terminal.backend().buffer().clone();
     app.key(key(KeyCode::F(5)), &data, &sender);
-    assert!(matches!(receiver.try_recv(), Ok(Command::Search(_))));
+    assert!(matches!(receiver.try_recv(), Ok(Command::Search(..))));
     assert_eq!(app.map.submitted, submitted);
     terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
     assert_eq!(terminal.backend().buffer(), &before);
@@ -7848,7 +7873,7 @@ fn clearing_explore_filters_keeps_the_selected_cell() {
         &data,
         &sender,
     );
-    let Ok(Command::Search(filter)) = receiver.try_recv() else {
+    let Ok(Command::Search(filter, _)) = receiver.try_recv() else {
         panic!("expected filter refresh")
     };
     assert_eq!(filter.geo, Some(cell));
@@ -9044,7 +9069,7 @@ fn podcast_jump_preserves_the_details_view_and_subtitle_reading_position() {
                         assert_eq!(app.source, Source::Stations);
                         assert_eq!(app.focus, Focus::Details);
                         assert_eq!(app.filter.query, "original search");
-                        assert!(matches!(receiver.try_recv().unwrap(), Command::Search(_)));
+                        assert!(matches!(receiver.try_recv().unwrap(), Command::Search(..)));
                     }
                     terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
                     assert_eq!(app.subtitle_details, panel != "info");

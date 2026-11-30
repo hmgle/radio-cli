@@ -556,9 +556,10 @@ pub(super) struct App {
     pub jump_binding: String,
     jump_progress: usize,
     jump_last: Option<Instant>,
+    catalog_request: u64,
     jump_request: u64,
     pending_jump: Option<PendingJump>,
-    jump_selection: Option<(String, u64)>,
+    jump_selection: Option<String>,
     pub mouse_enabled: bool,
     pub clipboard: Option<String>,
     pub filter_input: Editor,
@@ -632,6 +633,7 @@ impl Default for App {
             jump_binding: "''".into(),
             jump_progress: 0,
             jump_last: None,
+            catalog_request: 0,
             jump_request: 0,
             pending_jump: None,
             jump_selection: None,
@@ -972,7 +974,7 @@ impl App {
                     self.show_station_page();
                     self.filter = filter.clone();
                     self.reset_selection();
-                    self.jump_selection = Some((uuid, view.rows_revision));
+                    self.jump_selection = Some(uuid);
                     self.rows_revision = u64::MAX;
                     self.search_due = Some(Instant::now());
                     self.message = crate::t!("jump_loading").into();
@@ -1020,16 +1022,18 @@ impl App {
             }
             return;
         }
-        if view.page.as_ref().is_some_and(|p| {
-            p.requested == self.filter && p.phase == super::worker::PagePhase::Ready
-        }) && self.filter != view.filter
-            && self
-                .jump_selection
-                .as_ref()
-                .is_none_or(|(_, revision)| *revision != view.rows_revision)
+        // Refreshes can replace a clamped page before the UI observes it.
+        // Each explicit search has one identity across all its refreshes.
+        let current_page =
+            self.search_due.is_none() && view.catalog_page_returned(self.catalog_request);
+        if current_page
+            && view.filter.offset < self.filter.offset
+            && (Filter {
+                offset: view.filter.offset,
+                ..self.filter.clone()
+            }) == view.filter
         {
-            // Keep the target UUID while adopting a page clamped after the catalog shrank.
-            self.filter = view.filter.clone();
+            self.filter.offset = view.filter.offset;
             if self.jump_selection.is_none() {
                 self.reset_selection();
             }
@@ -1044,11 +1048,11 @@ impl App {
                     .position(|facet| facet.value == values[*selected]);
         }
 
-        if let Some((_, revision)) = &self.jump_selection {
-            if !view.page_ready(&self.filter) || *revision == view.rows_revision {
+        if self.jump_selection.is_some() {
+            if !current_page || view.filter != self.filter {
                 return;
             }
-            let (uuid, _) = self.jump_selection.take().unwrap();
+            let uuid = self.jump_selection.take().unwrap();
             if let Some(index) = view.rows.iter().position(|row| row.stationuuid == uuid) {
                 self.list.select(Some(index));
                 self.selected_id = Some(uuid);
@@ -1209,8 +1213,8 @@ impl App {
         let browsing = matches!(
             command,
             Command::PodcastRequest { .. }
-                | Command::Search(_)
-                | Command::Recordings(_)
+                | Command::Search(..)
+                | Command::Recordings(..)
                 | Command::RestorePodcast { .. }
         );
         match sender.try_send(command) {
@@ -1245,6 +1249,7 @@ impl App {
         if self.too_small {
             return;
         }
+        let next_request = self.catalog_request.wrapping_add(1);
         let command = if self.source.is_podcast() {
             if let Some(action) = self
                 .podcast_directory
@@ -1267,12 +1272,15 @@ impl App {
                 ))
             }
         } else if self.source == Source::Recordings {
-            Command::Recordings(self.filter.clone())
+            Command::Recordings(self.filter.clone(), next_request)
         } else {
-            Command::Search(self.filter.clone())
+            Command::Search(self.filter.clone(), next_request)
         };
         // Loading the page returned by a lookup must preserve its target row.
         if self.submit(sender, command, PageIntent::LoadCurrent) {
+            if !self.source.is_podcast() {
+                self.catalog_request = next_request;
+            }
             self.search_due = None;
         } else {
             self.search_due = Some(Instant::now() + Duration::from_millis(200));

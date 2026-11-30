@@ -137,7 +137,7 @@ pub(super) enum Command {
     },
     Backups(String),
     Station(crate::service::StationCommand),
-    Search(Filter),
+    Search(Filter, u64),
     Play(String),
     PlayRecording(String),
     DeleteRecording {
@@ -161,7 +161,7 @@ pub(super) enum Command {
     },
     Sync(bool),
     Cancel,
-    Recordings(Filter),
+    Recordings(Filter, u64),
     Info(String, u64),
     Refresh,
     Doctor,
