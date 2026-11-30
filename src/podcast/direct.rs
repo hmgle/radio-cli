@@ -158,7 +158,6 @@ pub(crate) fn resolve(
         .redirect(feed::redirect_policy())
         .build()
         .map_err(feed::network_error)?;
-    let explicit = page || matches!(ext.as_str(), "rss" | "atom" | "xml");
     let mut known_feed = matches!(ext.as_str(), "rss" | "atom");
     if !page {
         let head = runtime.block_on(async {
@@ -196,11 +195,11 @@ pub(crate) fn resolve(
     let response = match result {
         Some(Ok(r)) => r,
         None => return Ok(None),
-        Some(Err(_)) if !explicit => return Ok(None),
+        Some(Err(_)) if probe_deadline.is_some() => return Ok(None),
         Some(Err(e)) => return Err(feed::network_error(e)),
     };
     if !response.status().is_success() {
-        if !explicit {
+        if probe_deadline.is_some() {
             return Ok(None);
         }
         return Err(error(&format!(
@@ -336,6 +335,26 @@ fn parse_page(html: &str, base: &Url) -> Result<Playlist> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn rejected_probes_for_unclassified_xml_urls_fall_back_to_playback() {
+        let server = crate::test_support::Server::new(|request, stream| {
+            let status = if request.starts_with("HEAD ") {
+                405
+            } else {
+                403
+            };
+            crate::test_support::response(stream, status, "text/plain", b"");
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let url = format!("{}/live.xml", server.url);
+        assert!(
+            resolve(&config, &url, &AtomicBool::new(false))
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn binary_audio_at_a_feed_path_goes_to_the_player() {
