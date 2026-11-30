@@ -6451,6 +6451,36 @@ fn facets_query_only_the_latest_field_and_bound_results() {
 }
 
 #[test]
+fn newer_episode_lookup_supersedes_station_result_in_same_snapshot() {
+    let (mut app, mut data) = podcast_action_view();
+    let episode = data.status.episode.take();
+    let (tx, rx) = command::channel(4);
+    for _ in 0..2 {
+        app.key(key(KeyCode::Char('\'')), &data, &tx);
+    }
+    let Command::LocatePlaying { request: older, .. } = rx.try_recv().unwrap() else {
+        panic!("expected station lookup")
+    };
+    data.status.episode = episode;
+    app.mode = Mode::Command;
+    app.editor.begin("podcast current");
+    app.key(key(KeyCode::Enter), &data, &tx);
+    let Command::LocateEpisode { request: newer, .. } = rx.try_recv().unwrap() else {
+        panic!("expected episode lookup")
+    };
+    data.located = Some(worker::LocatedStation {
+        request: older,
+        filter: Ok(Filter::default()),
+    });
+    data.located_episode = Some((newer, Ok(("new-feed".into(), 100))));
+    app.reconcile(&data);
+    app.reconcile(&data);
+    assert_eq!(app.source, Source::Podcasts);
+    assert_eq!(app.podcast_feed.as_deref(), Some("new-feed"));
+    assert_eq!(app.filter.offset, 100);
+}
+
+#[test]
 fn escape_from_station_lookup_ignores_late_results() {
     for lookup_already_delivered in [false, true] {
         let mut data = view();
