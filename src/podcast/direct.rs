@@ -7,7 +7,7 @@ use anyhow::Result;
 use reqwest::Url;
 use scraper::{Html, Selector};
 use std::{
-    io::{BufReader, Read},
+    io::{BufRead, BufReader, Cursor, Read},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -76,39 +76,26 @@ pub(crate) fn resolve(
         return Ok(None);
     }
     let client = feed::client(config)?;
-    if !page && !matches!(ext.as_str(), "rss" | "atom" | "xml") {
-        let response = client
-            .head(url.clone())
-            .timeout(Duration::from_secs(5))
-            .send();
-        if stop.load(Ordering::Relaxed) {
-            return Err(DomainError::new(ErrorCode::Cancelled).into());
-        }
-        let is_xml = response
-            .ok()
-            .filter(|r| r.status().is_success())
-            .is_some_and(|r| {
-                let mime = r
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                matches!(
-                    mime.as_str(),
-                    "application/rss+xml" | "application/atom+xml" | "application/xml" | "text/xml"
-                )
-            });
-        if !is_xml {
+    let explicit = page || matches!(ext.as_str(), "rss" | "atom" | "xml");
+    let mut request = client.get(url);
+    if !explicit {
+        request = request.timeout(Duration::from_secs(
+            config.settings.request_timeout_secs.min(5),
+        ));
+    }
+    let result = request.send();
+    if stop.load(Ordering::Relaxed) {
+        return Err(DomainError::new(ErrorCode::Cancelled).into());
+    }
+    let response = match result {
+        Ok(r) => r,
+        Err(_) if !explicit => return Ok(None),
+        Err(e) => return Err(feed::network_error(e)),
+    };
+    if !response.status().is_success() {
+        if !explicit {
             return Ok(None);
         }
-    }
-    let response = client.get(url).send().map_err(feed::network_error)?;
-    if !response.status().is_success() {
         return Err(error(&format!(
             "{} {}",
             crate::t!("podcast_http"),
@@ -125,7 +112,21 @@ pub(crate) fn resolve(
         }
         return Ok(Some(vec![parse_page(&html, &base)?]));
     }
-    let reader = BufReader::new(response.take(feed::PLAY_LIMIT + 1));
+    let mime = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.starts_with("audio/") || mime.starts_with("video/") {
+        return Ok(None);
+    }
+    let mut reader = BufReader::new(response.take(feed::PLAY_LIMIT + 1));
+    let Some(prefix) = feed_prefix(&mut reader).unwrap_or_default() else {
+        return Ok(None);
+    };
+    let reader = Cursor::new(prefix).chain(reader);
     Ok(feed::parse_reader(reader, &base, Some(stop))?.map(|p| {
         p.episodes
             .into_iter()
@@ -136,6 +137,36 @@ pub(crate) fn resolve(
             })
             .collect()
     }))
+}
+
+// Inspect only the prolog and root. Replay these bytes to the feed parser so a
+// redirect, expiring URL, or server without HEAD support needs just one GET.
+fn feed_prefix(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
+    use quick_xml::events::Event;
+    let mut input = reader.take(16 * 1024);
+    let mut prefix = Vec::new();
+    if input
+        .fill_buf()?
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| !matches!(b, b'<' | 0xef))
+    {
+        return Ok(None);
+    }
+    while input.read_until(b'>', &mut prefix)? > 0 {
+        let mut xml = quick_xml::Reader::from_reader(prefix.as_slice());
+        loop {
+            match xml.read_event() {
+                Ok(Event::Start(e) | Event::Empty(e)) => {
+                    return Ok(matches!(e.local_name().as_ref(), "rss" | "feed").then_some(prefix));
+                }
+                Ok(Event::Text(t)) if !t.as_ref().trim().is_empty() => return Ok(None),
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn parse_page(html: &str, base: &Url) -> Result<Track> {

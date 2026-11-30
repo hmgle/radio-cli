@@ -278,10 +278,10 @@ fn direct_play_streams_large_extensionless_feeds_in_source_order() {
         <item><title>Second</title><enclosure url='live-eof-b'/></item></channel></rss>",
     );
     let server = support::Server::new(move |request, stream| {
-        if request.starts_with("HEAD /feed ") {
-            support::response(stream, 200, "Application/XML; charset=UTF-8", b"");
-        } else if request.starts_with("GET /feed ") {
-            support::response(stream, 200, "application/xml", feed.as_bytes());
+        if request.starts_with("GET /feed ") {
+            support::response(stream, 200, "application/octet-stream", feed.as_bytes());
+        } else if request.starts_with("GET /fail.wav.xml ") {
+            support::response(stream, 200, "audio/wav", b"RIFF");
         } else {
             support::response(stream, 405, "text/plain", b"");
         }
@@ -313,7 +313,7 @@ fn direct_play_streams_large_extensionless_feeds_in_source_order() {
     assert!(loads[1].contains("/live-eof-b"));
 
     let output = radio_with(dir.path(), &config)
-        .args(["play", &format!("{}/fail-live", server.url)])
+        .args(["play", &format!("{}/fail.wav.xml", server.url)])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -321,7 +321,7 @@ fn direct_play_streams_large_extensionless_feeds_in_source_order() {
         fs::read_to_string(mpv.with_extension("commands"))
             .unwrap()
             .lines()
-            .any(|line| line.contains("loadfile") && line.contains("/fail-live"))
+            .any(|line| line.contains("loadfile") && line.contains("/fail.wav.xml"))
     );
 }
 
