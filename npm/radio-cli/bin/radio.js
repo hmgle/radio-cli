@@ -29,8 +29,7 @@ try {
 } catch {
   process.stderr.write(
     `radio: ${pkg} is missing. Reinstall with ` +
-      `"npm install -g @hmgle/radio-cli"; installing with --omit=optional or ` +
-      `--ignore-scripts skips the platform package.\n`,
+      `"npm install -g --include=optional @hmgle/radio-cli".\n`,
   );
   process.exit(1);
 }
