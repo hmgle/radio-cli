@@ -297,10 +297,13 @@ impl Store {
         Ok(())
     }
     pub fn podcast_unsubscribe(&self, id: &str) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let mut f = self.podcast_feed(id)?;
         f.subscribed = false;
         f.revision = f.revision.saturating_add(1);
-        self.podcast_write(&f)
+        self.podcast_write(&f)?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn podcast_episode(&self, id: &str) -> Result<Episode> {
         let resolved = self.podcast_episode_id(id)?;
@@ -755,6 +758,52 @@ mod tests {
             .unwrap();
         let episodes = store.podcast_episodes(&feed.id).unwrap();
         (dir, config, episodes)
+    }
+
+    #[test]
+    fn unsubscribing_preserves_a_refresh_committed_before_the_write_lock() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+        let (_dir, config, episodes) = queue_fixture();
+        let path = config.data_dir.join("radio.db");
+        let mut store = Store::open(&path)?;
+        let feed = store.podcast_feed(&episodes[0].feed_id)?;
+        let old = feed.clone();
+        let mut refreshed = false;
+        store
+            .conn
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if !refreshed
+                    && matches!(
+                        context.action,
+                        AuthAction::Transaction {
+                            operation: TransactionOperation::Begin
+                        } | AuthAction::Insert {
+                            table_name: "podcast_feeds"
+                        }
+                    )
+                {
+                    refreshed = true;
+                    let mut updated = old.clone();
+                    updated.title = "Updated".into();
+                    Store::open(&path)
+                        .unwrap()
+                        .podcast_refresh_merge(
+                            &old,
+                            Some(Preview {
+                                feed: updated,
+                                episodes: vec![],
+                            }),
+                        )
+                        .unwrap();
+                }
+                Authorization::Allow
+            }))?;
+        store.podcast_unsubscribe(&feed.id)?;
+        let saved = store.podcast_feed(&feed.id)?;
+        assert_eq!(saved.title, "Updated");
+        assert_eq!(saved.revision, feed.revision + 2);
+        assert!(!saved.subscribed);
+        Ok(())
     }
 
     #[test]
