@@ -324,8 +324,7 @@ impl Engine {
                 playback_failed: false,
             },
             playback: PlaybackController {
-                sleep_deadline: None,
-                sleep_end: false,
+                sleep: playback::SleepTimer::Off,
                 show_settings: Default::default(),
                 episode: None,
                 progress: Default::default(),

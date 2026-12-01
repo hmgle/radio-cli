@@ -11,11 +11,17 @@ pub(super) enum SourceKind {
     Episode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SleepTimer {
+    Off,
+    EndOfEpisode,
+    Deadline(Instant),
+}
+
 pub(super) struct PlaybackController {
     pub(super) resolving_url: Option<Background<ResolvedUrl>>,
     pub(super) direct_episode: Option<(Arc<Playlist>, usize)>,
-    pub(super) sleep_deadline: Option<Instant>,
-    pub(super) sleep_end: bool,
+    pub(super) sleep: SleepTimer,
     pub(super) show_settings: crate::podcast::ShowSettings,
     pub(super) episode: Option<crate::podcast::Episode>,
     pub(super) progress: std::collections::HashMap<String, crate::podcast::Episode>,
@@ -55,8 +61,7 @@ type ResolvedUrl = (String, Option<Playlist>);
 impl PlaybackController {
     pub(super) fn set_sleep(&mut self, session: &mut Session, value: &str) -> Result<()> {
         if value == "off" {
-            self.sleep_deadline = None;
-            self.sleep_end = false;
+            self.sleep = SleepTimer::Off;
             session.status.sleep_remaining = None;
             return Ok(());
         }
@@ -64,8 +69,7 @@ impl PlaybackController {
             bail!(crate::t!("podcast_current_required"));
         }
         if value == "end" {
-            self.sleep_deadline = None;
-            self.sleep_end = true;
+            self.sleep = SleepTimer::EndOfEpisode;
             session.status.sleep_remaining = Some(u64::MAX);
             return Ok(());
         }
@@ -77,20 +81,17 @@ impl PlaybackController {
             bail!(crate::t!("podcast_invalid_time"));
         }
         let now = Instant::now();
-        let base = if value.starts_with('+') {
-            self.sleep_deadline.unwrap_or(now).max(now)
-        } else {
-            now
+        let base = match self.sleep {
+            SleepTimer::Deadline(at) if value.starts_with('+') => at.max(now),
+            _ => now,
         };
-        self.sleep_deadline = Some(base + Duration::from_secs(minutes * 60));
-        self.sleep_end = false;
+        self.sleep = SleepTimer::Deadline(base + Duration::from_secs(minutes * 60));
         self.sleep_tick(session, now)
     }
     pub(super) fn sleep_tick(&mut self, session: &mut Session, now: Instant) -> Result<()> {
-        if let Some(deadline) = self.sleep_deadline {
+        if let SleepTimer::Deadline(deadline) = self.sleep {
             if now >= deadline {
-                self.sleep_deadline = None;
-                self.sleep_end = false;
+                self.sleep = SleepTimer::Off;
                 session.status.sleep_remaining = None;
                 self.auto_next = false;
                 if let Some(player) = &mut self.player {
@@ -98,12 +99,9 @@ impl PlaybackController {
                 }
                 self.save_episode(session, false)?;
             } else {
-                session.status.sleep_remaining = Some(
-                    deadline
-                        .saturating_duration_since(now)
-                        .as_secs()
-                        .saturating_add(1),
-                );
+                let remaining = deadline - now;
+                session.status.sleep_remaining =
+                    Some(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0));
             }
         }
         Ok(())
@@ -115,7 +113,7 @@ impl PlaybackController {
     ) -> Result<()> {
         self.save_episode(session, true)?;
         let id = self.episode.as_ref().unwrap().id.clone();
-        let advance = self.queue_mode && self.auto_next && !self.sleep_end;
+        let advance = self.queue_mode && self.auto_next && self.sleep != SleepTimer::EndOfEpisode;
         let queue_mode = self.queue_mode;
         self.episode = None;
         self.stop_playback(session, recording)?;
@@ -970,8 +968,7 @@ impl PlaybackController {
     ) {
         // Requests and load state belong to this player, including when it
         // retires after failure rather than an explicit stop.
-        self.sleep_deadline = None;
-        self.sleep_end = false;
+        self.sleep = SleepTimer::Off;
         session.status.sleep_remaining = None;
         self.loaded = false;
         self.seek_request = None;
@@ -1134,12 +1131,20 @@ mod sleep_tests {
         engine.session.status.episode = Some(e.clone());
         engine.playback.auto_next = true;
         engine.playback.set_sleep(&mut engine.session, "1").unwrap();
-        let deadline = engine.playback.sleep_deadline.unwrap();
+        assert_eq!(engine.status().sleep_remaining, Some(60));
+        let SleepTimer::Deadline(deadline) = engine.playback.sleep else {
+            panic!("timer not armed")
+        };
         engine
             .playback
             .sleep_tick(&mut engine.session, deadline - Duration::from_secs(10))
             .unwrap();
-        assert_eq!(engine.status().sleep_remaining, Some(11));
+        assert_eq!(engine.status().sleep_remaining, Some(10));
+        engine
+            .playback
+            .sleep_tick(&mut engine.session, deadline - Duration::from_millis(1))
+            .unwrap();
+        assert_eq!(engine.status().sleep_remaining, Some(1));
         engine
             .playback
             .sleep_tick(&mut engine.session, deadline)
@@ -1154,11 +1159,11 @@ mod sleep_tests {
             .playback
             .set_sleep(&mut engine.session, "end")
             .unwrap();
-        assert!(engine.playback.sleep_end);
+        assert_eq!(engine.playback.sleep, SleepTimer::EndOfEpisode);
         engine
             .playback
             .set_sleep(&mut engine.session, "off")
             .unwrap();
-        assert!(!engine.playback.sleep_end);
+        assert_eq!(engine.playback.sleep, SleepTimer::Off);
     }
 }
