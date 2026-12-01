@@ -388,8 +388,8 @@ impl PlaybackController {
         self.generation = self.generation.wrapping_add(1);
         session.subtitles.clear();
         self.refresh_task = None;
-        recording.stop_recording(session, self, None)?;
-        self.retire_player(session, recording);
+        recording.stop_recording(session, None)?;
+        self.retire_player(session);
         self.tried.clear();
         self.candidates.clear();
         self.refreshed = false;
@@ -410,14 +410,10 @@ impl PlaybackController {
         session.status.playback_state = PlaybackState::Idle;
         session.status.station = Some(station.clone());
         self.candidates.extend(candidates);
-        self.start_candidate(session, recording)
+        self.start_candidate(session)
     }
 
-    pub(super) fn start_candidate(
-        &mut self,
-        session: &mut Session,
-        recording: &mut RecordingController,
-    ) -> Result<()> {
+    fn start_candidate(&mut self, session: &mut Session) -> Result<()> {
         self.reconnect_due = None;
         self.reconnect_attempts = 0;
         self.url = self
@@ -426,14 +422,10 @@ impl PlaybackController {
             .context(DomainError::new(ErrorCode::NoStream))?;
         session.status.source_url = self.url.clone();
         self.tried.push(self.url.clone());
-        self.start_url(session, recording)
+        self.start_url(session)
     }
 
-    pub(super) fn start_url(
-        &mut self,
-        session: &mut Session,
-        _recording: &mut RecordingController,
-    ) -> Result<()> {
+    fn start_url(&mut self, session: &mut Session) -> Result<()> {
         self.loaded = false;
         self.resume_blocked = false;
         self.seek_request = None;
@@ -527,7 +519,7 @@ impl PlaybackController {
             self.reconnect_window.push_back(now);
             let delay = BACKOFF[self.reconnect_attempts];
             self.reconnect_attempts += 1;
-            self.retire_player(session, recording);
+            self.retire_player(session);
             session.status.playback_state = PlaybackState::Reconnecting {
                 attempt: self.reconnect_attempts,
             };
@@ -578,17 +570,17 @@ impl PlaybackController {
         recording: &mut RecordingController,
         reason: &str,
     ) -> Result<()> {
-        self.retire_player(session, recording);
+        self.retire_player(session);
         session.status.muted = false;
         session.status.playback_state = PlaybackState::Idle;
-        recording.stop_recording(session, self, Some(reason))?;
+        recording.stop_recording(session, Some(reason))?;
         let station = session
             .status
             .station
             .clone()
             .context(DomainError::new(ErrorCode::NotPlaying))?;
         if !self.candidates.is_empty() {
-            return self.start_candidate(session, recording);
+            return self.start_candidate(session);
         }
         if !self.refreshed && !station.custom {
             self.refreshed = true;
@@ -618,8 +610,8 @@ impl PlaybackController {
         self.refresh_task = None;
         self.candidates.clear();
         self.random_filter = None;
-        self.retire_player(session, recording);
-        recording.stop_recording(session, self, Some(&reason))?;
+        self.retire_player(session);
+        recording.stop_recording(session, Some(&reason))?;
         self.exhausted(session, recording, &reason)
     }
 
@@ -654,7 +646,7 @@ impl PlaybackController {
     ) -> Result<()> {
         if self.reconnect_due.is_some_and(|due| Instant::now() >= due) {
             self.reconnect_due = None;
-            if let Err(error) = self.start_url(session, recording) {
+            if let Err(error) = self.start_url(session) {
                 self.player_failed(session, recording, error)?;
             }
         }
@@ -930,27 +922,18 @@ impl PlaybackController {
         Ok(())
     }
 
-    pub(super) fn pause(
-        &mut self,
-        _session: &mut Session,
-        _recording: &mut RecordingController,
-    ) -> Result<()> {
+    pub(super) fn pause(&mut self, session: &mut Session) -> Result<()> {
         if self.resume_pending {
             bail!(crate::podcast::error(crate::t!("podcast_no_seek")));
         }
-        self.save_episode(_session, false)?;
+        self.save_episode(session, false)?;
         self.player
             .as_mut()
             .context(DomainError::new(ErrorCode::NotPlaying))?
             .toggle_pause()
     }
 
-    pub(super) fn volume(
-        &mut self,
-        session: &mut Session,
-        _recording: &mut RecordingController,
-        delta: i32,
-    ) -> Result<()> {
+    pub(super) fn volume(&mut self, session: &mut Session, delta: i32) -> Result<()> {
         let value = (i32::from(session.status.volume) + delta).clamp(0, 100) as u8;
         if let Some(player) = &mut self.player {
             player.volume(i32::from(value) - i32::from(session.status.volume))?;
@@ -961,11 +944,7 @@ impl PlaybackController {
         Ok(())
     }
 
-    pub(super) fn retire_player(
-        &mut self,
-        session: &mut Session,
-        _recording: &mut RecordingController,
-    ) {
+    fn retire_player(&mut self, session: &mut Session) {
         // Requests and load state belong to this player, including when it
         // retires after failure rather than an explicit stop.
         self.sleep = SleepTimer::Off;
@@ -1018,12 +997,12 @@ impl PlaybackController {
         self.reconnect_window.clear();
         self.generation = self.generation.wrapping_add(1);
         self.refresh_task = None;
-        self.retire_player(session, recording);
+        self.retire_player(session);
         self.session_started = false;
         self.confirmed = false;
         session.status.muted = false;
         session.status.playback_state = PlaybackState::Idle;
-        recording.stop_recording(session, self, None)
+        recording.stop_recording(session, None)
     }
 
     pub(super) fn poll_background(
@@ -1098,7 +1077,7 @@ impl PlaybackController {
                 if self.candidates.is_empty() {
                     self.exhausted(session, recording, &reason)?;
                 } else {
-                    self.start_candidate(session, recording)?;
+                    self.start_candidate(session)?;
                 }
             }
         }

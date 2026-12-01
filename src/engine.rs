@@ -771,8 +771,7 @@ impl Engine {
             .sleep_tick(&mut self.session, Instant::now())?;
         self.poll_background()?;
         self.playback.tick(&mut self.session, &mut self.recording)?;
-        self.recording
-            .recording_tick(&mut self.session, &mut self.playback)?;
+        self.recording.recording_tick(&mut self.session)?;
         self.subtitle_tick();
         self.artwork_tick();
         Ok(())
@@ -869,7 +868,7 @@ impl Engine {
     }
 
     pub fn pause(&mut self) -> Result<()> {
-        self.playback.pause(&mut self.session, &mut self.recording)
+        self.playback.pause(&mut self.session)
     }
     pub fn mute(&mut self) -> Result<()> {
         self.playback
@@ -880,8 +879,7 @@ impl Engine {
     }
 
     pub fn volume(&mut self, delta: i32) -> Result<()> {
-        self.playback
-            .volume(&mut self.session, &mut self.recording, delta)
+        self.playback.volume(&mut self.session, delta)
     }
 
     pub fn stop_playback(&mut self) -> Result<()> {
@@ -892,7 +890,7 @@ impl Engine {
     pub fn toggle_recording(&mut self) -> Result<()> {
         let result = self
             .recording
-            .toggle_recording(&mut self.session, &mut self.playback);
+            .toggle_recording(&mut self.session, &self.playback);
         if let Err(error) = &result
             && self.recording.recorder.is_none()
             && self.recording.recording_probe.is_none()
@@ -912,7 +910,7 @@ impl Engine {
     ) -> Result<()> {
         let result =
             self.recording
-                .record_current(&mut self.session, &mut self.playback, duration, dir);
+                .record_current(&mut self.session, &self.playback, duration, dir);
         if let Err(error) = &result
             && self.recording.recorder.is_none()
             && self.recording.recording_probe.is_none()
@@ -931,13 +929,9 @@ impl Engine {
         duration: Option<Duration>,
         dir: Option<&std::path::Path>,
     ) -> Result<()> {
-        let result = self.recording.standalone_record(
-            &mut self.session,
-            &mut self.playback,
-            uuid,
-            duration,
-            dir,
-        );
+        let result = self
+            .recording
+            .standalone_record(&mut self.session, uuid, duration, dir);
         if let Err(error) = &result
             && self.recording.recorder.is_none()
             && self.recording.recording_probe.is_none()
@@ -951,8 +945,7 @@ impl Engine {
     }
 
     pub fn stop_recording(&mut self, reason: Option<&str>) -> Result<()> {
-        self.recording
-            .stop_recording(&mut self.session, &mut self.playback, reason)
+        self.recording.stop_recording(&mut self.session, reason)
     }
 
     pub(crate) fn enable_background_media(&mut self) -> Result<()> {
@@ -1089,7 +1082,7 @@ impl Engine {
         self.playback
             .poll_background(&mut self.session, &mut self.recording)?;
         self.recording
-            .record_poll_background(&mut self.session, &mut self.playback)
+            .record_poll_background(&mut self.session, self.playback.generation)
     }
 }
 
