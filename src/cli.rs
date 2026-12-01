@@ -162,19 +162,39 @@ fn emit_page<T: serde::Serialize>(
     Ok(())
 }
 
-fn list_stations(store: &Store, mut filter: Filter, page: &Page, json: bool) -> Result<()> {
-    let total = store.search_count(&filter)?;
-    filter.limit = usize::from(page.limit);
-    filter.offset = page.offset;
-    let mut rows = store.search(&filter)?;
-    while page.all && page.offset.saturating_add(rows.len()) < total {
-        filter.offset = page.offset.saturating_add(rows.len());
-        let next = store.search(&filter)?;
-        if next.is_empty() {
-            break;
+fn collect_page<T>(
+    store: &Store,
+    page: &Page,
+    count: impl FnOnce(&Store) -> Result<usize>,
+    mut fetch: impl FnMut(&Store, usize) -> Result<Vec<T>>,
+) -> Result<(Vec<T>, usize)> {
+    store.read_snapshot(|store| {
+        let total = count(store)?;
+        let mut rows = fetch(store, page.offset)?;
+        while page.all && page.offset.saturating_add(rows.len()) < total {
+            let next = fetch(store, page.offset.saturating_add(rows.len()))?;
+            if next.is_empty() {
+                break;
+            }
+            rows.extend(next);
         }
-        rows.extend(next);
-    }
+        Ok((rows, total))
+    })
+}
+
+fn list_stations(store: &Store, filter: Filter, page: &Page, json: bool) -> Result<()> {
+    let (rows, total) = collect_page(
+        store,
+        page,
+        |store| store.search_count(&filter),
+        |store, offset| {
+            store.search(&Filter {
+                offset,
+                limit: usize::from(page.limit),
+                ..filter.clone()
+            })
+        },
+    )?;
     if !json {
         print_stations(&rows, false)?;
     }
@@ -673,18 +693,10 @@ fn run_inner(mut cli: Cli) -> Result<()> {
         Action::Recordings {
             action: RecordingAction::List(page),
         } => {
-            let total = store.recordings_count()?;
-            let mut records = store.recordings_page(usize::from(page.limit), page.offset)?;
-            while page.all && page.offset.saturating_add(records.len()) < total {
-                let next = store.recordings_page(
-                    usize::from(page.limit),
-                    page.offset.saturating_add(records.len()),
-                )?;
-                if next.is_empty() {
-                    break;
-                }
-                records.extend(next);
-            }
+            let (records, total) =
+                collect_page(&store, &page, Store::recordings_count, |store, offset| {
+                    store.recordings_page(usize::from(page.limit), offset)
+                })?;
             emit_page(&records, total, &page, cli.json)?;
             if !cli.json {
                 for r in records {
@@ -843,4 +855,57 @@ fn doctor(config: &Config, json: bool, stop: &Arc<AtomicBool>) -> Result<()> {
         bail!("{}", crate::t!("cli_doctor_failed"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_export_keeps_its_rows_when_favorites_change_between_pages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("radio.db");
+        let reader = Store::open(&path)?;
+        let writer = Store::open(&path)?;
+        for name in ["a", "b"] {
+            let id = uuid::Uuid::new_v4().to_string();
+            writer.upsert(&Station {
+                stationuuid: id.clone(),
+                name: name.into(),
+                active: true,
+                ..Default::default()
+            })?;
+            writer.favorite(&id, true)?;
+        }
+        let filter = Filter {
+            favorites: true,
+            limit: 1,
+            ..Default::default()
+        };
+        let page = Page {
+            offset: 0,
+            limit: 1,
+            all: true,
+        };
+        let (rows, total) = collect_page(
+            &reader,
+            &page,
+            |s| s.search_count(&filter),
+            |s, offset| {
+                let rows = s.search(&Filter {
+                    offset,
+                    ..filter.clone()
+                })?;
+                if offset == 0 {
+                    writer.favorite(&rows[0].stationuuid, false)?;
+                }
+                Ok(rows)
+            },
+        )?;
+        assert_eq!(total, 2);
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].stationuuid, rows[1].stationuuid);
+        assert_eq!(reader.search_count(&filter)?, 1);
+        Ok(())
+    }
 }
