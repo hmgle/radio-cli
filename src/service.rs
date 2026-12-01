@@ -109,20 +109,16 @@ pub fn edit_station(
     url: Option<String>,
     backups: &[String],
 ) -> Result<Station> {
-    let mut station = store.station(uuid)?;
-    if !station.custom {
-        bail!(DomainError::new(ErrorCode::NotCustom));
-    }
-    if let Some(name) = name {
-        station.name = name.trim().into();
-    }
-    if let Some(url) = url {
-        station.url = url.clone();
-        station.url_resolved = url;
-    }
-    validate(&station.name, station.primary_url(), backups)?;
-    store.save_custom(&station, (!backups.is_empty()).then_some(backups))?;
-    store.station(uuid)
+    store.edit_custom(uuid, (!backups.is_empty()).then_some(backups), |station| {
+        if let Some(name) = name {
+            station.name = name.trim().into();
+        }
+        if let Some(url) = url {
+            station.url = url.clone();
+            station.url_resolved = url;
+        }
+        validate(&station.name, station.primary_url(), backups)
+    })
 }
 
 fn validate(name: &str, url: &str, backups: &[String]) -> Result<()> {
@@ -178,4 +174,48 @@ pub fn delete_recording(store: &Store, id: &str, index_only: bool) -> Result<()>
         }
     }
     store.remove_recording_index(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+
+    #[test]
+    fn editing_cannot_recreate_a_station_removed_before_the_write_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("radio.db");
+        let mut store = Store::open(&path)?;
+        let station = add_station(&mut store, "old".into(), "https://example.test".into(), &[])?;
+        let id = station.stationuuid.clone();
+        // Commit the removal at the last point before the editor acquires its lock.
+        store
+            .conn
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Begin
+                    }
+                ) {
+                    Store::open(&path)
+                        .unwrap()
+                        .remove_custom(&id, false)
+                        .unwrap();
+                }
+                Authorization::Allow
+            }))?;
+        assert!(
+            edit_station(
+                &mut store,
+                &station.stationuuid,
+                Some("new".into()),
+                None,
+                &[]
+            )
+            .is_err()
+        );
+        assert!(store.station(&station.stationuuid).is_err());
+        Ok(())
+    }
 }

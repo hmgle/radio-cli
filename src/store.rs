@@ -1043,6 +1043,34 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::write_custom(&tx, station, backups)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn edit_custom(
+        &self,
+        uuid: &str,
+        backups: Option<&[String]>,
+        edit: impl FnOnce(&mut Station) -> Result<()>,
+    ) -> Result<Station> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut station = self.station(uuid)?;
+        if !station.custom {
+            bail!(DomainError::new(ErrorCode::NotCustom));
+        }
+        edit(&mut station)?;
+        Self::write_custom(&tx, &station, backups)?;
+        let updated = self.station(uuid)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    fn write_custom(
+        tx: &rusqlite::Transaction<'_>,
+        station: &Station,
+        backups: Option<&[String]>,
+    ) -> Result<()> {
         let key = crate::service::normalized_url(station.primary_url())?;
         if let Some(uuid) = tx.query_row(
             "SELECT uuid FROM stations WHERE active=1 AND normalized_url=?1 AND uuid<>?2 LIMIT 1",
@@ -1050,7 +1078,7 @@ impl Store {
         ).optional()? {
             bail!(DomainError::new(ErrorCode::DuplicateStation).with("uuid", uuid));
         }
-        Self::write_station_with_policy(&tx, "stations", station, true, true)?;
+        Self::write_station_with_policy(tx, "stations", station, true, true)?;
         if let Some(backups) = backups {
             tx.execute("DELETE FROM streams WHERE uuid=?1", [&station.stationuuid])?;
             for url in backups {
@@ -1061,9 +1089,7 @@ impl Store {
                 )?;
             }
         }
-        geo::changed(&tx)?;
-        tx.commit()?;
-        Ok(())
+        geo::changed(tx)
     }
 
     pub fn remove_custom(&mut self, uuid: &str, keep_references: bool) -> Result<bool> {
