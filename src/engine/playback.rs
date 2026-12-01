@@ -292,6 +292,8 @@ impl PlaybackController {
             active: true,
             ..Default::default()
         };
+        self.random_filter = None;
+        self.random_tried.clear();
         self.play_source(
             session,
             recording,

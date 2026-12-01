@@ -1306,6 +1306,49 @@ mod tests {
     }
 
     #[test]
+    fn direct_episode_failure_does_not_resume_random_station_selection() {
+        use crate::podcast::direct::{Playlist, Track};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = crate::test_support::fake_mpv(dir.path())
+            .to_string_lossy()
+            .into_owned();
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        for name in ["alpha", "beta"] {
+            engine
+                .store()
+                .upsert(&Station {
+                    stationuuid: uuid::Uuid::new_v4().to_string(),
+                    name: name.into(),
+                    url: format!("https://example.test/{name}.mp3"),
+                    active: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        engine.random(Filter::default()).unwrap();
+
+        let url = "https://example.test/direct.mp3";
+        let playlist = Arc::new(Playlist {
+            show: "Direct".into(),
+            tracks: vec![Track {
+                title: "Episode".into(),
+                url: url.into(),
+            }],
+        });
+        engine.play_direct_episode(playlist, 0).unwrap();
+        engine
+            .playback
+            .stream_failed(&mut engine.session, &mut engine.recording, "stream error")
+            .unwrap();
+
+        assert_eq!(engine.status().source_url, url);
+        assert!(engine.playback_failed());
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
     fn queue_completion_refreshes_candidates_after_concurrent_edits() {
         use crate::podcast::{Episode, Feed, Preview, QueueAction};
         for edit in ["clear", "remove", "move", "readd"] {
