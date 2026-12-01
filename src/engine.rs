@@ -608,14 +608,7 @@ impl Engine {
                 }
                 let mut rows = Vec::new();
                 for e in &mut episodes {
-                    e.completed = !unplayed;
-                    e.position_ms = if unplayed {
-                        0
-                    } else {
-                        e.observed_duration_ms
-                            .or(e.duration_ms)
-                            .unwrap_or(e.position_ms)
-                    };
+                    e.mark(!unplayed);
                     self.playback.progress.insert(e.id.clone(), e.clone());
                     if self.status().episode.as_ref().is_some_and(|p| p.id == e.id) {
                         self.session.status.episode = Some(e.clone());
@@ -651,12 +644,7 @@ impl Engine {
                     self.stop_playback()?;
                     self.playback.episode = None;
                 }
-                e.completed = state == "played";
-                e.position_ms = if e.completed {
-                    e.observed_duration_ms.unwrap_or(e.position_ms)
-                } else {
-                    0
-                };
+                e.mark(state == "played");
                 self.playback.progress.insert(id.clone(), e.clone());
                 if self
                     .session

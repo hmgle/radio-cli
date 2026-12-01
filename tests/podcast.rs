@@ -1592,6 +1592,35 @@ fn library_filters_before_paging_and_preserves_initial_inbox_baseline() {
 }
 
 #[test]
+fn marking_one_episode_and_marking_a_batch_use_the_same_duration() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = support::config(dir.path());
+    let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let mut p = preview("https://example.test/feed");
+    p.episodes[0].duration_ms = Some(30_000);
+    let feed = store.podcast_subscribe(&p, &p.feed.url).unwrap();
+    let e = store.podcast_episodes(&feed.id).unwrap().remove(0);
+    let stop = Arc::new(AtomicBool::new(false));
+    for action in [
+        Action::Mark {
+            id: e.id.clone(),
+            state: "played".into(),
+        },
+        Action::MarkBatch {
+            ids: vec![e.id.clone()],
+            unplayed: false,
+        },
+    ] {
+        store.podcast_progress(&e, 1200, None, false).unwrap();
+        podcast::manage(&config, &store, action, &stop).unwrap();
+        let saved = store.podcast_episode(&e.id).unwrap();
+        assert!(saved.completed);
+        assert_eq!(saved.position_ms, 30_000);
+        assert_eq!(saved.observed_duration_ms, None);
+    }
+}
+
+#[test]
 fn settings_bookmarks_and_automatic_downloads_survive_reopening() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("radio.db");

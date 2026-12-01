@@ -492,17 +492,9 @@ pub(super) fn manage_with_files(
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             for id in &ids {
-                let e = store.podcast_episode(id)?;
-                let mut progress = e.progress();
-                progress.position_ms = if unplayed {
-                    0
-                } else {
-                    e.observed_duration_ms
-                        .or(e.duration_ms)
-                        .unwrap_or(e.position_ms)
-                };
-                progress.completed = !unplayed;
-                Store::write_podcast_progress(&tx, &e.id, &progress)?;
+                let mut e = store.podcast_episode(id)?;
+                e.mark(!unplayed);
+                Store::write_podcast_progress(&tx, &e.id, &e.progress())?;
             }
             tx.commit()?;
             json!({"marked":ids.len()})
@@ -598,17 +590,9 @@ pub(super) fn manage_with_files(
             json!({"id":id,"subscribed":false})
         }
         Action::Mark { id, state } => {
-            let e = store.podcast_episode(&id)?;
-            store.podcast_progress(
-                &e,
-                if state == "played" {
-                    e.observed_duration_ms.unwrap_or(e.position_ms)
-                } else {
-                    0
-                },
-                e.observed_duration_ms,
-                state == "played",
-            )?;
+            let mut e = store.podcast_episode(&id)?;
+            e.mark(state == "played");
+            store.podcast_save_progress(&id, &e.progress())?;
             json!(store.podcast_episode(&id)?)
         }
         Action::Subtitles {

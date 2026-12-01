@@ -93,6 +93,17 @@ impl Episode {
         }
     }
 
+    pub(crate) fn mark(&mut self, played: bool) {
+        self.completed = played;
+        self.position_ms = if played {
+            self.observed_duration_ms
+                .or(self.duration_ms)
+                .unwrap_or(self.position_ms)
+        } else {
+            0
+        };
+    }
+
     pub(crate) fn progress(&self) -> EpisodeProgress {
         EpisodeProgress {
             media: self.media(),
