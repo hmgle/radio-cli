@@ -1351,11 +1351,14 @@ fn zsh_completes_root_and_nested_subcommands_on_tab() {
 }
 
 #[test]
-fn completions_ignore_the_ambient_language() {
+fn completions_are_generated_in_english() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("uncreated");
     for shell in ["bash", "zsh", "fish"] {
-        let english = radio(&data).args(["completions", shell]).output().unwrap();
+        let english = radio(&data)
+            .args(["--lang", "en", "completions", shell])
+            .output()
+            .unwrap();
         let chinese_host = radio(&data)
             .env("LANG", "zh_CN.UTF-8")
             .env("LC_ALL", "zh_CN.UTF-8")
@@ -1363,9 +1366,15 @@ fn completions_ignore_the_ambient_language() {
             .args(["completions", shell])
             .output()
             .unwrap();
+        let explicit_chinese = radio(&data)
+            .args(["--lang", "zh-CN", "completions", shell])
+            .output()
+            .unwrap();
         assert!(english.status.success());
         assert!(chinese_host.status.success());
+        assert!(explicit_chinese.status.success());
         assert_eq!(english.stdout, chinese_host.stdout, "{shell}");
+        assert_eq!(english.stdout, explicit_chinese.stdout, "{shell}");
     }
 }
 

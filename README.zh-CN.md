@@ -232,7 +232,7 @@ Shell 集成：
 
 | 命令 | 用途 |
 | --- | --- |
-| `radio completions <SHELL>` | 为 bash、elvish、fish、powershell 或 zsh 生成补全 |
+| `radio completions <SHELL>` | 为 bash、elvish、fish、powershell 或 zsh 生成英文补全脚本 |
 | `radio man` | 生成 `radio(1)` 手册页 |
 | `radio help [COMMAND]` | 打印命令帮助 |
 

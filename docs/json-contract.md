@@ -62,10 +62,11 @@ radio --json-v2 search jazz               # {"ok":true,"data":[...]}
 radio --lang en --json-v2 info missing    # station_not_found; exit 1
 ```
 
-`completions <shell>` and `man` return generated text normally; with `--json`
-it is a JSON string, and with `--json-v2` it is the envelope's `data` string.
-Generation reads configuration only to select the language; it does not create
-data directories or open SQLite.
+`completions <shell>` and `man` return generated text by default. With
+`--json` the result is a JSON string, and with `--json-v2` it is the envelope's
+`data` string. Shell completions are always generated in English. `man` uses
+the selected language for localized text. Neither command creates data
+directories or opens SQLite.
 
 Recording objects include `reconnects`, the number of HTTP retry attempts
 reported by FFmpeg. A positive count means live audio may have gaps even when

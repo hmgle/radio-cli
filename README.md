@@ -262,7 +262,7 @@ Shell integration:
 
 | Command | Purpose |
 | --- | --- |
-| `radio completions <SHELL>` | Generate completion code for bash, elvish, fish, powershell, or zsh |
+| `radio completions <SHELL>` | Generate English shell completions for bash, elvish, fish, powershell, or zsh |
 | `radio man` | Generate the `radio(1)` manual page |
 | `radio help [COMMAND]` | Print command help |
 
