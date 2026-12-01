@@ -99,13 +99,7 @@ impl Directory {
             }
             let result = self.fetch(server, path, params);
             match result {
-                Ok(mut rows) => {
-                    for row in &mut rows {
-                        row.active = true;
-                        row.custom = false;
-                    }
-                    return Ok(rows);
-                }
+                Ok(rows) => return Ok(rows),
                 Err(e) => last = Some(e),
             }
         }
