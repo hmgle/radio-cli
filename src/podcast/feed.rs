@@ -8,8 +8,9 @@ use reqwest::{
 };
 use scraper::{Html, Selector};
 use std::{
+    cell::Cell,
     error::Error as _,
-    io::{self, Read},
+    io::{self, BufRead, Read},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -38,22 +39,25 @@ pub(crate) fn url(value: &str, base: Option<&Url>) -> Result<Url> {
     u.set_fragment(None);
     Ok(u)
 }
+pub(super) fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|a| {
+        if a.previous().len() >= 5
+            || !matches!(a.url().scheme(), "http" | "https")
+            || !a.url().username().is_empty()
+            || a.url().password().is_some()
+        {
+            a.stop()
+        } else {
+            a.follow()
+        }
+    })
+}
 pub(crate) fn client(config: &Config) -> Result<Client> {
     Client::builder()
         .user_agent(crate::USER_AGENT)
         .connect_timeout(Duration::from_secs(config.settings.connect_timeout_secs))
         .timeout(Duration::from_secs(config.settings.request_timeout_secs))
-        .redirect(reqwest::redirect::Policy::custom(|a| {
-            if a.previous().len() >= 5
-                || !matches!(a.url().scheme(), "http" | "https")
-                || !a.url().username().is_empty()
-                || a.url().password().is_some()
-            {
-                a.stop()
-            } else {
-                a.follow()
-            }
-        }))
+        .redirect(redirect_policy())
         .build()
         .map_err(network_error)
 }
@@ -306,8 +310,44 @@ pub(crate) fn parse(data: &[u8], base: &Url) -> Result<Preview> {
     if data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]) {
         return Err(error(crate::t!("podcast_invalid_feed")));
     }
+    parse_reader(data, base, None)?.ok_or_else(|| error(crate::t!("podcast_invalid_feed")))
+}
+
+pub(super) const PLAY_LIMIT: u64 = 32 * 1024 * 1024;
+
+pub(super) struct DirectPlay<'a> {
+    pub stop: &'a AtomicBool,
+    pub feed_recognized: Cell<bool>,
+}
+
+/// A direct play probe can encounter other XML media, such as a DASH manifest.
+pub(super) fn parse_reader(
+    mut input: impl BufRead,
+    base: &Url,
+    direct_play: Option<&DirectPlay<'_>>,
+) -> Result<Option<Preview>> {
+    if direct_play.is_some() {
+        // The network can split the UTF-8 BOM across multiple buffers.
+        if input.fill_buf()?.first() == Some(&0xef) {
+            let mut bom = [0; 3];
+            input.read_exact(&mut bom)?;
+            if bom != [0xef, 0xbb, 0xbf] {
+                return Ok(None);
+            }
+        }
+        // A raw media stream can run indefinitely without an XML delimiter.
+        if input
+            .fill_buf()?
+            .iter()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_some_and(|b| *b != b'<')
+        {
+            return Ok(None);
+        }
+    }
     let invalid = || error(crate::t!("podcast_invalid_feed"));
-    let mut reader = NsReader::from_reader(data);
+    let mut reader = NsReader::from_reader(input);
+    let mut buffer = Vec::new();
     reader.config_mut().check_end_names = true;
     let mut stack: Vec<Node> = vec![];
     let mut f = Feed {
@@ -319,16 +359,32 @@ pub(crate) fn parse(data: &[u8], base: &Url) -> Result<Preview> {
     let mut count = 0;
     let mut root = String::new();
     loop {
-        match reader.read_event().map_err(|_| invalid())? {
+        if direct_play.is_some_and(|play| play.stop.load(Ordering::Relaxed)) {
+            return Err(DomainError::new(ErrorCode::Cancelled).into());
+        }
+        buffer.clear();
+        let event = reader.read_event_into(&mut buffer).map_err(|_| invalid())?;
+        if direct_play.is_some() && reader.buffer_position() > PLAY_LIMIT {
+            return Err(error(crate::t!("podcast_limit")));
+        }
+        let empty = matches!(event, Event::Empty(_));
+        match event {
             Event::Start(e) | Event::Empty(e) => {
-                let empty =
-                    data.get(reader.buffer_position().saturating_sub(2) as usize) == Some(&b'/');
                 let name = e.local_name().as_ref().to_owned();
                 if stack.is_empty() {
+                    if direct_play.is_some()
+                        && root.is_empty()
+                        && !matches!(name.as_str(), "rss" | "feed")
+                    {
+                        return Ok(None);
+                    }
                     if !root.is_empty() || !matches!(name.as_str(), "rss" | "feed") {
                         return Err(invalid());
                     }
                     root = name.clone();
+                    if let Some(play) = direct_play {
+                        play.feed_recognized.set(true);
+                    }
                 }
                 if stack.len() >= 64 {
                     return Err(error(crate::t!("podcast_limit")));
@@ -450,6 +506,9 @@ pub(crate) fn parse(data: &[u8], base: &Url) -> Result<Preview> {
             }
             Event::End(_) => finish(&mut stack, &mut f, &mut current, &mut episodes),
             Event::Text(t) => {
+                if direct_play.is_some() && root.is_empty() && !t.as_ref().trim().is_empty() {
+                    return Ok(None);
+                }
                 if let Some(n) = stack.last_mut() {
                     n.text.push_str(t.as_ref());
                 }
@@ -472,11 +531,14 @@ pub(crate) fn parse(data: &[u8], base: &Url) -> Result<Preview> {
             Event::Eof => break,
             _ => {}
         }
+        if direct_play.is_some() && episodes.len() == 300 {
+            return Ok(Some(Preview { feed: f, episodes }));
+        }
     }
     if !stack.is_empty() || root.is_empty() || f.title.is_empty() || episodes.is_empty() {
         return Err(invalid());
     }
-    Ok(Preview { feed: f, episodes })
+    Ok(Some(Preview { feed: f, episodes }))
 }
 fn finish(
     stack: &mut Vec<Node>,
@@ -730,6 +792,29 @@ mod tests {
             &Url::parse("https://example.test/a/feed").unwrap(),
         )
     }
+    #[test]
+    fn direct_feeds_accept_a_utf8_bom_split_across_reads() {
+        let base = Url::parse("https://example.test/feed").unwrap();
+        let stop = AtomicBool::new(false);
+        for xml in [
+            "<rss><channel><title>Show</title><item><enclosure url='/audio'/></item></channel></rss>",
+            "<feed><title>Show</title><entry><link rel='enclosure' href='/audio'/></entry></feed>",
+        ] {
+            let document = format!("\u{feff}<?xml version='1.0'?>{xml}");
+            for capacity in [1, 2, 3] {
+                let play = DirectPlay {
+                    stop: &stop,
+                    feed_recognized: Cell::new(false),
+                };
+                let reader = io::BufReader::with_capacity(capacity, document.as_bytes());
+                let preview = parse_reader(reader, &base, Some(&play))
+                    .unwrap()
+                    .expect("feed");
+                assert_eq!(preview.episodes[0].url, "https://example.test/audio");
+            }
+        }
+    }
+
     #[test]
     fn transcript_namespace_aliases_and_relative_urls_are_preserved() {
         let p = parse_xml(r#"<rss xmlns:p="https://podcastindex.org/namespace/1.0" xmlns:other="https://example.test"><channel><title>Show</title><item><title>Episode</title><enclosure url="audio.mp3"/><p:transcript url="captions.vtt" type="text/vtt" language="zh"/><other:transcript url="wrong.srt" type="application/x-subrip"/></item></channel></rss>"#).unwrap();

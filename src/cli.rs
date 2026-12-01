@@ -43,9 +43,26 @@ pub struct Cli {
     pub command: Option<Action>,
 }
 
+fn playback_url(value: &str) -> Result<String, String> {
+    crate::config::validate_url(value)
+        .map(|()| value.to_owned())
+        .map_err(|error| error.to_string())
+}
+
 impl Cli {
     pub fn try_parse_localized() -> Result<Self, clap::Error> {
-        let args: Vec<_> = std::env::args_os().collect();
+        let mut args: Vec<_> = std::env::args_os().collect();
+        // Global flags also work after "tui". Let Clap find their values
+        // (including URL-valued --api-url) before recognizing the shorthand.
+        if let Ok(matches) = Self::command()
+            .allow_external_subcommands(true)
+            .try_get_matches_from(&args)
+            && matches
+                .subcommand_name()
+                .is_some_and(|name| playback_url(name).is_ok())
+        {
+            args.insert(1, "tui".into());
+        }
         let preview = Self::command()
             .disable_help_flag(true)
             .arg(
@@ -184,7 +201,14 @@ pub enum Action {
     Countries(FacetArgs),
     Languages(FacetArgs),
     Tags(FacetArgs),
-    Tui,
+    Tui {
+        /// Start playing this stream, podcast feed, or episode.
+        #[arg(value_name = "URL", value_parser = playback_url)]
+        url: Option<String>,
+        /// Pass the URL directly to mpv, skipping podcast detection.
+        #[arg(long, requires = "url")]
+        no_probe: bool,
+    },
     Sync {
         #[arg(long)]
         accept_shrink: bool,
@@ -194,9 +218,11 @@ pub enum Action {
         uuid: String,
     },
     Play {
-        /// Station UUID or an HTTP(S) stream URL to audition without saving.
-        #[arg(value_name = "UUID|URL")]
+        #[arg(value_name = "UUID|URL", help = crate::t!("cli_play_target"))]
         uuid: String,
+        /// Pass the URL directly to mpv, skipping podcast detection.
+        #[arg(long)]
+        no_probe: bool,
     },
     Random(Search),
     Favorites {
@@ -381,6 +407,7 @@ fn run_inner(mut cli: Cli) -> Result<()> {
             .and_then(|c| c.settings.language.as_deref()),
     );
     if let Some(Action::Completions { shell }) = cli.command.as_ref() {
+        crate::messages::preview(Some("en"), None);
         let mut bytes = Vec::new();
         clap_complete::generate(*shell, &mut Cli::command(), "radio", &mut bytes);
         return emit_generated(bytes, cli.json);
@@ -390,7 +417,7 @@ fn run_inner(mut cli: Cli) -> Result<()> {
         clap_mangen::Man::new(Cli::command()).render(&mut bytes)?;
         return emit_generated(bytes, cli.json);
     }
-    if cli.json_v2 && matches!(cli.command, None | Some(Action::Tui)) {
+    if cli.json_v2 && matches!(cli.command, None | Some(Action::Tui { .. })) {
         bail!(
             crate::error::DomainError::new(crate::error::ErrorCode::UsageError)
                 .with("detail", "--json-v2 requires a noninteractive subcommand")
@@ -398,7 +425,10 @@ fn run_inner(mut cli: Cli) -> Result<()> {
     }
     let action = match cli.command {
         Some(action) => action,
-        None if io::stdin().is_terminal() && io::stdout().is_terminal() => Action::Tui,
+        None if io::stdin().is_terminal() && io::stdout().is_terminal() => Action::Tui {
+            url: None,
+            no_probe: false,
+        },
         None => {
             Cli::command().print_help()?;
             println!();
@@ -494,9 +524,9 @@ fn run_inner(mut cli: Cli) -> Result<()> {
                 }
             }
         }
-        Action::Tui => {
+        Action::Tui { url, no_probe } => {
             drop(store);
-            crate::tui::run(config, stop)?;
+            crate::tui::run_with_url(config, stop, url, no_probe)?;
         }
         Action::Doctor => doctor(&config, cli.json, &stop)?,
         Action::Subtitles { action } => emit(&crate::speech::manage(&config, action, &stop)?)?,
@@ -686,10 +716,14 @@ fn run_inner(mut cli: Cli) -> Result<()> {
                 }
             }
         }
-        Action::Play { uuid } => {
+        Action::Play { uuid, no_probe } => {
             drop(store);
             let mut engine = Engine::new(config, stop.clone())?;
-            engine.play(&uuid)?;
+            if no_probe || uuid::Uuid::parse_str(&uuid).is_ok() {
+                engine.play(&uuid)?;
+            } else {
+                engine.start_url_playback(uuid, false)?;
+            }
             playback_loop(&mut engine, &stop)?;
         }
         Action::Random(search) => {

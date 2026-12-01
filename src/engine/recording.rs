@@ -54,7 +54,10 @@ impl RecordingController {
         ) {
             bail!(DomainError::new(ErrorCode::LocalRecording));
         }
-        if playback.source_kind == super::playback::SourceKind::Ephemeral {
+        if matches!(
+            playback.source_kind,
+            super::playback::SourceKind::Ephemeral | super::playback::SourceKind::DirectPodcast
+        ) {
             bail!(DomainError::new(ErrorCode::EphemeralRecording));
         }
         if !session.status.playing() {

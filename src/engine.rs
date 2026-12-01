@@ -350,6 +350,8 @@ impl Engine {
                 confirmed: false,
                 session_started: false,
                 source_kind: playback::SourceKind::Catalog,
+                direct_episode: None,
+                resolving_url: None,
                 local_recording_id: None,
                 reconnect_attempts: 0,
                 reconnect_due: None,
@@ -414,6 +416,36 @@ impl Engine {
         self.session
             .save_preference("podcast_auto_next", if on { "on" } else { "off" })
     }
+    pub(crate) fn start_url_playback(&mut self, url: String, no_probe: bool) -> Result<()> {
+        crate::config::validate_url(&url)?;
+        let config = self.config().clone();
+        self.playback.resolving_url =
+            Some(Background::start("radio-resolve-url", move |cancel| {
+                let tracks = if no_probe {
+                    None
+                } else {
+                    crate::podcast::direct::resolve(&config, &url, &cancel)?
+                };
+                Ok((url, tracks))
+            })?);
+        self.session.status.playback_state = PlaybackState::Connecting;
+        self.session.status.message = crate::t!("playback_connecting").into();
+        Ok(())
+    }
+
+    pub(crate) fn direct_episode(&self) -> Option<&(Arc<crate::podcast::direct::Playlist>, usize)> {
+        self.playback.direct_episode.as_ref()
+    }
+
+    pub(crate) fn play_direct_episode(
+        &mut self,
+        playlist: Arc<crate::podcast::direct::Playlist>,
+        index: usize,
+    ) -> Result<()> {
+        self.playback
+            .play_direct_episode(&mut self.session, &mut self.recording, playlist, index)
+    }
+
     pub fn play(&mut self, uuid: &str) -> Result<()> {
         let result = self
             .playback
@@ -986,7 +1018,8 @@ impl Engine {
     }
 
     pub fn playback_active(&self) -> bool {
-        self.playback.player.is_some()
+        self.playback.resolving_url.is_some()
+            || self.playback.player.is_some()
             || self.playback.player_start.is_some()
             || self.playback.refresh_task.is_some()
             || self.playback.reconnect_due.is_some()
@@ -1212,6 +1245,106 @@ mod tests {
         assert!(!error.to_string().is_empty());
         assert!(!engine.subtitles().enabled);
         assert_eq!(engine.status().episode.as_ref().unwrap().id, episode.id);
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn direct_episode_seek_steps_reset_after_subscribed_playback() {
+        use crate::podcast::{
+            Episode, Feed, Preview,
+            direct::{Playlist, Track},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = crate::test_support::fake_mpv(dir.path())
+            .to_string_lossy()
+            .into_owned();
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        let preview = Preview {
+            feed: Feed {
+                url: "https://example.test/feed".into(),
+                ..Default::default()
+            },
+            episodes: vec![Episode {
+                url: "https://example.test/subscribed.mp3".into(),
+                ..Default::default()
+            }],
+        };
+        let feed = engine
+            .store()
+            .podcast_subscribe(&preview, &preview.feed.url)
+            .unwrap();
+        engine
+            .store()
+            .podcast_set_setting(&feed.id, "skip_back", "5")
+            .unwrap();
+        engine
+            .store()
+            .podcast_set_setting(&feed.id, "skip_forward", "30")
+            .unwrap();
+        let episode = engine.store().podcast_episodes(&feed.id).unwrap().remove(0);
+        let playlist = Arc::new(Playlist {
+            show: "Direct".into(),
+            tracks: vec![Track {
+                title: "Episode".into(),
+                url: "https://example.test/direct.mp3".into(),
+            }],
+        });
+        for _ in 0..2 {
+            engine.play_episode(&episode.id, false, None).unwrap();
+            assert_eq!(
+                (engine.status().skip_back, engine.status().skip_forward),
+                (5, 30)
+            );
+            engine.play_direct_episode(playlist.clone(), 0).unwrap();
+            assert_eq!(
+                (engine.status().skip_back, engine.status().skip_forward),
+                (15, 15)
+            );
+        }
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn direct_episode_failure_does_not_resume_random_station_selection() {
+        use crate::podcast::direct::{Playlist, Track};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = crate::test_support::fake_mpv(dir.path())
+            .to_string_lossy()
+            .into_owned();
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        for name in ["alpha", "beta"] {
+            engine
+                .store()
+                .upsert(&Station {
+                    stationuuid: uuid::Uuid::new_v4().to_string(),
+                    name: name.into(),
+                    url: format!("https://example.test/{name}.mp3"),
+                    active: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        engine.random(Filter::default()).unwrap();
+
+        let url = "https://example.test/direct.mp3";
+        let playlist = Arc::new(Playlist {
+            show: "Direct".into(),
+            tracks: vec![Track {
+                title: "Episode".into(),
+                url: url.into(),
+            }],
+        });
+        engine.play_direct_episode(playlist, 0).unwrap();
+        engine
+            .playback
+            .stream_failed(&mut engine.session, &mut engine.recording, "stream error")
+            .unwrap();
+
+        assert_eq!(engine.status().source_url, url);
+        assert!(engine.playback_failed());
         engine.shutdown().unwrap();
     }
 

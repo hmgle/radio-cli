@@ -60,9 +60,9 @@ radio --json-v2 search jazz               # {"ok":true,"data":[...]}
 radio --lang en --json-v2 info missing    # station_not_found；退出码 1
 ```
 
-`completions <shell>` 和 `man` 正常返回生成的文本；带 `--json` 时返回 JSON 字符串，
-带 `--json-v2` 时字符串位于封套的 `data` 中。生成命令只为选择语言而读取配置，
-不会创建数据目录或打开 SQLite。
+`completions <shell>` 和 `man` 默认返回生成的文本。带 `--json` 时返回 JSON 字符串，
+带 `--json-v2` 时字符串位于封套的 `data` 中。Shell 补全脚本始终以英文生成，
+`man` 的本地化文本跟随所选语言。两个命令都无需创建数据目录或打开 SQLite。
 
 录音对象包含 `reconnects`，即 FFmpeg 报告的 HTTP 重试次数。次数大于零表示即使
 `status` 为 `complete`，直播音频也可能存在缺口；缺少该字段的旧元数据按 0 处理。

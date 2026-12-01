@@ -11,6 +11,39 @@ pub(super) struct Snapshot {
     pub title: String,
 }
 
+pub(super) struct OpenedFeed {
+    pub title: String,
+    pub items: Vec<Item>,
+    pub playlist: std::sync::Arc<crate::podcast::direct::Playlist>,
+}
+
+impl OpenedFeed {
+    pub fn new(playlist: std::sync::Arc<crate::podcast::direct::Playlist>) -> Self {
+        let title = if playlist.show.is_empty() {
+            crate::t!("podcast_source").into()
+        } else {
+            playlist.show.clone()
+        };
+        let items = playlist
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(index, t)| Item {
+                title: t.title.clone(),
+                url: t.url.clone(),
+                kind: "direct".into(),
+                opened_index: Some(index),
+                ..Default::default()
+            })
+            .collect();
+        Self {
+            title,
+            items,
+            playlist,
+        }
+    }
+}
+
 pub(super) fn is_transient(action: &Action) -> bool {
     matches!(
         action,
@@ -54,6 +87,7 @@ pub(super) struct Item {
     pub input: bool,
     pub local_feed_id: Option<String>,
     pub id: String,
+    pub opened_index: Option<usize>,
     pub title: String,
     pub description: String,
     pub url: String,
@@ -135,6 +169,7 @@ pub(super) fn items(value: &Value) -> Vec<Item> {
             let download_state = v["download_state"].as_str().or_else(|| v["state"].as_str());
             Item {
                 command: v["command"].as_str().map(str::to_owned),
+                opened_index: None,
                 input: v["input"].as_bool().unwrap_or(false),
                 local_feed_id: v["local_feed_id"].as_str().map(str::to_owned),
                 id: if kind == "download" {

@@ -248,7 +248,7 @@ Playback, recording, and diagnostics:
 
 | Command | Purpose |
 | --- | --- |
-| `radio play <UUID\|URL>` | Play a saved station or audition an HTTP(S) stream |
+| `radio play <UUID\|URL>` | Play a station, HTTP(S) stream, podcast feed, or Xiaoyuzhou episode |
 | `radio record <UUID> [--duration D] [--output-dir DIR]` | Record a saved station until stopped or the duration expires |
 | `radio recordings list [PAGE]` | List recording records |
 | `radio recordings recover` | Retry pending finalization of interrupted recordings |
@@ -262,7 +262,7 @@ Shell integration:
 
 | Command | Purpose |
 | --- | --- |
-| `radio completions <SHELL>` | Generate completion code for bash, elvish, fish, powershell, or zsh |
+| `radio completions <SHELL>` | Generate English shell completions for bash, elvish, fish, powershell, or zsh |
 | `radio man` | Generate the `radio(1)` manual page |
 | `radio help [COMMAND]` | Print command help |
 
@@ -274,6 +274,16 @@ radio search jazz --country FR --min-bitrate 128
 radio search 新闻 --language chinese
 radio random --country CN
 radio play https://example.com/live.mp3
+# Skip probing for single-use audio links (also available with tui)
+radio play --no-probe 'https://example.com/one-time-stream'
+# Open the TUI and start playback (also accepts a Xiaoyuzhou episode URL)
+radio https://feeds.simplecast.com/54nAGcIl
+# Equivalent explicit TUI command
+radio tui https://feeds.simplecast.com/54nAGcIl
+# Play up to 300 audio episodes in feed order, without subscribing
+radio play https://feeds.simplecast.com/54nAGcIl
+# Play just the episode from its Xiaoyuzhou share link
+radio play 'https://www.xiaoyuzhoufm.com/episode/<episode-id>'
 radio station add "My Station" https://example.com/live \
   --backup-url https://example.com/backup
 radio record <UUID> --duration 30m --output-dir ./recordings
@@ -300,6 +310,9 @@ match catalog prefixes.
 
 Direct URLs are temporary: they are not added to the catalog or history and do
 not replace the last saved station. Save a station before recording it.
+When you open a podcast URL in the TUI, the temporary list shows the episodes
+loaded at startup. To fetch them again, restart `radio` with the podcast URL.
+`F5` and `:refresh` show this instruction in the temporary list.
 
 Use legacy `--json` for existing scripts or `--json-v2` for atomic success/error
 responses and stable error codes. See the [JSON contract](docs/json-contract.md).

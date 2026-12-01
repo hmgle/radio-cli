@@ -68,6 +68,15 @@ impl Drop for Screen {
 }
 
 pub fn run(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
+    run_with_url(config, stop, None, false)
+}
+
+pub(crate) fn run_with_url(
+    config: Config,
+    stop: Arc<AtomicBool>,
+    url: Option<String>,
+    no_probe: bool,
+) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!(crate::t!("tui_requires_terminal"));
     }
@@ -80,10 +89,19 @@ pub fn run(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
     if theme == crate::config::Theme::Mono {
         crossterm::style::force_color_output(false);
     }
-    let engine = Engine::new(config, stop.clone())?;
+    let mut engine = Engine::new(config, stop.clone())?;
     let mut app = App::restore(engine.store(), engine.config().settings.resume)?;
-    let view = Arc::new(Mutex::new(View::new(engine.status().clone())));
     let (sender, receiver) = command::channel(16);
+    if let Some(url) = url {
+        // Submit the restored library page before arming automatic navigation.
+        // Subsequent browse requests belong to the user.
+        if app.search_due.is_some() {
+            app.flush_search(&sender);
+        }
+        app.awaiting_opened_feed = !no_probe;
+        engine.start_url_playback(url, no_probe)?;
+    }
+    let view = Arc::new(Mutex::new(View::new(engine.status().clone())));
     let worker_view = view.clone();
     let worker_stop = stop.clone();
     let initial_filter = app.filter.clone();

@@ -515,6 +515,7 @@ struct SourcePosition {
 
 #[derive(Clone)]
 struct PlaybackOrigin {
+    opened_feed: bool,
     source: Source,
     feed: Option<String>,
     filter: Filter,
@@ -523,8 +524,19 @@ struct PlaybackOrigin {
     collection: Option<crate::podcast::LibraryQuery>,
     snapshot: Option<super::podcast::Snapshot>,
 }
+enum PendingJump {
+    Station { request: u64, uuid: String },
+    Episode { request: u64, id: String },
+}
+
+enum PageIntent {
+    Navigate,
+    LoadCurrent,
+}
+
 pub(super) struct App {
-    pending_podcast_jump: Option<(u64, String)>,
+    pub awaiting_opened_feed: bool,
+    pub showing_opened_feed: bool,
     playback_origin: Option<(PlaybackOrigin, Focus)>,
     pub podcast_feed: Option<String>,
     pub podcast_selected: std::collections::BTreeSet<String>,
@@ -544,9 +556,10 @@ pub(super) struct App {
     pub jump_binding: String,
     jump_progress: usize,
     jump_last: Option<Instant>,
+    catalog_request: u64,
     jump_request: u64,
-    pending_jump: Option<(u64, String)>,
-    jump_selection: Option<(String, u64)>,
+    pending_jump: Option<PendingJump>,
+    jump_selection: Option<String>,
     pub mouse_enabled: bool,
     pub clipboard: Option<String>,
     pub filter_input: Editor,
@@ -612,13 +625,15 @@ impl Default for App {
         let mut list = ListState::default();
         list.select(Some(0));
         Self {
-            pending_podcast_jump: None,
+            awaiting_opened_feed: false,
+            showing_opened_feed: false,
             playback_origin: None,
             map: Default::default(),
             last_click: None,
             jump_binding: "''".into(),
             jump_progress: 0,
             jump_last: None,
+            catalog_request: 0,
             jump_request: 0,
             pending_jump: None,
             jump_selection: None,
@@ -772,7 +787,6 @@ impl App {
             && self.confirmation.is_none()
             && self.filter_edit.is_none()
             && self.pending_jump.is_none()
-            && self.pending_podcast_jump.is_none()
             && self.jump_selection.is_none();
         if self.message.is_empty() || !visible {
             self.message_clock = None;
@@ -823,8 +837,14 @@ impl App {
         }
     }
     pub fn podcast_items<'a>(&self, view: &'a View) -> Vec<&'a super::podcast::Item> {
-        view.podcast_items
-            .iter()
+        let rows = if self.showing_opened_feed {
+            view.opened_feed
+                .as_ref()
+                .map_or(&[][..], |feed| feed.items.as_slice())
+        } else {
+            view.podcast_items.as_slice()
+        };
+        rows.iter()
             .filter(|i| {
                 // Feed and episode pages have already been filtered before
                 // pagination. Other podcast views return their full lists.
@@ -847,6 +867,9 @@ impl App {
         }
     }
     fn list_ready(&self, view: &View) -> bool {
+        if self.showing_opened_feed {
+            return true;
+        }
         if self.source.is_podcast() {
             if self
                 .podcast_request
@@ -892,14 +915,40 @@ impl App {
             view.page_ready(&self.filter)
         }
     }
+    fn show_opened_episode(&mut self, index: usize) {
+        self.awaiting_opened_feed = false;
+        self.showing_opened_feed = true;
+        self.source = Source::Podcasts;
+        self.focus = Focus::List;
+        self.filter = Filter {
+            limit: self.filter.limit,
+            ..Filter::default()
+        };
+        self.podcast_request = None;
+        self.podcast_feed = None;
+        self.podcast_collection = None;
+        self.podcast_directory = None;
+        self.search_due = None;
+        self.pending_jump = None;
+        self.reset_selection();
+        self.list.select(Some(index));
+    }
+
     pub fn reconcile(&mut self, view: &View) {
-        if let Some((request, id)) = self.pending_podcast_jump.clone()
-            && let Some((response, result)) = &view.located_episode
-            && request == *response
+        if self.awaiting_opened_feed
+            && let Some(index) = view.opened_index
         {
-            self.pending_podcast_jump = None;
+            self.show_opened_episode(index);
+        }
+        if let Some(PendingJump::Episode { request, id }) = &self.pending_jump
+            && let Some((response, result)) = &view.located_episode
+            && request == response
+        {
+            let id = id.clone();
+            self.pending_jump = None;
             match result {
                 Ok((feed, offset)) => {
+                    self.showing_opened_feed = false;
                     self.source = Source::Podcasts;
                     self.podcast_collection = None;
                     self.podcast_directory = None;
@@ -916,6 +965,32 @@ impl App {
                 }
                 Err(error) => self.message = crate::clean_text(error),
             }
+        }
+        if let Some(PendingJump::Station { request, uuid }) = &self.pending_jump
+            && let Some(located) = &view.located
+            && *request == located.request
+        {
+            let uuid = uuid.clone();
+            self.pending_jump = None;
+            match &located.filter {
+                Ok(filter) => {
+                    self.show_station_page();
+                    self.filter = filter.clone();
+                    self.reset_selection();
+                    self.jump_selection = Some(uuid);
+                    self.rows_revision = u64::MAX;
+                    self.search_due = Some(Instant::now());
+                    self.message = crate::t!("jump_loading").into();
+                }
+                Err(error) => self.message = crate::clean_text(error),
+            }
+        }
+
+        if self.showing_opened_feed {
+            let len = self.length(view);
+            self.list
+                .select((len > 0).then(|| self.list.selected().unwrap_or(0).min(len - 1)));
+            return;
         }
         if self.source.is_podcast() {
             // Pending navigation must not clamp a restored cursor to old rows.
@@ -950,12 +1025,21 @@ impl App {
             }
             return;
         }
-        if view.page.as_ref().is_some_and(|p| {
-            p.requested == self.filter && p.phase == super::worker::PagePhase::Ready
-        }) && self.filter != view.filter
+        // Refreshes can replace a clamped page before the UI observes it.
+        // Each explicit search has one identity across all its refreshes.
+        let current_page =
+            self.search_due.is_none() && view.catalog_page_returned(self.catalog_request);
+        if current_page
+            && view.filter.offset < self.filter.offset
+            && (Filter {
+                offset: view.filter.offset,
+                ..self.filter.clone()
+            }) == view.filter
         {
-            self.filter = view.filter.clone();
-            self.reset_selection();
+            self.filter.offset = view.filter.offset;
+            if self.jump_selection.is_none() {
+                self.reset_selection();
+            }
         }
         if let Some((selected, values)) = &self.filter_edit
             && *selected < 3
@@ -967,35 +1051,14 @@ impl App {
                     .position(|facet| facet.value == values[*selected]);
         }
 
-        if let Some((request, _)) = &self.pending_jump
-            && let Some(located) = &view.located
-            && *request == located.request
-        {
-            let (_, uuid) = self.pending_jump.take().unwrap();
-            match &located.filter {
-                Ok(filter) => {
-                    self.source = Source::Stations;
-                    self.filter = filter.clone();
-                    self.jump_selection = Some((uuid.clone(), view.rows_revision));
-                    self.selected_id = Some(uuid);
-                    self.list = ListState::default().with_selected(Some(0));
-                    self.rows_revision = u64::MAX;
-                    self.inspect_info = false;
-                    self.details_scroll = 0;
-                    self.search_due = Some(Instant::now());
-                    self.message = crate::t!("jump_loading").into();
-                }
-                Err(error) => self.message = crate::clean_text(error),
-            }
-        }
-
-        if let Some((_, revision)) = &self.jump_selection {
-            if !view.page_ready(&self.filter) || *revision == view.rows_revision {
+        if self.jump_selection.is_some() {
+            if !current_page || view.filter != self.filter {
                 return;
             }
-            let (uuid, _) = self.jump_selection.take().unwrap();
+            let uuid = self.jump_selection.take().unwrap();
             if let Some(index) = view.rows.iter().position(|row| row.stationuuid == uuid) {
                 self.list.select(Some(index));
+                self.selected_id = Some(uuid);
                 if self.message == crate::t!("jump_loading") {
                     self.message = located_notice(view);
                 }
@@ -1044,8 +1107,10 @@ impl App {
                 .get(self.list.selected().unwrap_or(0))
                 // Search and discovery rows have no local ID. Preserve their
                 // index rather than restoring every row to the first empty ID.
-                .filter(|item| !item.id.is_empty())
-                .map(|i| i.id.clone());
+                .and_then(|item| match item.opened_index {
+                    Some(index) => Some(format!("opened:{index}")),
+                    None => (!item.id.is_empty()).then(|| item.id.clone()),
+                });
         }
         if self.source == Source::Recordings {
             view.recordings_for(&self.filter)
@@ -1136,6 +1201,9 @@ impl App {
         self.details_scroll = 0;
     }
     fn send(&mut self, sender: &CommandSender, command: Command) -> bool {
+        self.submit(sender, command, PageIntent::Navigate)
+    }
+    fn submit(&mut self, sender: &CommandSender, command: Command, intent: PageIntent) -> bool {
         let mut podcast_request = None;
         let mut directory = None;
         let command = match command {
@@ -1147,9 +1215,24 @@ impl App {
             }
             command => command,
         };
+        let browsing = matches!(
+            command,
+            Command::PodcastRequest { .. }
+                | Command::Search(..)
+                | Command::Recordings(..)
+                | Command::RestorePodcast { .. }
+        );
         match sender.try_send(command) {
             Ok(()) => {
+                if browsing {
+                    self.awaiting_opened_feed = false;
+                    match intent {
+                        PageIntent::Navigate => self.cancel_jump(),
+                        PageIntent::LoadCurrent => self.pending_jump = None,
+                    }
+                }
                 if let Some(request) = podcast_request {
+                    self.showing_opened_feed = false;
                     self.podcast_request = Some(request);
                 }
                 if let Some(directory) = directory {
@@ -1164,11 +1247,14 @@ impl App {
         }
     }
     pub fn flush_search(&mut self, sender: &CommandSender) {
-        self.pending_podcast_jump = None;
+        if self.showing_opened_feed {
+            self.search_due = None;
+            return;
+        }
         if self.too_small {
             return;
         }
-        self.pending_jump = None;
+        let next_request = self.catalog_request.wrapping_add(1);
         let command = if self.source.is_podcast() {
             if let Some(action) = self
                 .podcast_directory
@@ -1191,11 +1277,15 @@ impl App {
                 ))
             }
         } else if self.source == Source::Recordings {
-            Command::Recordings(self.filter.clone())
+            Command::Recordings(self.filter.clone(), next_request)
         } else {
-            Command::Search(self.filter.clone())
+            Command::Search(self.filter.clone(), next_request)
         };
-        if self.send(sender, command) {
+        // Loading the page returned by a lookup must preserve its target row.
+        if self.submit(sender, command, PageIntent::LoadCurrent) {
+            if !self.source.is_podcast() {
+                self.catalog_request = next_request;
+            }
             self.search_due = None;
         } else {
             self.search_due = Some(Instant::now() + Duration::from_millis(200));
@@ -1597,7 +1687,7 @@ impl App {
             .source
             .is_podcast()
             .then_some(())
-            .filter(|_| self.list_ready(view))
+            .filter(|_| !self.showing_opened_feed && self.list_ready(view))
             .and(view.podcast_page.as_ref())
             .filter(|action| super::podcast::is_transient(action))
             .map(|action| super::podcast::Snapshot {
@@ -1607,6 +1697,7 @@ impl App {
                 title: view.podcast_feed_title.clone(),
             });
         PlaybackOrigin {
+            opened_feed: self.showing_opened_feed,
             source: self.source,
             feed: self.podcast_feed.clone(),
             filter: self.filter.clone(),
@@ -1655,9 +1746,13 @@ impl App {
             self.search_due = None;
         } else {
             self.podcast_directory = None;
-            self.search_due = Some(Instant::now());
+            self.search_due = (!origin.opened_feed).then(Instant::now);
         }
-        self.pending_podcast_jump = None;
+        self.showing_opened_feed = origin.opened_feed;
+        if origin.opened_feed {
+            self.podcast_request = None;
+        }
+        self.cancel_jump();
         self.source = origin.source;
         self.podcast_feed = origin.feed;
         self.filter = origin.filter;
@@ -1693,6 +1788,10 @@ impl App {
                     self.editor.begin(line);
                     self.run_line(view, sender);
                 }
+                return;
+            }
+            if let Some(index) = item.opened_index {
+                self.send(sender, Command::PlayOpenedEpisode(index));
                 return;
             }
             let kind = if item.local_feed_id.is_some() {
@@ -1774,6 +1873,26 @@ impl App {
         self.inspect_info = false;
     }
 
+    fn cancel_jump(&mut self) {
+        self.pending_jump = None;
+        self.jump_selection = None;
+        self.restore_selection = None;
+        self.playback_origin = None;
+        if self.message == crate::t!("jump_loading") {
+            self.message.clear();
+        }
+    }
+
+    fn begin_filter_edit(&mut self) {
+        self.awaiting_opened_feed = false;
+        if self.pending_jump.is_some()
+            || self.jump_selection.is_some()
+            || self.playback_origin.is_some()
+        {
+            self.cancel_jump();
+        }
+    }
+
     fn clear_filters(&mut self, sender: &CommandSender) {
         if let Some(options) = self.podcast_collection.as_mut() {
             options.status = "all".into();
@@ -1800,9 +1919,12 @@ impl App {
         sender: &CommandSender,
     ) {
         self.remember_podcast();
-        self.pending_podcast_jump = None;
-        self.restore_selection = None;
-        self.jump_selection = None;
+        if self.showing_opened_feed {
+            self.filter.query.clear();
+        }
+        self.showing_opened_feed = false;
+        self.awaiting_opened_feed = false;
+        self.cancel_jump();
         self.positions[self.source.index()] = Some(SourcePosition {
             filter: self.filter.clone(),
             selected_id: self.selected_id.clone(),
@@ -2056,7 +2178,8 @@ impl App {
         if !self.list_ready(view) {
             return;
         }
-        if self.source.is_podcast() && self.podcast_directory.is_some() {
+        if self.showing_opened_feed || self.source.is_podcast() && self.podcast_directory.is_some()
+        {
             self.move_selection(if forward { 10 } else { -10 }, view);
             return;
         }
@@ -2108,6 +2231,25 @@ impl App {
                 self.message = crate::t!("podcast_current_required").into();
                 return false;
             };
+            let feed_command = words.get(1).is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "unsubscribe" | "settings" | "episodes" | "refresh"
+                )
+            });
+            let id = if feed_command {
+                if item.kind == "feed" {
+                    Some(item.id.as_str())
+                } else {
+                    item.local_feed_id.as_deref()
+                }
+            } else {
+                Some(item.id.as_str())
+            };
+            let Some(id) = id.filter(|id| !id.is_empty()) else {
+                self.message = crate::t!("podcast_library_selection_required").into();
+                return false;
+            };
             words.retain(|s| s != "--selected");
             let index = if words
                 .get(1)
@@ -2121,7 +2263,7 @@ impl App {
                 self.message = crate::t!("podcast_current_required").into();
                 return false;
             }
-            words.insert(index, item.id.clone());
+            words.insert(index, id.to_owned());
             line = shell_words::join(words);
         }
         match command::parse(
@@ -2215,6 +2357,7 @@ impl App {
                         };
                     }
                     Parsed::Search(mut filter) => {
+                        self.cancel_jump();
                         filter.favorites = self.source == Source::Favorites;
                         filter.history = self.source == Source::History;
                         if self.source == Source::Recordings {
@@ -2225,6 +2368,9 @@ impl App {
                         self.reset_selection();
                         self.focus = Focus::List;
                         self.flush_search(sender);
+                    }
+                    Parsed::Worker(Command::Refresh) if self.showing_opened_feed => {
+                        self.message = crate::t!("podcast_opened_refresh").into();
                     }
                     Parsed::Worker(mut command) => {
                         if matches!(&command, Command::Subtitles(action) if action == "on" || action == "toggle" && !view.subtitles.enabled)
@@ -2259,8 +2405,13 @@ impl App {
                         {
                             self.show_subtitle_panel();
                         }
-                        if let Command::Podcast(action) = &command {
+                        if let Command::Podcast(action) = &command
+                            && super::podcast::is_browse(action)
+                        {
                             use crate::podcast::{Action, DownloadAction, QueueAction};
+                            if !self.send(sender, command.clone()) {
+                                return withheld;
+                            }
                             match action {
                                 Action::Library { options } => {
                                     self.source = Source::Podcasts;
@@ -2324,6 +2475,8 @@ impl App {
                                 }
                                 _ => {}
                             }
+                            self.message = crate::t!("command_submitted").into();
+                            return withheld;
                         }
                         if matches!(
                             command,
@@ -2389,11 +2542,34 @@ impl App {
                 self.playback_origin = Some((self.browsing_origin(view), self.focus));
             }
             self.jump_request = request;
-            self.pending_podcast_jump = Some((request, id));
+            self.pending_jump = Some(PendingJump::Episode { request, id });
+            self.jump_selection = None;
+            self.awaiting_opened_feed = false;
+            self.search_due = None;
             self.message = crate::t!("jump_loading").into();
         }
     }
+    fn show_station_page(&mut self) {
+        self.source = Source::Stations;
+        self.awaiting_opened_feed = false;
+        self.showing_opened_feed = false;
+        self.podcast_request = None;
+        self.podcast_feed = None;
+        self.podcast_collection = None;
+        self.podcast_directory = None;
+        self.pending_jump = None;
+        self.restore_selection = None;
+        self.search_due = None;
+    }
+
     fn jump_to_playing(&mut self, view: &View, sender: &CommandSender) {
+        if let Some(index) = view.opened_index {
+            if !self.showing_opened_feed && self.playback_origin.is_none() {
+                self.playback_origin = Some((self.browsing_origin(view), self.focus));
+            }
+            self.show_opened_episode(index);
+            return;
+        }
         if let Some(episode) = &view.status.episode {
             self.locate_episode(episode.id.clone(), view, sender);
             return;
@@ -2409,6 +2585,9 @@ impl App {
             self.message = crate::t!("jump_not_playing").into();
             return;
         };
+        if self.source.is_podcast() && self.playback_origin.is_none() {
+            self.playback_origin = Some((self.browsing_origin(view), self.focus));
+        }
         self.pending_jump = None;
         self.jump_selection = None;
         self.focus = Focus::List;
@@ -2420,6 +2599,9 @@ impl App {
                 .iter()
                 .position(|row| row.stationuuid == station.stationuuid)
         {
+            if self.source.is_podcast() {
+                self.show_station_page();
+            }
             self.list.select(Some(index));
             self.selected_id = Some(station.stationuuid.clone());
             self.message = located_notice(view);
@@ -2435,7 +2617,10 @@ impl App {
             },
         ) {
             self.jump_request = request;
-            self.pending_jump = Some((request, station.stationuuid.clone()));
+            self.pending_jump = Some(PendingJump::Station {
+                request,
+                uuid: station.stationuuid.clone(),
+            });
             self.search_due = None;
             self.message = crate::t!("jump_loading").into();
         }
@@ -2781,7 +2966,7 @@ impl App {
         if key.modifiers.contains(KeyModifiers::ALT)
             && matches!(key.code, KeyCode::Left | KeyCode::Right)
         {
-            if view.status.episode.is_some() {
+            if view.status.episode.is_some() || view.opened_index.is_some() {
                 self.send(
                     sender,
                     Command::Podcast(crate::podcast::Action::Relative {
@@ -2802,6 +2987,10 @@ impl App {
                 self.playback_origin = None;
                 self.focus = focus;
             }
+            return;
+        }
+        if self.showing_opened_feed && key.code == KeyCode::Esc {
+            self.switch_source(Source::Podcasts, None, sender);
             return;
         }
         if self.source.is_podcast() && key.code == KeyCode::Esc && !self.podcast_stack.is_empty() {
@@ -2891,7 +3080,11 @@ impl App {
                 return;
             }
             if key.code == KeyCode::F(5) {
-                self.flush_search(sender);
+                if self.showing_opened_feed {
+                    self.message = crate::t!("podcast_opened_refresh").into();
+                } else {
+                    self.flush_search(sender);
+                }
                 return;
             }
             if key.code == KeyCode::Esc && self.podcast_feed.take().is_some() {
@@ -2955,6 +3148,7 @@ impl App {
                 self.editor.begin("");
             }
             KeyCode::Char('/') if self.source != Source::Recordings => {
+                self.begin_filter_edit();
                 self.mode = Mode::Search;
                 self.search_origin = Some(SearchOrigin {
                     filter: self.filter.clone(),
@@ -3151,6 +3345,7 @@ impl App {
             }
             KeyCode::Char('f') => self.message = crate::t!("recordings_no_favorite").into(),
             KeyCode::Char('F') if self.source != Source::Recordings => {
+                self.begin_filter_edit();
                 self.filter_input
                     .set(self.filter.country.as_deref().unwrap_or(""));
                 self.facet_index = None;

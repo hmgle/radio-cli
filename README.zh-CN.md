@@ -218,7 +218,7 @@ radio podcast play EPISODE_ID
 
 | 命令 | 用途 |
 | --- | --- |
-| `radio play <UUID\|URL>` | 播放已保存电台，或试听 HTTP(S) 流 |
+| `radio play <UUID\|URL>` | 播放电台、HTTP(S) 流、播客订阅源或小宇宙单集 |
 | `radio record <UUID> [--duration D] [--output-dir DIR]` | 录制已保存电台，直到停止或达到时长 |
 | `radio recordings list [PAGE]` | 列出录音记录 |
 | `radio recordings recover` | 重试中断录音的待收尾发布 |
@@ -232,7 +232,7 @@ Shell 集成：
 
 | 命令 | 用途 |
 | --- | --- |
-| `radio completions <SHELL>` | 为 bash、elvish、fish、powershell 或 zsh 生成补全 |
+| `radio completions <SHELL>` | 为 bash、elvish、fish、powershell 或 zsh 生成英文补全脚本 |
 | `radio man` | 生成 `radio(1)` 手册页 |
 | `radio help [COMMAND]` | 打印命令帮助 |
 
@@ -244,6 +244,16 @@ radio search jazz --country FR --min-bitrate 128
 radio search 新闻 --language chinese
 radio random --country CN
 radio play https://example.com/live.mp3
+# 一次性音频地址可以用 --no-probe 跳过探测，tui 也支持这个选项
+radio play --no-probe 'https://example.com/one-time-stream'
+# 打开 TUI 并播放，也可传入小宇宙单集分享链接
+radio https://feeds.simplecast.com/54nAGcIl
+# 等价的显式 TUI 命令
+radio tui https://feeds.simplecast.com/54nAGcIl
+# 按订阅源顺序播放最多 300 期有音频的节目，无需订阅
+radio play https://feeds.simplecast.com/54nAGcIl
+# 用小宇宙分享链接播放指定单集
+radio play 'https://www.xiaoyuzhoufm.com/episode/<episode-id>'
 radio station add "我的电台" https://example.com/live \
   --backup-url https://example.com/backup
 radio record <UUID> --duration 30m --output-dir ./recordings
@@ -265,6 +275,8 @@ radio completions zsh > _radio
 
 直接 URL 是临时试听：不会写入目录或历史，也不会替换上次保存的电台。
 需要录音时请先用 `station add` 保存。
+用播客 URL 打开 TUI 时，临时列表显示启动时加载的单集。要重新获取单集，
+请用该 URL 重新启动 `radio`。在临时列表按 `F5` 或执行 `:refresh` 会显示这条提示。
 
 旧脚本可继续使用 `--json`；需要原子成功/错误响应和稳定错误码时使用 `--json-v2`。
 详见 [JSON 输出契约](docs/json-contract.zh-CN.md)。

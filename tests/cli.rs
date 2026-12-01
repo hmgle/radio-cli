@@ -269,6 +269,167 @@ fn cli_roundtrip_and_invalid_inputs() {
 }
 
 #[test]
+fn direct_play_streams_large_extensionless_feeds_in_source_order() {
+    let mut feed = "<rss><channel><title>Show</title><!--".to_owned();
+    feed.push_str(&" ".repeat(10 * 1024 * 1024));
+    feed.push_str(
+        "--><item><title>No enclosure</title></item>\
+        <item><title>First</title><enclosure url='episode-eof-a'/></item>\
+        <item><title>Second</title><enclosure url='episode-eof-b'/></item></channel></rss>",
+    );
+    let server = support::Server::new(move |request, stream| {
+        if request.starts_with("GET /feed ") {
+            support::response(stream, 200, "application/octet-stream", feed.as_bytes());
+        } else if request.starts_with("GET /fail.wav.xml ") {
+            support::response(stream, 200, "audio/wav", b"RIFF");
+        } else {
+            support::response(stream, 405, "text/plain", b"");
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mpv = support::fake_mpv(dir.path());
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        toml::to_string(&serde_json::json!({"mpv": mpv})).unwrap(),
+    )
+    .unwrap();
+    let output = radio_with(dir.path(), &config)
+        .args(["play", &format!("{}/feed", server.url)])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let commands = fs::read_to_string(mpv.with_extension("commands")).unwrap();
+    let loads: Vec<_> = commands
+        .lines()
+        .filter(|l| l.contains("loadfile"))
+        .collect();
+    assert_eq!(loads.len(), 2);
+    assert!(loads[0].contains("/episode-eof-a"));
+    assert!(loads[1].contains("/episode-eof-b"));
+
+    let output = radio_with(dir.path(), &config)
+        .args(["play", &format!("{}/fail.wav.xml", server.url)])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        fs::read_to_string(mpv.with_extension("commands"))
+            .unwrap()
+            .lines()
+            .any(|line| line.contains("loadfile") && line.contains("/fail.wav.xml"))
+    );
+}
+
+#[test]
+fn direct_play_uses_the_configured_timeout_after_recognizing_a_feed() {
+    let served = std::sync::Mutex::new(std::collections::HashSet::new());
+    let server = support::Server::new(move |request, stream| {
+        if request.starts_with("HEAD ") {
+            support::response(stream, 405, "text/plain", b"");
+            return;
+        }
+        let path = request.split_whitespace().nth(1).unwrap();
+        if !served.lock().unwrap().insert(path.to_owned()) {
+            support::response(stream, 410, "text/plain", b"");
+            return;
+        }
+        let (root, body) = if path == "/slow.xml" {
+            (
+                "<feed xmlns='http://www.w3.org/2005/Atom'>",
+                "<title>Atom</title><entry><link rel='enclosure' href='/episode-eof-atom'/></entry></feed>",
+            )
+        } else {
+            (
+                "<rss>",
+                "<channel><title>Slow feed</title><item><enclosure url='/episode-eof'/></item></channel></rss>",
+            )
+        };
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n{root}").unwrap();
+        stream.flush().unwrap();
+        thread::sleep(Duration::from_millis(5500));
+        let _ = stream.write_all(body.as_bytes());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mpv = support::fake_mpv(dir.path());
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        toml::to_string(&serde_json::json!({"mpv":mpv,"request_timeout_secs":12})).unwrap(),
+    )
+    .unwrap();
+    for (path, episode) in [("slow", "/episode-eof"), ("slow.xml", "/episode-eof-atom")] {
+        let output = radio_with(dir.path(), &config)
+            .args(["play", &format!("{}/{path}", server.url)])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            fs::read_to_string(mpv.with_extension("commands"))
+                .unwrap()
+                .contains(episode)
+        );
+    }
+}
+
+#[test]
+fn declared_feeds_accept_long_xml_prologs() {
+    let comment = format!("<!--{}-->", " ".repeat(19 * 1024));
+    let server = support::Server::new(move |request, stream| {
+        if request.starts_with("HEAD ") {
+            support::response(stream, 405, "text/plain", b"");
+        } else if request.starts_with("GET /rss ") {
+            let feed = format!(
+                "{comment}<rss><channel><title>RSS</title><item><enclosure url='/episode-eof-rss'/></item></channel></rss>"
+            );
+            support::response(
+                stream,
+                200,
+                "Application/RSS+XML; charset=utf-8",
+                feed.as_bytes(),
+            );
+        } else {
+            let feed = format!(
+                "{comment}<feed xmlns='http://www.w3.org/2005/Atom'><title>Atom</title><entry><link rel='enclosure' href='/episode-eof-atom'/></entry></feed>"
+            );
+            support::response(stream, 200, "application/atom+xml", feed.as_bytes());
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mpv = support::fake_mpv(dir.path());
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        toml::to_string(&serde_json::json!({"mpv":mpv})).unwrap(),
+    )
+    .unwrap();
+    for kind in ["rss", "atom"] {
+        let output = radio_with(dir.path(), &config)
+            .args(["play", &format!("{}/{kind}", server.url)])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            fs::read_to_string(mpv.with_extension("commands"))
+                .unwrap()
+                .contains(&format!("/episode-eof-{kind}"))
+        );
+    }
+}
+
+#[test]
 fn direct_play_rejects_invalid_urls_with_the_domain_error() {
     let dir = tempfile::tempdir().unwrap();
     let output = radio(dir.path())
@@ -758,8 +919,26 @@ fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
                 termios,
             )
         };
-        let mut child = radio(dir.path())
-            .arg("tui")
+        let feed = support::Server::new(|_, stream| {
+            support::response(stream, 200, "application/rss+xml",
+                b"<rss><channel><title>Test Show</title><item><title>Test Episode</title><enclosure url='/audio.mp3'/></item><item><title>SecondEpisode</title><enclosure url='/second.mp3'/></item></channel></rss>");
+        });
+        store.set_meta("pref_source", "favorites").unwrap();
+        let mpv = support::fake_mpv(dir.path());
+        let config_path = dir.path().join("tui.toml");
+        fs::write(
+            &config_path,
+            toml::to_string(&serde_json::json!({"mpv":mpv, "resume":"selection"})).unwrap(),
+        )
+        .unwrap();
+        let mut cmd = radio_with(dir.path(), &config_path);
+        if mode != "q" {
+            cmd.arg("tui");
+        }
+        if mode != "sigterm" {
+            cmd.arg(format!("{}/feed.rss", feed.url));
+        }
+        let mut child = cmd
             .env("TERM", "xterm-256color")
             .env("NO_COLOR", if mode == "q" { "1" } else { "" })
             .stdin(slave.try_clone().unwrap())
@@ -770,17 +949,66 @@ fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut output = String::new();
         let mut buffer = [0; 8192];
-        while !output.contains("radio") && Instant::now() < deadline {
+        let rendered = if mode == "sigterm" {
+            "radio"
+        } else {
+            "SecondEpisode"
+        };
+        while !output.contains(rendered) && Instant::now() < deadline {
             if let Ok(n) = master.read(&mut buffer) {
                 output.push_str(&String::from_utf8_lossy(&buffer[..n]));
             }
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(output.contains("radio"), "TUI did not render: {output}");
+        assert!(output.contains(rendered), "TUI did not render: {output}");
+        if mode != "sigterm" {
+            while !fs::read_to_string(mpv.with_extension("commands"))
+                .unwrap_or_default()
+                .contains("/audio.mp3")
+            {
+                assert!(Instant::now() < deadline, "TUI did not start episode audio");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
         if mode == "q" {
+            master.write_all(b"\x1b[B\r").unwrap();
+            while !fs::read_to_string(mpv.with_extension("commands"))
+                .unwrap_or_default()
+                .contains("/second.mp3")
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "Enter did not play the selected feed episode"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
             for sequence in output.split("\x1b[").skip(1) {
                 let end = sequence.bytes().find(|b| (0x40..=0x7e).contains(b));
                 assert_ne!(end, Some(b'm'), "NO_COLOR emitted SGR: {output}");
+            }
+            // Wait for mpv's file-loaded event before submitting a seek.
+            while fs::read_to_string(mpv.with_extension("commands"))
+                .unwrap_or_default()
+                .split("/second.mp3")
+                .nth(1)
+                .is_none_or(|log| !log.contains("\"pause\",false"))
+            {
+                assert!(Instant::now() < deadline, "second episode did not start");
+                thread::sleep(Duration::from_millis(20));
+            }
+            master.write_all(b":podcast seek 0:07\r\x1b[1;3C").unwrap();
+            loop {
+                let log = fs::read_to_string(mpv.with_extension("commands")).unwrap();
+                if log.contains("\"seek\",7.0,\"absolute+exact\"")
+                    && log.contains("\"seek\",15.0,\"relative+exact\"")
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "missing direct episode seek: {log}"
+                );
+                thread::sleep(Duration::from_millis(20));
             }
         }
         // Exercise resize handling before leaving.
@@ -1085,11 +1313,52 @@ fn completions_and_manual_are_generated_without_preparing_data() {
 }
 
 #[test]
-fn completions_ignore_the_ambient_language() {
+fn zsh_completes_root_and_nested_subcommands_on_tab() {
+    if Command::new("zsh").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let generated = radio(dir.path())
+        .args(["completions", "zsh"])
+        .output()
+        .unwrap();
+    assert!(generated.status.success());
+    fs::write(dir.path().join("_radio"), generated.stdout).unwrap();
+    let script = r#"
+        zmodload zsh/zpty || exit 1
+        zpty -b shell zsh -f -i || exit 1
+        trap 'zpty -d shell' EXIT
+        zpty -w shell 'fpath=("$PWD" $fpath); autoload -Uz compinit; compinit -D -u; bindkey -e; bindkey "^I" expand-or-complete; radio() { print -r -- "$*" >> results; }; touch ready'
+        for i in {1..250}; do [[ -e ready ]] && break; sleep 0.02; done
+        [[ -e ready ]] || exit 2
+        zpty -w shell $'radio pl\t'
+        zpty -w shell $'radio podcast ep\t'
+        for i in {1..250}; do [[ -f results && $(wc -l <results) -eq 2 ]] && exit 0; sleep 0.02; done
+        while zpty -r shell text; do print -r -- "$text"; done
+        exit 3
+    "#;
+    let result = Command::new("zsh")
+        .args(["-fc", script])
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert!(result.success(), "{result}");
+    let lines = fs::read_to_string(dir.path().join("results")).unwrap();
+    assert_eq!(
+        lines.lines().map(str::trim_end).collect::<Vec<_>>(),
+        ["play", "podcast episodes"]
+    );
+}
+
+#[test]
+fn completions_are_generated_in_english() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("uncreated");
     for shell in ["bash", "zsh", "fish"] {
-        let english = radio(&data).args(["completions", shell]).output().unwrap();
+        let english = radio(&data)
+            .args(["--lang", "en", "completions", shell])
+            .output()
+            .unwrap();
         let chinese_host = radio(&data)
             .env("LANG", "zh_CN.UTF-8")
             .env("LC_ALL", "zh_CN.UTF-8")
@@ -1097,9 +1366,15 @@ fn completions_ignore_the_ambient_language() {
             .args(["completions", shell])
             .output()
             .unwrap();
+        let explicit_chinese = radio(&data)
+            .args(["--lang", "zh-CN", "completions", shell])
+            .output()
+            .unwrap();
         assert!(english.status.success());
         assert!(chinese_host.status.success());
+        assert!(explicit_chinese.status.success());
         assert_eq!(english.stdout, chinese_host.stdout, "{shell}");
+        assert_eq!(english.stdout, explicit_chinese.stdout, "{shell}");
     }
 }
 

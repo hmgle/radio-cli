@@ -547,6 +547,7 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
             ""
         }
     );
+    let opened_episode = view.opened_index.is_some();
     let player_text = if let Some(e) = &view.status.episode {
         format!(
             "{}\n{} / {} · {:.2}×\n{}",
@@ -575,6 +576,8 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
                     .unwrap_or_default()
             )
         )
+    } else if opened_episode {
+        crate::t!("podcast_player", "state" => playing, "title" => view.status.station.as_ref().map_or("", |s| &s.name), "volume" => volume)
     } else if let Some(station) = &view.status.station {
         crate::t!(
             "player_station",
@@ -658,7 +661,12 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
     frame.render_widget(
         Paragraph::new(player_text).block(panel(
             app.theme,
-            crate::t!("player_panel").into(),
+            if opened_episode {
+                crate::t!("player_episode_panel")
+            } else {
+                crate::t!("player_panel")
+            }
+            .into(),
             active(Focus::Player),
         )),
         app.rects[Focus::Player.index()],
@@ -777,7 +785,13 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
                 "saved" => crate::t!("podcast_saved"),
                 _ => crate::t!("podcast_all"),
             });
-        let source_label = if app.source.is_podcast() && !view.podcast_feed_title.is_empty() {
+        let opened_feed = view
+            .opened_feed
+            .as_deref()
+            .filter(|_| app.showing_opened_feed);
+        let source_label = if let Some(feed) = opened_feed {
+            &feed.title
+        } else if app.source.is_podcast() && !view.podcast_feed_title.is_empty() {
             &view.podcast_feed_title
         } else if let Some(label) = collection_label {
             label
@@ -791,7 +805,7 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
             "prefix" => if layout.shared { crate::t!("list_shared") } else { "2" },
             "source" => source_label,
             "count" => app.length(view),
-            "total" => if app.source.is_podcast(){view.podcast_total} else if app.source == Source::Recordings {
+            "total" => if let Some(feed) = opened_feed { feed.items.len() } else if app.source.is_podcast(){view.podcast_total} else if app.source == Source::Recordings {
                 view.recordings_total
             } else {
                 view.total
@@ -803,14 +817,14 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
                 .iter()
                 .map(|i| {
                     let current =
-                        view.status
-                            .episode
-                            .as_ref()
-                            .is_some_and(|e| match i.kind.as_str() {
-                                "feed" => e.feed_id == i.id,
-                                "url" => i.local_feed_id.as_deref() == Some(&e.feed_id),
-                                "episode" | "download" => e.id == i.id,
-                                _ => false,
+                        (i.opened_index.is_some() && i.opened_index == view.opened_index)
+                            || view.status.episode.as_ref().is_some_and(|e| {
+                                match i.kind.as_str() {
+                                    "feed" => e.feed_id == i.id,
+                                    "url" => i.local_feed_id.as_deref() == Some(&e.feed_id),
+                                    "episode" | "download" => e.id == i.id,
+                                    _ => false,
+                                }
                             });
                     let marker = super::display::playback_glyph(&view.status.playback_state)
                         .filter(|_| current);

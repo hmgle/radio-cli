@@ -55,6 +55,27 @@ fn podcast_action_view() -> (App, View) {
 }
 
 #[test]
+fn selected_unsubscribe_targets_only_local_feeds() {
+    for (kind, local_id, expected) in [
+        ("episode", None, None),
+        ("url", None, None),
+        ("url", Some("local-show"), Some("local-show")),
+        ("feed", None, Some("selected")),
+    ] {
+        let (mut app, mut data) = podcast_action_view();
+        let item = &mut Arc::make_mut(&mut data.podcast_items)[0];
+        item.kind = kind.into();
+        item.local_feed_id = local_id.map(str::to_owned);
+        let (sender, receiver) = command::channel(4);
+        app.mode = Mode::Command;
+        app.editor.begin("podcast unsubscribe --selected");
+        app.key(key(KeyCode::Enter), &data, &sender);
+        assert_eq!(app.confirmation.as_ref().map(|c| c.id.as_str()), expected);
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[test]
 fn targetless_podcast_commands_use_the_player_even_when_another_row_is_selected() {
     for line in [
         "subtitles transcribe",
@@ -1192,6 +1213,7 @@ fn view() -> View {
         source_url: "https://example.com/backup".into(),
     });
     data.rows = vec![selected, station("Another Station")].into();
+    data.rows_request = Some(0);
     data.page = Some(worker::PageState {
         generation: 0,
         requested: data.filter.clone(),
@@ -1756,7 +1778,7 @@ fn territory_filter_displays_names_but_selects_original_codes() {
     app.key(key(KeyCode::Down), &data, &sender);
     app.key(key(KeyCode::Enter), &data, &sender);
     assert_eq!(app.filter.country.as_deref(), Some("TW"));
-    assert!(matches!(receiver.try_recv(), Ok(Command::Search(filter))
+    assert!(matches!(receiver.try_recv(), Ok(Command::Search(filter, _))
         if filter.country.as_deref() == Some("TW")));
 
     app.key(key(KeyCode::Char('F')), &data, &sender);
@@ -2273,10 +2295,11 @@ fn source_preferences_are_persisted_by_the_owner_and_restored_when_enabled() {
         ..Filter::default()
     };
     let mut job = None;
-    for source in Source::ALL
-        .into_iter()
-        .filter(|source| !source.is_podcast())
-    {
+    for (request, source) in (1..).zip(
+        Source::ALL
+            .into_iter()
+            .filter(|source| !source.is_podcast()),
+    ) {
         let value = Filter {
             geo: (source == Source::Explore)
                 .then_some(crate::geo::GeoFilter::Cell(crate::geo::GeoBounds::default())),
@@ -2286,9 +2309,9 @@ fn source_preferences_are_persisted_by_the_owner_and_restored_when_enabled() {
             ..Filter::default()
         };
         let command = if source == Source::Recordings {
-            Command::Recordings(value)
+            Command::Recordings(value, request)
         } else {
-            Command::Search(value)
+            Command::Search(value, request)
         };
         worker::execute(command, &mut engine, &mut filter, &mut job, &data).unwrap();
         assert_eq!(
@@ -2334,7 +2357,7 @@ fn filter_popup_selects_local_candidates_with_the_keyboard() {
     app.key(key(KeyCode::Enter), &data, &sender);
     assert_eq!(app.filter.country.as_deref(), Some("FR"));
     assert!(
-        matches!(receiver.try_recv(), Ok(Command::Search(filter)) if filter.country.as_deref() == Some("FR"))
+        matches!(receiver.try_recv(), Ok(Command::Search(filter, _)) if filter.country.as_deref() == Some("FR"))
     );
 }
 
@@ -2392,7 +2415,7 @@ fn clear_filters_keeps_source_and_pagination_size() {
             }
         );
         assert!(app.filter_edit.is_none());
-        assert!(matches!(receiver.try_recv(), Ok(Command::Search(_))));
+        assert!(matches!(receiver.try_recv(), Ok(Command::Search(..))));
     }
 }
 
@@ -2640,7 +2663,7 @@ fn modes_route_text_without_triggering_normal_actions_and_restore_search() {
     let searches: Vec<_> = receiver
         .try_iter()
         .filter_map(|c| {
-            if let Command::Search(filter) = c {
+            if let Command::Search(filter, _) = c {
                 Some(filter.query)
             } else {
                 None
@@ -2993,7 +3016,7 @@ fn full_queue_retries_every_view_query_with_latest_filter() {
     data.total = 200;
     for action in 0..5 {
         let (tx, rx) = command::channel(1);
-        tx.send(Command::Search(data.filter.clone())).unwrap();
+        tx.send(Command::Search(data.filter.clone(), 1)).unwrap();
         let mut app = App::default();
         match action {
             0 => app.key(key(KeyCode::Char(']')), &data, &tx),
@@ -3018,8 +3041,8 @@ fn full_queue_retries_every_view_query_with_latest_filter() {
         app.flush_search(&tx);
         assert!(app.search_due.is_none());
         match rx.recv().unwrap() {
-            Command::Search(filter) => assert_eq!(filter, app.filter),
-            Command::Recordings(_) => assert_eq!(app.source, Source::Recordings),
+            Command::Search(filter, _) => assert_eq!(filter, app.filter),
+            Command::Recordings(..) => assert_eq!(app.source, Source::Recordings),
             _ => panic!("expected retryable query"),
         }
     }
@@ -3342,10 +3365,12 @@ fn slow_recording_verification_does_not_hold_media_controls_or_shutdown() {
 #[test]
 fn priority_controls_bypass_a_full_query_queue() {
     let (sender, receiver) = command::channel(1);
-    sender.try_send(Command::Search(Filter::default())).unwrap();
+    sender
+        .try_send(Command::Search(Filter::default(), 1))
+        .unwrap();
     sender.try_send(Command::Stop).unwrap();
     assert!(matches!(receiver.try_recv().unwrap(), Command::Stop));
-    assert!(matches!(receiver.try_recv().unwrap(), Command::Search(_)));
+    assert!(matches!(receiver.try_recv().unwrap(), Command::Search(..)));
 }
 
 #[test]
@@ -3548,7 +3573,7 @@ fn source_commands_submit_only_the_requested_page() {
         app.editor.set(line);
         app.key(key(KeyCode::Enter), &data, &sender);
         let filter = match receiver.try_recv().unwrap() {
-            Command::Search(filter) | Command::Recordings(filter) => filter,
+            Command::Search(filter, _) | Command::Recordings(filter, _) => filter,
             _ => panic!("expected a source query"),
         };
         assert_eq!(app.source, source);
@@ -4676,7 +4701,7 @@ fn escaping_the_search_restores_the_page_and_selected_row() {
     let searches: Vec<_> = rx
         .try_iter()
         .filter_map(|c| match c {
-            Command::Search(filter) => Some((filter.query, filter.offset)),
+            Command::Search(filter, _) => Some((filter.query, filter.offset)),
             _ => None,
         })
         .collect();
@@ -4728,7 +4753,7 @@ fn confirming_a_search_keeps_the_new_query_and_starts_at_the_first_page() {
     app.key(key(KeyCode::Char('z')), &data, &tx);
     app.key(key(KeyCode::Enter), &data, &tx);
     assert_eq!((app.filter.query.as_str(), app.filter.offset), ("z", 0));
-    assert!(matches!(rx.try_recv(), Ok(Command::Search(f)) if f.query == "z" && f.offset == 0));
+    assert!(matches!(rx.try_recv(), Ok(Command::Search(f, _)) if f.query == "z" && f.offset == 0));
 
     // A later, untouched search does not remember the old origin.
     app.key(key(KeyCode::Char('/')), &data, &tx);
@@ -4740,7 +4765,7 @@ fn confirming_a_search_keeps_the_new_query_and_starts_at_the_first_page() {
 fn searched_offsets(rx: &command::CommandReceiver) -> Vec<usize> {
     rx.try_iter()
         .filter_map(|c| match c {
-            Command::Search(filter) => Some(filter.offset),
+            Command::Search(filter, _) => Some(filter.offset),
             _ => None,
         })
         .collect()
@@ -5276,7 +5301,7 @@ fn station_refresh_does_not_read_recordings_until_that_source_is_selected() {
     };
     let mut job = None;
     worker::execute(
-        Command::Search(filter.clone()),
+        Command::Search(filter.clone(), 1),
         &mut engine,
         &mut filter,
         &mut job,
@@ -5287,7 +5312,7 @@ fn station_refresh_does_not_read_recordings_until_that_source_is_selected() {
     assert_eq!(data.lock().unwrap().rows.len(), 1);
     assert_eq!(data.lock().unwrap().recordings_revision, 0);
     worker::execute(
-        Command::Recordings(filter.clone()),
+        Command::Recordings(filter.clone(), 2),
         &mut engine,
         &mut filter,
         &mut job,
@@ -6026,7 +6051,7 @@ fn owner_coalesces_refreshes_and_loads_only_selected_backups() {
     };
     let mut job = None;
     worker::execute(
-        Command::Search(filter.clone()),
+        Command::Search(filter.clone(), 1),
         &mut engine,
         &mut filter,
         &mut job,
@@ -6111,7 +6136,7 @@ fn chinese_country_prefix_candidates_render_and_select_codes() {
     assert_eq!(app.facet_index, Some(0));
     app.key(key(KeyCode::Enter), &data, &sender);
     assert_eq!(app.filter.country.as_deref(), Some("CN"));
-    assert!(matches!(receiver.try_recv(), Ok(Command::Search(filter))
+    assert!(matches!(receiver.try_recv(), Ok(Command::Search(filter, _))
         if filter.country.as_deref() == Some("CN")));
 }
 
@@ -6151,7 +6176,7 @@ fn country_alias_prefix_candidates_render_and_select_original_codes() {
         assert_eq!(app.facet_prefix, prefix);
         app.key(key(KeyCode::Enter), &data, &sender);
         assert_eq!(app.filter.country.as_deref(), Some(selected));
-        assert!(matches!(receiver.try_recv(), Ok(Command::Search(filter))
+        assert!(matches!(receiver.try_recv(), Ok(Command::Search(filter, _))
             if filter.country.as_deref() == Some(selected)));
     }
 }
@@ -6256,7 +6281,7 @@ fn narrow_details_focus_and_recording_random_match_the_visible_source() {
     assert_eq!(app.filter_summary.width, 0);
     app.key(key(KeyCode::Char('n')), &data, &tx);
     assert_eq!(app.source, Source::Stations);
-    assert!(matches!(rx.recv().unwrap(), Command::Search(_)));
+    assert!(matches!(rx.recv().unwrap(), Command::Search(..)));
     assert!(matches!(rx.recv().unwrap(), Command::Random(filter) if !filter.recordings));
 }
 
@@ -6451,6 +6476,371 @@ fn facets_query_only_the_latest_field_and_bound_results() {
 }
 
 #[test]
+fn newer_episode_lookup_supersedes_station_result_in_same_snapshot() {
+    let (mut app, mut data) = podcast_action_view();
+    let episode = data.status.episode.take();
+    let (tx, rx) = command::channel(4);
+    for _ in 0..2 {
+        app.key(key(KeyCode::Char('\'')), &data, &tx);
+    }
+    let Command::LocatePlaying { request: older, .. } = rx.try_recv().unwrap() else {
+        panic!("expected station lookup")
+    };
+    data.status.episode = episode;
+    app.mode = Mode::Command;
+    app.editor.begin("podcast current");
+    app.key(key(KeyCode::Enter), &data, &tx);
+    let Command::LocateEpisode { request: newer, .. } = rx.try_recv().unwrap() else {
+        panic!("expected episode lookup")
+    };
+    data.located = Some(worker::LocatedStation {
+        request: older,
+        filter: Ok(Filter::default()),
+    });
+    data.located_episode = Some((newer, Ok(("new-feed".into(), 100))));
+    app.reconcile(&data);
+    app.reconcile(&data);
+    assert_eq!(app.source, Source::Podcasts);
+    assert_eq!(app.podcast_feed.as_deref(), Some("new-feed"));
+    assert_eq!(app.filter.offset, 100);
+}
+
+#[test]
+fn explicit_library_browse_supersedes_station_and_episode_lookups() {
+    for episode in [false, true] {
+        for lookup_delivered in [false, true] {
+            let (mut app, mut data) = podcast_action_view();
+            if !episode {
+                data.status.episode = None;
+            }
+            let (tx, rx) = command::channel(4);
+            for _ in 0..2 {
+                app.key(key(KeyCode::Char('\'')), &data, &tx);
+            }
+            match rx.try_recv().unwrap() {
+                Command::LocatePlaying { request, .. } => {
+                    data.located = Some(worker::LocatedStation {
+                        request,
+                        filter: Ok(Filter::default()),
+                    });
+                }
+                Command::LocateEpisode { request, .. } => {
+                    data.located_episode = Some((request, Ok(("located-feed".into(), 100))));
+                }
+                _ => panic!("expected a lookup"),
+            }
+            if lookup_delivered {
+                app.reconcile(&data);
+                app.flush_search(&tx);
+                rx.try_recv().unwrap();
+            }
+            app.key(key(KeyCode::Char(':')), &data, &tx);
+            app.editor.begin("podcast list");
+            app.key(key(KeyCode::Enter), &data, &tx);
+            let Command::PodcastRequest { action, request } = rx.try_recv().unwrap() else {
+                panic!("expected subscription list")
+            };
+            data.podcast_request = Some(request);
+            data.podcast_page = Some(action);
+            data.rows_revision += 1;
+            app.reconcile(&data);
+            assert_eq!(app.source, Source::Podcasts);
+            assert!(app.podcast_feed.is_none());
+            assert_eq!(app.length(&data), data.podcast_items.len());
+            assert!(app.search_due.is_none());
+            app.key(key(KeyCode::Esc), &data, &tx);
+            assert!(app.podcast_feed.is_none());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn explicit_search_supersedes_a_pending_station_lookup() {
+    let mut app = App::default();
+    let mut data = view();
+    let (tx, rx) = command::channel(4);
+    for _ in 0..2 {
+        app.key(key(KeyCode::Char('\'')), &data, &tx);
+    }
+    let Command::LocatePlaying { request, .. } = rx.try_recv().unwrap() else {
+        panic!("expected station lookup")
+    };
+    app.mode = Mode::Command;
+    app.editor.begin("search jazz");
+    app.key(key(KeyCode::Enter), &data, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Command::Search(filter, _)) if filter.query == "jazz"));
+    data.located = Some(worker::LocatedStation {
+        request,
+        filter: Ok(Filter::default()),
+    });
+    app.reconcile(&data);
+    assert_eq!(app.source, Source::Stations);
+    assert_eq!(app.filter.query, "jazz");
+    assert!(app.search_due.is_none());
+}
+
+#[test]
+fn rejected_library_browse_keeps_the_station_lookup() {
+    let mut app = App::default();
+    let mut data = view();
+    let (tx, rx) = command::channel(1);
+    for _ in 0..2 {
+        app.key(key(KeyCode::Char('\'')), &data, &tx);
+    }
+    let Command::LocatePlaying { request, .. } = rx.try_recv().unwrap() else {
+        panic!("expected station lookup")
+    };
+    tx.try_send(Command::Refresh).unwrap();
+    app.key(key(KeyCode::Char(':')), &data, &tx);
+    app.editor.begin("podcast list");
+    app.key(key(KeyCode::Enter), &data, &tx);
+    assert_eq!(app.source, Source::Stations);
+    assert!(matches!(rx.try_recv(), Ok(Command::Refresh)));
+    data.located = Some(worker::LocatedStation {
+        request,
+        filter: Ok(Filter {
+            offset: 100,
+            ..Filter::default()
+        }),
+    });
+    app.reconcile(&data);
+    assert_eq!(app.filter.offset, 100);
+    assert!(app.search_due.is_some());
+}
+
+#[test]
+fn explicit_library_browse_wins_over_late_startup_feed() {
+    let (mut app, mut data) = podcast_action_view();
+    let (tx, rx) = command::channel(4);
+    app.awaiting_opened_feed = true;
+    app.mode = Mode::Command;
+    app.editor.begin("podcast list");
+    app.key(key(KeyCode::Enter), &data, &tx);
+    let Command::PodcastRequest { action, request } = rx.try_recv().unwrap() else {
+        panic!("expected subscription list")
+    };
+    data.podcast_page = Some(action);
+    data.podcast_request = Some(request);
+    app.reconcile(&data);
+    data.opened_index = Some(0);
+    app.reconcile(&data);
+    assert_eq!(app.source, Source::Podcasts);
+    assert!(!app.showing_opened_feed);
+}
+
+#[test]
+fn exiting_the_startup_feed_loads_unfiltered_subscriptions_at_the_same_page_size() {
+    use crate::podcast::{
+        Action,
+        direct::{Playlist, Track},
+    };
+
+    let mut app = App::default();
+    app.awaiting_opened_feed = true;
+    app.filter.limit = 2;
+    app.filter.offset = 4;
+    app.filter.query = "station search".into();
+    let mut data = view();
+    data.opened_feed = Some(Arc::new(super::podcast::OpenedFeed::new(Arc::new(
+        Playlist {
+            show: "Opened show".into(),
+            tracks: vec![Track {
+                title: "Opened episode".into(),
+                url: "https://media.test/episode.mp3".into(),
+            }],
+        },
+    ))));
+    data.opened_index = Some(0);
+    app.reconcile(&data);
+    assert!(app.showing_opened_feed);
+
+    let (sender, receiver) = command::channel(4);
+    app.key(key(KeyCode::Char('/')), &data, &sender);
+    app.paste("episode");
+    app.key(key(KeyCode::Enter), &data, &sender);
+    assert_eq!(app.filter.query, "episode");
+    assert!(receiver.try_recv().is_err());
+
+    app.key(key(KeyCode::Esc), &data, &sender);
+    let Command::PodcastRequest { action, request } = receiver.try_recv().unwrap() else {
+        panic!("expected a subscription list request");
+    };
+    assert!(!app.showing_opened_feed);
+    assert!(matches!(&action, Action::List { page, query }
+        if page.limit == 2 && page.offset == 0 && query.is_empty()));
+
+    data.podcast_page = Some(action);
+    data.podcast_request = Some(request);
+    data.podcast_total = 3;
+    app.key(key(KeyCode::PageDown), &data, &sender);
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(Command::PodcastRequest { action: Action::List { page, .. }, .. })
+            if page.limit == 2 && page.offset == 2
+    ));
+}
+
+#[test]
+fn refreshing_an_opened_feed_prompts_the_user_to_reopen_the_url() {
+    let mut app = App::default();
+    app.awaiting_opened_feed = true;
+    let mut data = view();
+    data.opened_index = Some(0);
+    app.reconcile(&data);
+    app.filter.query = "episode".into();
+    let (sender, receiver) = command::channel(4);
+
+    for use_command in [false, true] {
+        app.message.clear();
+        if use_command {
+            app.key(key(KeyCode::Char(':')), &data, &sender);
+            app.editor.set("refresh");
+            app.key(key(KeyCode::Enter), &data, &sender);
+        } else {
+            app.key(key(KeyCode::F(5)), &data, &sender);
+        }
+        assert_eq!(app.message, crate::t!("podcast_opened_refresh"));
+        assert!(app.showing_opened_feed);
+        assert_eq!(app.filter.query, "episode");
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[test]
+fn startup_feed_preserves_station_search_before_debounce() {
+    for typed in [false, true] {
+        let mut app = App::default();
+        app.awaiting_opened_feed = true;
+        let mut data = view();
+        let (tx, rx) = command::channel(4);
+        app.key(key(KeyCode::Char('/')), &data, &tx);
+        if typed {
+            for c in "jazz".chars() {
+                app.key(key(KeyCode::Char(c)), &data, &tx);
+            }
+        }
+        assert!(rx.try_recv().is_err());
+        data.opened_index = Some(0);
+        app.reconcile(&data);
+        assert_eq!(app.source, Source::Stations);
+        assert_eq!(app.mode, Mode::Search);
+        assert_eq!(app.filter.query, if typed { "jazz" } else { "" });
+        assert_eq!(app.editor.text, app.filter.query);
+        app.key(key(KeyCode::Enter), &data, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Command::Search(f, _)) if f == app.filter));
+    }
+}
+
+#[test]
+fn filter_editors_keep_late_navigation_out_of_the_draft() {
+    for editor in ['/', 'F'] {
+        let mut app = App::default();
+        let mut data = view();
+        let (tx, rx) = command::channel(4);
+        app.awaiting_opened_feed = true;
+        for _ in 0..2 {
+            app.key(key(KeyCode::Char('\'')), &data, &tx);
+        }
+        let Command::LocatePlaying { request, .. } = rx.try_recv().unwrap() else {
+            panic!("expected station lookup")
+        };
+        app.key(key(KeyCode::Char(editor)), &data, &tx);
+        data.opened_index = Some(0);
+        data.located = Some(worker::LocatedStation {
+            request,
+            filter: Ok(Filter {
+                offset: 100,
+                ..Filter::default()
+            }),
+        });
+        app.reconcile(&data);
+        assert_eq!(app.source, Source::Stations);
+        assert_eq!(app.filter.offset, 0);
+        assert!(app.search_due.is_none());
+    }
+}
+
+#[test]
+fn escape_from_station_lookup_ignores_late_results() {
+    for lookup_already_delivered in [false, true] {
+        let mut data = view();
+        let mut app = App::default();
+        app.source = Source::Podcasts;
+        app.showing_opened_feed = true;
+        let (tx, rx) = command::channel(4);
+        for _ in 0..2 {
+            app.key(key(KeyCode::Char('\'')), &data, &tx);
+        }
+        let Command::LocatePlaying { request, .. } = rx.try_recv().unwrap() else {
+            panic!("expected station lookup")
+        };
+        data.located = Some(worker::LocatedStation {
+            request,
+            filter: Ok(app.filter.clone()),
+        });
+        if lookup_already_delivered {
+            app.reconcile(&data);
+        }
+        app.key(key(KeyCode::Esc), &data, &tx);
+        data.rows_revision += 1;
+        app.reconcile(&data);
+        assert!(app.showing_opened_feed);
+        assert_eq!(app.source, Source::Podcasts);
+        assert_ne!(app.message, crate::t!("jump_loading"));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn jump_from_an_opened_feed_selects_the_station_in_cached_and_fetched_pages() {
+    for cached in [true, false] {
+        let mut data = view();
+        let playing = data.status.station.clone().unwrap();
+        let mut app = App::default();
+        app.source = Source::Podcasts;
+        app.showing_opened_feed = true;
+        app.filter = data.filter.clone();
+        if cached {
+            Arc::make_mut(&mut data.rows).push(playing.clone());
+        }
+        let (tx, rx) = command::channel(4);
+        for _ in 0..2 {
+            app.key(key(KeyCode::Char('\'')), &data, &tx);
+        }
+        if !cached {
+            let Command::LocatePlaying { request, .. } = rx.try_recv().unwrap() else {
+                panic!("expected station lookup")
+            };
+            assert!(app.showing_opened_feed);
+            data.located = Some(worker::LocatedStation {
+                request,
+                filter: Ok(app.filter.clone()),
+            });
+            app.reconcile(&data);
+            app.flush_search(&tx);
+            let Command::Search(_, request) = rx.try_recv().unwrap() else {
+                panic!("expected station query")
+            };
+            data.rows_request = Some(request);
+            Arc::make_mut(&mut data.rows).push(playing.clone());
+            data.rows_revision += 1;
+        }
+        app.reconcile(&data);
+        assert_eq!(app.source, Source::Stations);
+        assert!(!app.showing_opened_feed);
+        assert_eq!(
+            app.selected(&data).unwrap().stationuuid,
+            playing.stationuuid
+        );
+        assert_ne!(app.message, crate::t!("jump_loading"));
+        app.key(key(KeyCode::Esc), &data, &tx);
+        assert!(app.showing_opened_feed);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
 fn jump_shortcut_selects_the_playing_row_without_replaying() {
     let mut data = view();
     Arc::make_mut(&mut data.rows).push(data.status.station.clone().unwrap());
@@ -6530,7 +6920,7 @@ fn jump_locates_a_filtered_out_station_on_another_page() {
     };
     let mut job = None;
     worker::execute(
-        Command::Search(filter.clone()),
+        Command::Search(filter.clone(), 0),
         &mut engine,
         &mut filter,
         &mut job,
@@ -6591,6 +6981,111 @@ fn jump_locates_a_filtered_out_station_on_another_page() {
 }
 
 #[test]
+fn jump_finishes_when_a_shrunken_catalog_returns_an_earlier_page() {
+    for (target_remains, refreshed) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let mut data = view();
+        let target = data.status.station.clone().unwrap();
+        let mut app = App::default();
+        app.jump_binding = "gp".into();
+        let (tx, rx) = command::channel(4);
+        app.key(key(KeyCode::Char('g')), &data, &tx);
+        app.key(key(KeyCode::Char('p')), &data, &tx);
+        let request = match rx.try_recv().unwrap() {
+            Command::LocatePlaying { request, .. } => request,
+            _ => panic!("expected station lookup"),
+        };
+        let requested = Filter {
+            offset: 100,
+            limit: 100,
+            ..Filter::default()
+        };
+        data.located = Some(worker::LocatedStation {
+            request,
+            filter: Ok(requested.clone()),
+        });
+        app.reconcile(&data);
+        app.flush_search(&tx);
+        let Command::Search(filter, request) = rx.try_recv().unwrap() else {
+            panic!("expected station query")
+        };
+        assert_eq!(filter, requested);
+        data.rows_request = Some(request);
+
+        let mut rows = vec![station("Remaining Station")];
+        if target_remains {
+            rows.push(target.clone());
+        }
+        data.filter = Filter {
+            limit: 100,
+            ..Filter::default()
+        };
+        data.rows = rows.into();
+        data.total = data.rows.len();
+        data.rows_revision += 1;
+        data.page = Some(worker::PageState {
+            generation: if refreshed { 2 } else { 1 },
+            requested: if refreshed {
+                data.filter.clone()
+            } else {
+                requested
+            },
+            phase: worker::PagePhase::Ready,
+        });
+        app.reconcile(&data);
+
+        assert_eq!(app.filter.offset, 0);
+        assert!(app.search_due.is_none());
+        if target_remains {
+            assert_eq!(app.list.selected(), Some(1));
+            assert_eq!(app.selected(&data).unwrap().stationuuid, target.stationuuid);
+            assert_ne!(app.message, crate::t!("jump_loading"));
+        } else {
+            assert_eq!(app.message, crate::t!("jump_unavailable"));
+        }
+    }
+}
+
+#[test]
+fn jump_ignores_page_clamping_from_a_preceding_catalog_query() {
+    let mut data = view();
+    let mut app = App::default();
+    app.jump_binding = "gp".into();
+    let stale_request = Filter {
+        offset: 100,
+        limit: 100,
+        ..Filter::default()
+    };
+    data.rows_revision = 7;
+    data.page = Some(worker::PageState {
+        generation: 7,
+        requested: stale_request,
+        phase: worker::PagePhase::Ready,
+    });
+    let (tx, rx) = command::channel(4);
+    app.key(key(KeyCode::Char('g')), &data, &tx);
+    app.key(key(KeyCode::Char('p')), &data, &tx);
+    let request = match rx.try_recv().unwrap() {
+        Command::LocatePlaying { request, .. } => request,
+        _ => panic!("expected station lookup"),
+    };
+    let target_filter = Filter {
+        offset: 100,
+        limit: 100,
+        ..Filter::default()
+    };
+    data.located = Some(worker::LocatedStation {
+        request,
+        filter: Ok(target_filter.clone()),
+    });
+    app.reconcile(&data);
+    assert_eq!(app.filter.offset, 100);
+
+    app.flush_search(&tx);
+    assert!(matches!(rx.try_recv(), Ok(Command::Search(filter, _)) if filter == target_filter));
+}
+
+#[test]
 fn jump_waits_for_a_fresh_page_even_when_the_filter_is_unchanged() {
     let mut data = view();
     let (tx, rx) = command::channel(2);
@@ -6608,8 +7103,12 @@ fn jump_waits_for_a_fresh_page_even_when_the_filter_is_unchanged() {
     });
     app.reconcile(&data);
     app.flush_search(&tx);
-    rx.try_recv().unwrap();
+    let Command::Search(_, request) = rx.try_recv().unwrap() else {
+        panic!("expected station query")
+    };
+    data.rows_revision += 1; // The preceding request refreshed again.
     app.reconcile(&data); // A slow refresh must not replace the target UUID with row zero.
+    data.rows_request = Some(request);
     Arc::make_mut(&mut data.rows).push(data.status.station.clone().unwrap());
     data.rows_revision += 1;
     app.reconcile(&data);
@@ -6663,7 +7162,10 @@ fn jump_locates_the_last_requested_station_after_a_failure_without_replaying() {
     });
     app.reconcile(&data);
     app.flush_search(&tx);
-    assert!(matches!(rx.try_recv(), Ok(Command::Search(_))));
+    let Command::Search(_, request) = rx.try_recv().unwrap() else {
+        panic!("expected station query")
+    };
+    data.rows_request = Some(request);
     Arc::make_mut(&mut data.rows).push(data.status.station.clone().unwrap());
     data.rows_revision += 1;
     app.reconcile(&data);
@@ -6726,7 +7228,7 @@ fn small_terminal_blocks_actions_and_defers_search_until_visible() {
         assert!(app.search_due.is_some());
         app.update_size(80, 24);
         app.flush_search(&sender);
-        assert!(matches!(receiver.try_recv(), Ok(Command::Search(_))));
+        assert!(matches!(receiver.try_recv(), Ok(Command::Search(..))));
         assert!(app.search_due.is_none());
     }
     let mut app = App::default();
@@ -6919,7 +7421,7 @@ fn page_failure_disables_stale_objects_and_retries_the_current_filter() {
         app.key(key(KeyCode::Esc), &data, &sender);
         app.key(key(KeyCode::F(5)), &data, &sender);
         let filter = match receiver.try_recv().unwrap() {
-            Command::Search(f) | Command::Recordings(f) => f,
+            Command::Search(f, _) | Command::Recordings(f, _) => f,
             _ => panic!("expected retry"),
         };
         assert_eq!(filter, app.filter);
@@ -7030,7 +7532,9 @@ fn mouse_hits_only_clear_label_and_modal_wheel_stays_in_modal() {
         &data,
         &sender,
     );
-    assert!(matches!(receiver.try_recv(), Ok(Command::Search(filter)) if filter.query.is_empty()));
+    assert!(
+        matches!(receiver.try_recv(), Ok(Command::Search(filter, _)) if filter.query.is_empty())
+    );
     app.help = true;
     app.mouse(
         event(MouseEventKind::ScrollDown, clear.x, clear.y),
@@ -7161,9 +7665,9 @@ fn source_preference_write_failure_does_not_block_list_queries() {
         };
         worker::execute(
             if recordings {
-                Command::Recordings(requested.clone())
+                Command::Recordings(requested.clone(), 2)
             } else {
-                Command::Search(requested.clone())
+                Command::Search(requested.clone(), 1)
             },
             &mut engine,
             &mut filter,
@@ -7204,7 +7708,7 @@ fn explore_click_selects_exact_cell_without_playing_and_ignores_gutters() {
     app.mouse(click(area.x + 2, area.y + 2), &data, &sender);
     assert_eq!(app.map.cursor, point);
     assert_eq!(app.filter.geo, Some(crate::geo::GeoFilter::Cell(expected)));
-    assert!(matches!(receiver.try_recv(), Ok(Command::Search(_))));
+    assert!(matches!(receiver.try_recv(), Ok(Command::Search(..))));
     assert!(receiver.try_recv().is_err());
     app.mouse(click(area.x - 1, area.y), &data, &sender);
     assert!(receiver.try_recv().is_err());
@@ -7289,7 +7793,7 @@ fn explore_narrow_layout_and_country_selection_remain_keyboard_accessible() {
     app.key(key(KeyCode::Enter), &data, &sender);
     assert_eq!(app.filter.geo, Some(crate::geo::GeoFilter::Missing));
     assert_eq!(app.filter.country.as_deref(), Some(""));
-    assert!(matches!(receiver.try_recv(), Ok(Command::Search(_))));
+    assert!(matches!(receiver.try_recv(), Ok(Command::Search(..))));
     app.key(key(KeyCode::Char('c')), &data, &sender);
     assert!(app.map.chooser);
     app.key(key(KeyCode::Esc), &data, &sender);
@@ -7365,7 +7869,7 @@ fn explore_refresh_keeps_the_matching_map_visible_and_resubmits_once() {
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
     assert!(app.update_map(&mut live, &data, &sender));
-    assert!(matches!(receiver.try_recv(), Ok(Command::Search(_))));
+    assert!(matches!(receiver.try_recv(), Ok(Command::Search(..))));
     let submitted = app.map.submitted.clone();
     let request = submitted.as_ref().unwrap().0.clone();
     data.map_image = Some(Arc::new(super::map::Image {
@@ -7386,7 +7890,7 @@ fn explore_refresh_keeps_the_matching_map_visible_and_resubmits_once() {
     terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
     let before = terminal.backend().buffer().clone();
     app.key(key(KeyCode::F(5)), &data, &sender);
-    assert!(matches!(receiver.try_recv(), Ok(Command::Search(_))));
+    assert!(matches!(receiver.try_recv(), Ok(Command::Search(..))));
     assert_eq!(app.map.submitted, submitted);
     terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
     assert_eq!(terminal.backend().buffer(), &before);
@@ -7468,7 +7972,7 @@ fn clearing_explore_filters_keeps_the_selected_cell() {
         &data,
         &sender,
     );
-    let Ok(Command::Search(filter)) = receiver.try_recv() else {
+    let Ok(Command::Search(filter, _)) = receiver.try_recv() else {
         panic!("expected filter refresh")
     };
     assert_eq!(filter.geo, Some(cell));
@@ -8664,7 +9168,7 @@ fn podcast_jump_preserves_the_details_view_and_subtitle_reading_position() {
                         assert_eq!(app.source, Source::Stations);
                         assert_eq!(app.focus, Focus::Details);
                         assert_eq!(app.filter.query, "original search");
-                        assert!(matches!(receiver.try_recv().unwrap(), Command::Search(_)));
+                        assert!(matches!(receiver.try_recv().unwrap(), Command::Search(..)));
                     }
                     terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
                     assert_eq!(app.subtitle_details, panel != "info");
@@ -8788,6 +9292,107 @@ fn podcast_feed_escape_preserves_subtitles_without_a_playback_jump() {
         }));
         assert!(receiver.try_recv().is_err());
     }
+}
+
+#[test]
+fn opened_episode_locators_restore_the_absolute_feed_index() {
+    use crate::podcast::direct::{Playlist, Track};
+    let mut data = view();
+    let mut app = App::default();
+    let (sender, receiver) = command::channel(8);
+    data.opened_feed = Some(Arc::new(super::podcast::OpenedFeed::new(Arc::new(
+        Playlist {
+            show: "Show".into(),
+            tracks: ["First", "Second"]
+                .map(|title| Track {
+                    title: title.into(),
+                    url: "https://media.test/shared".into(),
+                })
+                .into(),
+        },
+    ))));
+    data.opened_index = Some(1);
+    for command_line in [false, true] {
+        if command_line {
+            app.mode = Mode::Command;
+            app.editor.begin("podcast current");
+            app.key(key(KeyCode::Enter), &data, &sender);
+        } else {
+            for _ in 0..2 {
+                app.key(key(KeyCode::Char('\'')), &data, &sender);
+            }
+        }
+        assert!(app.showing_opened_feed);
+        assert_eq!(app.list.selected(), Some(1));
+        assert!(receiver.try_recv().is_err());
+        app.key(key(KeyCode::Char(':')), &data, &sender);
+        app.editor.set("podcast unsubscribe --selected");
+        app.key(key(KeyCode::Enter), &data, &sender);
+        assert!(
+            app.confirmation.is_none(),
+            "temporary track index became a library target"
+        );
+        assert!(receiver.try_recv().is_err());
+        app.key(key(KeyCode::Esc), &data, &sender);
+        app.key(key(KeyCode::Enter), &data, &sender);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::PlayOpenedEpisode(1))
+        ));
+        app.key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::ALT),
+            &data,
+            &sender,
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::Podcast(crate::podcast::Action::Relative {
+                seconds: 15.0
+            }))
+        ));
+        app.key(key(KeyCode::Esc), &data, &sender);
+        assert!(!app.showing_opened_feed);
+        for _ in receiver.try_iter() {}
+    }
+}
+
+#[test]
+fn locating_a_library_episode_returns_to_the_opened_feed_on_escape() {
+    let (mut app, mut data) = podcast_action_view();
+    let (sender, receiver) = command::channel(8);
+    app.showing_opened_feed = true;
+    app.filter.query = "original filter".into();
+    app.list.select(Some(2));
+    app.mode = Mode::Command;
+    app.editor.begin("podcast current");
+    app.key(key(KeyCode::Enter), &data, &sender);
+    let Command::LocateEpisode { id, request, .. } = receiver.try_recv().unwrap() else {
+        panic!("expected episode lookup")
+    };
+    data.located_episode = Some((request, Ok(("library-feed".into(), 100))));
+    app.reconcile(&data);
+    assert!(!app.showing_opened_feed);
+    assert_eq!(app.podcast_feed.as_deref(), Some("library-feed"));
+    app.flush_search(&sender);
+    let Command::PodcastRequest { action, request } = receiver.try_recv().unwrap() else {
+        panic!("expected episode page")
+    };
+    data.podcast_request = Some(request);
+    data.podcast_page = Some(action);
+    data.podcast_items = vec![super::podcast::Item {
+        id: id.clone(),
+        kind: "episode".into(),
+        ..Default::default()
+    }]
+    .into();
+    app.reconcile(&data);
+    assert_eq!(app.list.selected(), Some(0));
+    assert_ne!(app.message, crate::t!("jump_loading"));
+    app.key(key(KeyCode::Esc), &data, &sender);
+    assert!(app.showing_opened_feed);
+    assert_eq!(app.filter.query, "original filter");
+    assert_eq!(app.list.selected(), Some(2));
+    assert!(receiver.try_recv().is_err());
 }
 
 #[test]
