@@ -116,10 +116,16 @@ pub fn wait_until(child: &mut Child, timeout: Duration, stop: &AtomicBool) -> Re
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        let cancelled = stop.load(Ordering::Relaxed);
+        if cancelled || Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!(DomainError::new(ErrorCode::ProcessTimeout));
+            let code = if cancelled {
+                ErrorCode::Cancelled
+            } else {
+                ErrorCode::ProcessTimeout
+            };
+            bail!(DomainError::new(code));
         }
         thread::sleep(Duration::from_millis(30));
     }
@@ -185,5 +191,22 @@ impl<T: Send + 'static> Background<T> {
 impl<T> Drop for Background<T> {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopping_a_running_child_reports_cancellation() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let error =
+            wait_until(&mut child, Duration::from_secs(10), &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<DomainError>().unwrap().code,
+            ErrorCode::Cancelled
+        );
+        assert!(child.try_wait().unwrap().is_some());
     }
 }
