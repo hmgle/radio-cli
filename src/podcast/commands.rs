@@ -769,14 +769,13 @@ fn opml(data: &[u8]) -> Result<Vec<String>> {
     let mut depth = 0;
     let mut root = false;
     let mut urls = vec![];
+    let mut seen = std::collections::HashSet::new();
     loop {
-        match reader
+        let event = reader
             .read_event()
-            .map_err(|_| error(crate::t!("podcast_invalid_feed")))?
-        {
+            .map_err(|_| error(crate::t!("podcast_invalid_feed")))?;
+        match &event {
             Event::Start(e) | Event::Empty(e) => {
-                let empty =
-                    data.get(reader.buffer_position().saturating_sub(2) as usize) == Some(&b'/');
                 if depth == 0 && (root || e.local_name().as_ref() != "opml") {
                     return Err(error(crate::t!("podcast_invalid_feed")));
                 }
@@ -789,13 +788,13 @@ fn opml(data: &[u8]) -> Result<Vec<String>> {
                                 .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                                 .map_err(|_| error(crate::t!("podcast_invalid_feed")))?;
                             let u = super::feed::url(&value, None)?.to_string();
-                            if !urls.contains(&u) {
+                            if seen.insert(u.clone()) {
                                 urls.push(u);
                             }
                         }
                     }
                 }
-                if !empty {
+                if matches!(event, Event::Start(_)) {
                     depth += 1;
                 }
                 if depth > 64 || urls.len() > 10000 {

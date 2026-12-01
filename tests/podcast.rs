@@ -333,6 +333,37 @@ fn opml_import_stops_on_cancellation_and_keeps_prior_successes() {
 }
 
 #[test]
+fn opml_import_keeps_the_first_occurrence_of_each_normalized_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = support::config(dir.path());
+    let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let file = dir.path().join("feeds.opml");
+    std::fs::write(
+        &file,
+        r#"<opml><body><outline text="group">
+        <outline xmlUrl="https://example.test/z"></outline>
+        <outline xmlUrl="https://example.test/a" />
+        <outline xmlUrl="https://EXAMPLE.test:443/z"/>
+        </outline></body></opml>"#,
+    )
+    .unwrap();
+    let result = podcast::manage(
+        &config,
+        &store,
+        Action::Import {
+            file,
+            dry_run: true,
+        },
+        &Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(
+        result["urls"],
+        serde_json::json!(["https://example.test/z", "https://example.test/a"])
+    );
+}
+
+#[test]
 fn opml_roundtrip_queue_and_marks_are_independent_of_stations() {
     let dir = tempfile::tempdir().unwrap();
     let c = support::config(dir.path());
