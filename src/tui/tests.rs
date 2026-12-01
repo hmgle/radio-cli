@@ -6682,6 +6682,32 @@ fn exiting_the_startup_feed_loads_unfiltered_subscriptions_at_the_same_page_size
 }
 
 #[test]
+fn refreshing_an_opened_feed_prompts_the_user_to_reopen_the_url() {
+    let mut app = App::default();
+    app.awaiting_opened_feed = true;
+    let mut data = view();
+    data.opened_index = Some(0);
+    app.reconcile(&data);
+    app.filter.query = "episode".into();
+    let (sender, receiver) = command::channel(4);
+
+    for use_command in [false, true] {
+        app.message.clear();
+        if use_command {
+            app.key(key(KeyCode::Char(':')), &data, &sender);
+            app.editor.set("refresh");
+            app.key(key(KeyCode::Enter), &data, &sender);
+        } else {
+            app.key(key(KeyCode::F(5)), &data, &sender);
+        }
+        assert_eq!(app.message, crate::t!("podcast_opened_refresh"));
+        assert!(app.showing_opened_feed);
+        assert_eq!(app.filter.query, "episode");
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[test]
 fn startup_feed_preserves_station_search_before_debounce() {
     for typed in [false, true] {
         let mut app = App::default();

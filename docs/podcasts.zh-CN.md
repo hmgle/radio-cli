@@ -110,7 +110,7 @@ ID 或英文名称。地区优先使用命令参数，其次为配置 `podcasts.
 
 Space 暂停/继续。Alt-Left/Right 默认后退/前进各 15 秒；精确定位接受秒数或 `HH:MM:SS`，
 依赖 mpv 的定位能力。倍速范围 0.5–3.0，独立于直播保存。`/` 在本地搜索节目/单集标题，
-F5 重新加载视图；`:podcast refresh [FEED_ID]` 抓取 RSS。`:sync-cancel` 也取消当前
+F5 重新加载当前播客库视图。`:podcast refresh [FEED_ID]` 抓取 RSS。`:sync-cancel` 也取消当前
 播客命令并停止视图的定时重载，F5 可重新加载。下载需用对应 pause/cancel 命令。
 播客列表中 f 切换稍后收听，F 输入播客筛选条件；实时录音操作不适用于播客。
 

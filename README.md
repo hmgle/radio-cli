@@ -310,6 +310,9 @@ match catalog prefixes.
 
 Direct URLs are temporary: they are not added to the catalog or history and do
 not replace the last saved station. Save a station before recording it.
+When you open a podcast URL in the TUI, the temporary list shows the episodes
+loaded at startup. To fetch them again, restart `radio` with the podcast URL.
+`F5` and `:refresh` show this instruction in the temporary list.
 
 Use legacy `--json` for existing scripts or `--json-v2` for atomic success/error
 responses and stable error codes. See the [JSON contract](docs/json-contract.md).

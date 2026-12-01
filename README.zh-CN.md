@@ -275,6 +275,8 @@ radio completions zsh > _radio
 
 直接 URL 是临时试听：不会写入目录或历史，也不会替换上次保存的电台。
 需要录音时请先用 `station add` 保存。
+用播客 URL 打开 TUI 时，临时列表显示启动时加载的单集。要重新获取单集，
+请用该 URL 重新启动 `radio`。在临时列表按 `F5` 或执行 `:refresh` 会显示这条提示。
 
 旧脚本可继续使用 `--json`；需要原子成功/错误响应和稳定错误码时使用 `--json-v2`。
 详见 [JSON 输出契约](docs/json-contract.zh-CN.md)。

@@ -2369,6 +2369,9 @@ impl App {
                         self.focus = Focus::List;
                         self.flush_search(sender);
                     }
+                    Parsed::Worker(Command::Refresh) if self.showing_opened_feed => {
+                        self.message = crate::t!("podcast_opened_refresh").into();
+                    }
                     Parsed::Worker(mut command) => {
                         if matches!(&command, Command::Subtitles(action) if action == "on" || action == "toggle" && !view.subtitles.enabled)
                         {
@@ -3077,7 +3080,11 @@ impl App {
                 return;
             }
             if key.code == KeyCode::F(5) {
-                self.flush_search(sender);
+                if self.showing_opened_feed {
+                    self.message = crate::t!("podcast_opened_refresh").into();
+                } else {
+                    self.flush_search(sender);
+                }
                 return;
             }
             if key.code == KeyCode::Esc && self.podcast_feed.take().is_some() {

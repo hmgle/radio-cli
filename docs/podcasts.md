@@ -135,7 +135,7 @@ Use the command line for all podcast actions, for example:
 Space pauses or resumes. Alt-Left/Right seeks backward/forward 15 seconds by default during
 podcast playback. `:podcast seek` accepts seconds or `HH:MM:SS`; seeking requires
 mpv support. Speeds range from 0.5 to 3.0 and persist independently of live radio.
-`/` filters show or episode titles locally, F5 reloads the current view, and
+`/` filters show or episode titles locally. F5 reloads the current library view.
 `:podcast refresh [FEED_ID]` fetches feeds. `:sync-cancel` also cancels the current
 podcast command and stops the view's periodic reload; F5 loads it again.
 Pause/cancel individual downloads with the commands below.
