@@ -216,6 +216,31 @@ fn subscription_search_filters_before_pagination() {
         p.feed.title = title.into();
         store.podcast_subscribe(&p, &p.feed.url).unwrap();
     }
+    // Metadata outside the requested page need not be loaded.
+    let last = store.podcast_feed_id("节目 Γάμμα").unwrap();
+    store
+        .set_meta(&format!("podcast_settings:{last}"), "invalid")
+        .unwrap();
+    let first = podcast::manage(
+        &c,
+        &store,
+        Action::List {
+            query: String::new(),
+            page: radio_cli::cli::Page {
+                offset: 0,
+                limit: 1,
+                all: false,
+            },
+        },
+        &Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(first["total"], 3);
+    assert_eq!(first["items"][0]["title"], "Alpha");
+    assert_eq!(first["has_more"], true);
+    store
+        .set_meta(&format!("podcast_settings:{last}"), "{}")
+        .unwrap();
     let result = podcast::manage(
         &c,
         &store,

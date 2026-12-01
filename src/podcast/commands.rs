@@ -306,18 +306,6 @@ pub fn parse_time(value: &str) -> Result<u64> {
     }
     Ok((seconds * 1000.) as u64)
 }
-fn page<T: Serialize>(items: &[T], p: crate::cli::Page) -> Value {
-    let limit = if p.all {
-        items.len()
-    } else {
-        usize::from(p.limit)
-    };
-    page_result(
-        &items.iter().skip(p.offset).take(limit).collect::<Vec<_>>(),
-        items.len(),
-        p,
-    )
-}
 pub(super) fn page_result<T: Serialize>(items: &[T], total: usize, p: crate::cli::Page) -> Value {
     json!({"items":items,"total":total,"offset":p.offset,"limit":if p.all {None}else{Some(p.limit)},"has_more":p.offset.saturating_add(items.len())<total})
 }
@@ -558,22 +546,24 @@ pub(super) fn manage_with_files(
             }
             json!(store.podcast_subscribe(&p, &url)?)
         }
-        Action::List { page: p, query } => {
+        Action::List { page: p, query } => store.read_snapshot(|store| {
             let query = query.to_lowercase();
             let feeds: Vec<_> = store
                 .podcast_feeds()?
                 .into_iter()
                 .filter(|feed| feed.title.to_lowercase().contains(&query))
                 .collect();
+            let total = feeds.len();
+            let limit = if p.all { total } else { usize::from(p.limit) };
             let mut rows = Vec::new();
-            for feed in feeds {
+            for feed in feeds.into_iter().skip(p.offset).take(limit) {
                 let mut value = json!(feed);
                 value["unplayed_count"] = json!(store.podcast_unplayed_count(&feed.id)?);
                 value["sort"] = json!(store.podcast_settings(&feed.id)?.sort);
                 rows.push(value);
             }
-            page(&rows, p)
-        }
+            Ok(page_result(&rows, total, p))
+        })?,
         Action::Episodes { id, query, page: p } => {
             let (items, total) = store.podcast_episodes_page(&id, &query, &p)?;
             let items = items
