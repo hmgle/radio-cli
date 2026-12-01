@@ -920,7 +920,10 @@ impl App {
         self.showing_opened_feed = true;
         self.source = Source::Podcasts;
         self.focus = Focus::List;
-        self.filter = Filter::default();
+        self.filter = Filter {
+            limit: self.filter.limit,
+            ..Filter::default()
+        };
         self.podcast_request = None;
         self.podcast_feed = None;
         self.podcast_collection = None;

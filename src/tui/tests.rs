@@ -6630,6 +6630,52 @@ fn explicit_library_browse_wins_over_late_startup_feed() {
 }
 
 #[test]
+fn exiting_the_startup_feed_preserves_subscription_page_size() {
+    use crate::podcast::{
+        Action,
+        direct::{Playlist, Track},
+    };
+
+    let mut app = App::default();
+    app.awaiting_opened_feed = true;
+    app.filter.limit = 2;
+    app.filter.offset = 4;
+    app.filter.query = "station search".into();
+    let mut data = view();
+    data.opened_feed = Some(Arc::new(super::podcast::OpenedFeed::new(Arc::new(
+        Playlist {
+            show: "Opened show".into(),
+            tracks: vec![Track {
+                title: "Opened episode".into(),
+                url: "https://media.test/episode.mp3".into(),
+            }],
+        },
+    ))));
+    data.opened_index = Some(0);
+    app.reconcile(&data);
+    assert!(app.showing_opened_feed);
+
+    let (sender, receiver) = command::channel(4);
+    app.key(key(KeyCode::Esc), &data, &sender);
+    let Command::PodcastRequest { action, request } = receiver.try_recv().unwrap() else {
+        panic!("expected a subscription list request");
+    };
+    assert!(!app.showing_opened_feed);
+    assert!(matches!(&action, Action::List { page, query }
+        if page.limit == 2 && page.offset == 0 && query.is_empty()));
+
+    data.podcast_page = Some(action);
+    data.podcast_request = Some(request);
+    data.podcast_total = 3;
+    app.key(key(KeyCode::PageDown), &data, &sender);
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(Command::PodcastRequest { action: Action::List { page, .. }, .. })
+            if page.limit == 2 && page.offset == 2
+    ));
+}
+
+#[test]
 fn startup_feed_preserves_station_search_before_debounce() {
     for typed in [false, true] {
         let mut app = App::default();
