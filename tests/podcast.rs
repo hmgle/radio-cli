@@ -1578,14 +1578,13 @@ fn library_filters_before_paging_and_preserves_initial_inbox_baseline() {
     q.view = "saved".into();
     q.query = "New".into();
     assert_eq!(store.podcast_library(&q).unwrap()["total"], 1);
-    q.page.offset = 1;
-    assert_eq!(
-        store.podcast_library(&q).unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        0
-    );
+    for offset in [1, usize::MAX] {
+        q.page.offset = offset;
+        let page = store.podcast_library(&q).unwrap();
+        assert_eq!(page["offset"], offset);
+        assert_eq!(page["total"], 1);
+        assert!(page["items"].as_array().unwrap().is_empty());
+    }
     store.podcast_dismiss_inbox(id).unwrap();
     q.view = "inbox".into();
     q.page.offset = 0;

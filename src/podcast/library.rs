@@ -93,7 +93,7 @@ impl Store {
             let sql = format!("SELECT e.id {base} ORDER BY {order} LIMIT ?5 OFFSET ?6");
             let mut stmt = store.conn.prepare(&sql)?;
             let ids = stmt.query_map(params![q.feed, query, q.status, q.view,
-                if q.page.all { -1 } else { i64::from(q.page.limit) }, q.page.offset as i64], |r| r.get::<_, String>(0))?
+                if q.page.all { -1 } else { i64::from(q.page.limit) }, q.page.offset.min(i64::MAX as usize) as i64], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let rows = ids.iter().map(|id| super::commands::episode_value(store, &store.podcast_episode(id)?, |path| files.observed_file(path))).collect::<Result<Vec<_>>>()?;
             let mut value = super::commands::page_result(&rows, total, q.page.clone());
