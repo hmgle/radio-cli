@@ -185,10 +185,8 @@ impl Directory {
                             ("order", "name".into()),
                         ],
                     )?;
-                    if rows.len() > 1000 {
-                        bail!(DomainError::new(ErrorCode::InvalidPagination));
-                    }
                     let received = rows.len();
+                    validate_page(offset, received)?;
                     if self.stop.load(Ordering::Relaxed) {
                         bail!(DomainError::new(ErrorCode::Cancelled));
                     }
@@ -200,9 +198,6 @@ impl Directory {
                     progress(offset);
                     if received < 1000 {
                         break;
-                    }
-                    if offset >= 200_000 {
-                        bail!(DomainError::new(ErrorCode::CatalogTooLarge));
                     }
                 }
                 if store.incoming_count()? == 0 {
@@ -263,6 +258,16 @@ impl Directory {
     }
 }
 
+fn validate_page(offset: usize, received: usize) -> Result<()> {
+    if received > 1000 {
+        bail!(DomainError::new(ErrorCode::InvalidPagination));
+    }
+    if offset.saturating_add(received) > 200_000 {
+        bail!(DomainError::new(ErrorCode::CatalogTooLarge));
+    }
+    Ok(())
+}
+
 fn valid_identity(station: &Station) -> bool {
     !crate::clean_text(&station.name).trim().is_empty()
         && uuid::Uuid::parse_str(&station.stationuuid).is_ok()
@@ -296,6 +301,17 @@ mod tests {
             requests
         });
         (url, handle)
+    }
+
+    #[test]
+    fn a_full_catalog_at_the_limit_can_end_with_an_empty_page() {
+        assert!(validate_page(199_000, 1000).is_ok());
+        assert!(validate_page(200_000, 0).is_ok());
+        let error = validate_page(200_000, 1).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<DomainError>().unwrap().code,
+            ErrorCode::CatalogTooLarge
+        );
     }
 
     #[test]
