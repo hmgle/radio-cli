@@ -428,32 +428,13 @@ impl Runtime {
                 self.cleanup = Some(Background::start("radio-podcast-cleanup", move |stop| {
                     let _lock = lock;
                     let store = Store::open(&config.data_dir.join("radio.db"))?;
-                    let queued = store.podcast_queue()?;
                     let mut removed = 0;
                     for id in candidates {
                         if stop.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
                         }
-                        let e = store.podcast_episode(&id)?;
-                        if e.completed
-                            && store.podcast_settings(&e.feed_id)?.auto_cleanup
-                            && !queued.iter().any(|q| q.id == id)
-                        {
-                            let expected = super::download_path(&config, &id);
-                            if store
-                                .podcast_download(&id)?
-                                .is_some_and(|d| std::path::Path::new(&d.path) == expected)
-                            {
-                                manage(
-                                    &config,
-                                    &store,
-                                    Action::Downloads {
-                                        action: DownloadAction::Remove { id },
-                                    },
-                                    &stop,
-                                )?;
-                                removed += 1;
-                            }
+                        if super::download::cleanup(&config, &store, &id)? {
+                            removed += 1;
                         }
                     }
                     Ok(serde_json::json!({"cleaned":removed}))
@@ -1144,6 +1125,14 @@ mod cleanup_tests {
                 .unwrap();
             paths.push(path);
         }
+        // A pause can commit after the scheduler selected its candidates.
+        let mut paused = store.podcast_download(&episodes[1].id).unwrap().unwrap();
+        paused.state = "paused".into();
+        store.podcast_save_download(&paused).unwrap();
+        assert!(!super::super::download::cleanup(&config, &store, &paused.episode_id).unwrap());
+        assert!(paths[1].is_file());
+        paused.state = "complete".into();
+        store.podcast_save_download(&paused).unwrap();
         store.podcast_queue_set(&[episodes[1].id.clone()]).unwrap();
         let lock = Arc::new(MediaLock::acquire(&config.runtime_dir).unwrap());
         let mut runtime = Runtime::default();

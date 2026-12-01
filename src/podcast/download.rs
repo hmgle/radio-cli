@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,6 +20,55 @@ pub fn download_path(config: &Config, id: &str) -> PathBuf {
         .unwrap_or_else(|| config.data_dir.join("podcasts"))
         .join(format!("{id}.audio"))
 }
+
+// The caller holds the download's write transaction.
+pub(super) fn remove(config: &Config, store: &Store, download: &mut Download) -> Result<()> {
+    if download.state == "downloading" {
+        return Err(error(crate::t!("podcast_download_busy")));
+    }
+    let path = if download.path.is_empty() {
+        download_path(config, &download.episode_id)
+    } else {
+        PathBuf::from(&download.path)
+    };
+    for path in [path.with_extension("part"), path] {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    download.state = "removed".into();
+    download.bytes = 0;
+    download.generation = download.generation.saturating_add(1);
+    store.podcast_save_download(download)
+}
+
+pub(super) fn cleanup(config: &Config, store: &Store, id: &str) -> Result<bool> {
+    store.podcast_download_transaction(id, |current| {
+        let Some(mut download) = current else {
+            return Ok(false);
+        };
+        if download.state != "complete" || Path::new(&download.path) != download_path(config, id) {
+            return Ok(false);
+        }
+        let episode = store.podcast_episode(id)?;
+        if !episode.completed || !store.podcast_settings(&episode.feed_id)?.auto_cleanup {
+            return Ok(false);
+        }
+        let queued: bool = store.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM podcast_queue WHERE episode_id=?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        if queued {
+            return Ok(false);
+        }
+        remove(config, store, &mut download)?;
+        Ok(true)
+    })
+}
+
 pub fn download(config: &Config, id: &str, stop: &Arc<AtomicBool>) -> Result<Download> {
     run(config, id, stop, None)
 }
