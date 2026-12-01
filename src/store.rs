@@ -385,19 +385,23 @@ impl Store {
     }
 
     pub fn finish_sync(&mut self) -> Result<usize> {
-        self.finish_sync_cancellable(|| false)
+        self.finish_sync_cancellable(|| false, |_, _| Ok(None))
     }
 
     pub(crate) fn finish_sync_cancellable(
         &mut self,
         mut cancelled: impl FnMut() -> bool,
+        record_attempt: impl FnOnce(&Self, usize) -> Result<Option<DomainError>>,
     ) -> Result<usize> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let count: usize = tx.query_row("SELECT count(*) FROM incoming", [], |r| r.get(0))?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let count: usize = self.incoming_count()?;
         if count == 0 {
             bail!(DomainError::new(ErrorCode::EmptyCatalog));
+        }
+        if let Some(rejected) = record_attempt(self, count)? {
+            // Keep the rejection report without touching the published catalog.
+            tx.commit()?;
+            return Err(rejected.into());
         }
         let search_changed: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM incoming i LEFT JOIN stations s ON s.uuid=i.uuid
@@ -1525,7 +1529,11 @@ mod tests {
         store
             .stage(&[row("replacementneedle", "replacementtag")])
             .unwrap();
-        assert!(store.finish_sync_cancellable(|| true).is_err());
+        assert!(
+            store
+                .finish_sync_cancellable(|| true, |_, _| Ok(None))
+                .is_err()
+        );
         assert_eq!(store.count().unwrap(), 1);
         for (query, expected) in [("originalneedle", 1), ("replacementneedle", 0)] {
             assert_eq!(

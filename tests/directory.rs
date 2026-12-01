@@ -250,6 +250,55 @@ fn shrink_requires_diagnosable_explicit_acceptance() {
 }
 
 #[test]
+fn shrink_policy_uses_the_catalog_active_at_publication() {
+    let stations: Vec<_> = (0..10)
+        .map(|i| Station {
+            stationuuid: uuid::Uuid::new_v4().to_string(),
+            name: format!("station {i}"),
+            ..Station::default()
+        })
+        .collect();
+    let body = serde_json::to_vec(&stations[..2]).unwrap();
+    let server = Server::new(move |_, s| response(s, 200, "application/json", &body));
+    let dir = tempfile::tempdir().unwrap();
+    let config = support::config_with_api(dir.path(), &server.url);
+    let db = dir.path().join("radio.db");
+    let mut store = Store::open(&db).unwrap();
+    let mut other = Store::open(&db).unwrap();
+    let mut directory = Directory::new(&config, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(directory.sync(&mut store, |_| {}).unwrap(), 2);
+    for accept in [false, true] {
+        let result = directory.sync_with_policy(
+            &mut store,
+            |received| {
+                if received > 0 {
+                    other.begin_sync().unwrap();
+                    other.stage(&stations).unwrap();
+                    assert_eq!(other.finish_sync().unwrap(), 10);
+                }
+            },
+            accept,
+        );
+        if accept {
+            assert_eq!(result.unwrap(), 2);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("accept-shrink"));
+        }
+        assert_eq!(
+            store.directory_count().unwrap(),
+            if accept { 2 } else { 10 }
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&store.meta("last_sync_attempt").unwrap().unwrap()).unwrap();
+        assert_eq!(report["previous"], 10);
+        assert_eq!(report["attempts"][0]["previous"], 10);
+        assert_eq!(report["unique"], 2);
+        assert_eq!(report["shrink_requires_acceptance"], true);
+        assert_eq!(report["accepted"], accept);
+    }
+}
+
+#[test]
 fn refresh_rejects_a_different_station_identity() {
     let wrong = Station {
         stationuuid: uuid::Uuid::new_v4().to_string(),
