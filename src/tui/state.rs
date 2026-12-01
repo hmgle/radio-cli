@@ -1919,6 +1919,9 @@ impl App {
         sender: &CommandSender,
     ) {
         self.remember_podcast();
+        if self.showing_opened_feed {
+            self.filter.query.clear();
+        }
         self.showing_opened_feed = false;
         self.awaiting_opened_feed = false;
         self.cancel_jump();

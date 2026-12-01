@@ -6630,7 +6630,7 @@ fn explicit_library_browse_wins_over_late_startup_feed() {
 }
 
 #[test]
-fn exiting_the_startup_feed_preserves_subscription_page_size() {
+fn exiting_the_startup_feed_loads_unfiltered_subscriptions_at_the_same_page_size() {
     use crate::podcast::{
         Action,
         direct::{Playlist, Track},
@@ -6656,6 +6656,12 @@ fn exiting_the_startup_feed_preserves_subscription_page_size() {
     assert!(app.showing_opened_feed);
 
     let (sender, receiver) = command::channel(4);
+    app.key(key(KeyCode::Char('/')), &data, &sender);
+    app.paste("episode");
+    app.key(key(KeyCode::Enter), &data, &sender);
+    assert_eq!(app.filter.query, "episode");
+    assert!(receiver.try_recv().is_err());
+
     app.key(key(KeyCode::Esc), &data, &sender);
     let Command::PodcastRequest { action, request } = receiver.try_recv().unwrap() else {
         panic!("expected a subscription list request");
