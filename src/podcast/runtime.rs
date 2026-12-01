@@ -232,8 +232,8 @@ impl Runtime {
                 action: DownloadAction::Resume { id },
             } = action
             {
-                Self::enqueue(&store, &id)?;
-                return Ok(serde_json::json!({"id":id,"state":"queued"}));
+                let download = Self::enqueue(&store, &id)?;
+                return Ok(serde_json::json!({"id":id,"state":download.state}));
             }
             manage(&config, &store, action, &stop)
         })?);
@@ -484,7 +484,7 @@ impl Runtime {
         }
         Ok(())
     }
-    pub(crate) fn enqueue(store: &Store, id: &str) -> Result<()> {
+    pub(crate) fn enqueue(store: &Store, id: &str) -> Result<Download> {
         store.podcast_download_transaction(id, |current| {
             let episode = store.podcast_episode(id)?;
             let mut d = current.unwrap_or_else(|| Download {
@@ -500,7 +500,7 @@ impl Runtime {
                 d.enqueued_at = Some(chrono::Utc::now().to_rfc3339());
                 store.podcast_save_download(&d)?;
             }
-            Ok(())
+            Ok(d)
         })
     }
 }

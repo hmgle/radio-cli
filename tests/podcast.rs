@@ -1872,3 +1872,66 @@ fn foreground_download_retries_and_cancelling_backoff_requires_manual_resume() {
     assert_eq!(d.state, "paused");
     assert!(d.retry_at.is_none());
 }
+
+#[test]
+fn cancelling_a_foreground_retry_from_another_connection_ends_the_wait() {
+    use std::sync::{atomic::Ordering, mpsc};
+    let server = support::Server::new(|_, stream| {
+        support::response(stream, 503, "text/plain", b"Later");
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config = support::config(dir.path());
+    let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let p = preview(&server.url);
+    let feed = store.podcast_subscribe(&p, &p.feed.url).unwrap();
+    let id = store.podcast_episodes(&feed.id).unwrap().remove(0).id;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (done, result) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let worker = Store::open(&config.data_dir.join("radio.db")).unwrap();
+            done.send(podcast::manage(
+                &config,
+                &worker,
+                Action::Download { id: id.clone() },
+                &stop,
+            ))
+            .unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while store
+            .podcast_download(&id)
+            .unwrap()
+            .is_none_or(|d| d.retry_at.is_none())
+        {
+            if Instant::now() >= deadline {
+                stop.store(true, Ordering::Relaxed);
+                panic!("download did not enter retry backoff");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        podcast::manage(
+            &config,
+            &store,
+            Action::Downloads {
+                action: podcast::DownloadAction::Cancel { id: id.clone() },
+            },
+            &stop,
+        )
+        .unwrap();
+        let finished = result.recv_timeout(Duration::from_secs(2));
+        stop.store(true, Ordering::Relaxed);
+        let err = finished
+            .expect("external cancellation should end backoff")
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<radio_cli::error::DomainError>()
+                .unwrap()
+                .code,
+            radio_cli::error::ErrorCode::Cancelled
+        );
+    });
+    let saved = store.podcast_download(&id).unwrap().unwrap();
+    assert_eq!(saved.state, "cancelled");
+    assert!(saved.retry_at.is_none());
+}

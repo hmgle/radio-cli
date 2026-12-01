@@ -664,6 +664,7 @@ pub(super) fn manage_with_files(
                         "cancelled"
                     }
                     .into();
+                    d.retry_at = None;
                     d.generation = d.generation.saturating_add(1);
                     store.podcast_save_download(&d)?;
                     Ok(d)

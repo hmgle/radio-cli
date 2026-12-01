@@ -70,7 +70,9 @@ pub(super) fn cleanup(config: &Config, store: &Store, id: &str) -> Result<bool> 
 }
 
 pub fn download(config: &Config, id: &str, stop: &Arc<AtomicBool>) -> Result<Download> {
-    run(config, id, stop, None)
+    let store = Store::open(&config.data_dir.join("radio.db"))?;
+    let previous = store.podcast_download(id)?;
+    run(config, &store, id, stop, previous)
 }
 pub(super) fn foreground(
     config: &Config,
@@ -78,44 +80,55 @@ pub(super) fn foreground(
     id: &str,
     stop: &Arc<AtomicBool>,
 ) -> Result<Download> {
-    Runtime::enqueue(store, id)?;
+    let mut current = Runtime::enqueue(store, id)?;
+    let generation = current.generation;
     loop {
-        let result = download(config, id, stop);
+        if stop.load(Ordering::Relaxed) {
+            store.podcast_download_transaction(id, |latest| {
+                if let Some(mut d) = latest
+                    && d.generation == generation
+                    && d.state != "complete"
+                {
+                    d.state = "paused".into();
+                    d.retry_at = None;
+                    d.generation = d.generation.saturating_add(1);
+                    store.podcast_save_download(&d)?;
+                }
+                Ok(())
+            })?;
+            return Err(DomainError::new(ErrorCode::Cancelled).into());
+        }
+        let result = run(config, store, id, stop, Some(current));
         if result.is_ok() {
             return result;
         }
-        let mut current = store
+        current = store
             .podcast_download(id)?
-            .ok_or_else(|| error(crate::t!("podcast_not_found")))?;
+            .filter(|d| d.generation == generation)
+            .ok_or_else(|| DomainError::new(ErrorCode::Cancelled))?;
         if stop.load(Ordering::Relaxed) {
-            current.state = "paused".into();
-            current.retry_at = None;
-            current.generation = current.generation.saturating_add(1);
-            store.podcast_save_download(&current)?;
-            return Err(DomainError::new(ErrorCode::Cancelled).into());
+            continue;
         }
         let retry = current
             .retry_at
             .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-        if current.state != "queued" || retry.is_none() {
-            return result;
-        }
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .filter(|_| current.state == "queued");
+        let Some(retry) = retry else { return result };
         if expected_download_progress() {
             eprintln!(
                 "{}",
-                crate::t!("podcast_download_retry", "time" => current.retry_at.as_deref().unwrap())
+                crate::t!("podcast_download_retry", "time" => retry.to_rfc3339())
             );
         }
-        while !stop.load(Ordering::Relaxed) && chrono::Utc::now() < retry.unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if stop.load(Ordering::Relaxed) {
-            current.state = "paused".into();
-            current.retry_at = None;
-            current.generation = current.generation.saturating_add(1);
-            store.podcast_save_download(&current)?;
-            return Err(DomainError::new(ErrorCode::Cancelled).into());
+        while !stop.load(Ordering::Relaxed) && chrono::Utc::now() < retry {
+            std::thread::sleep(Duration::from_millis(250));
+            if store
+                .podcast_download(id)?
+                .is_none_or(|d| d.generation != generation)
+            {
+                return Err(DomainError::new(ErrorCode::Cancelled).into());
+            }
         }
     }
 }
@@ -124,24 +137,19 @@ pub(super) fn scheduled(
     expected: &Download,
     stop: &Arc<AtomicBool>,
 ) -> Result<Download> {
-    run(config, &expected.episode_id, stop, Some(expected))
+    let store = Store::open(&config.data_dir.join("radio.db"))?;
+    let claimed = store
+        .podcast_claim_download(expected)?
+        .ok_or_else(|| DomainError::new(ErrorCode::Cancelled))?;
+    run(config, &store, &expected.episode_id, stop, Some(claimed))
 }
 fn run(
     config: &Config,
+    store: &Store,
     id: &str,
     stop: &Arc<AtomicBool>,
-    expected: Option<&Download>,
+    previous: Option<Download>,
 ) -> Result<Download> {
-    let store = Store::open(&config.data_dir.join("radio.db"))?;
-    let previous = if let Some(expected) = expected {
-        Some(
-            store
-                .podcast_claim_download(expected)?
-                .ok_or_else(|| DomainError::new(ErrorCode::Cancelled))?,
-        )
-    } else {
-        store.podcast_download(id)?
-    };
     let final_path = download_path(config, id);
     let part = final_path.with_extension("part");
     let exists = previous.is_some();
