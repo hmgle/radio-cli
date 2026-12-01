@@ -15,6 +15,31 @@ fn episode_page_sql() -> String {
     )
 }
 
+fn read_episode_rows(
+    stmt: &mut rusqlite::Statement<'_>,
+    parameters: impl rusqlite::Params,
+) -> Result<Vec<Episode>> {
+    let rows = stmt.query_map(parameters, |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<u64>>(1)?,
+            r.get::<_, Option<u64>>(2)?,
+            r.get::<_, Option<bool>>(3)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (json, position, duration, completed) = row?;
+        let mut episode: Episode = serde_json::from_str(&json)?;
+        if let Some(position) = position {
+            episode.position_ms = position;
+            episode.observed_duration_ms = duration;
+            episode.completed = completed.unwrap_or(false);
+        }
+        Ok(episode)
+    })
+    .collect()
+}
+
 pub(crate) fn register_functions(conn: &rusqlite::Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
 
@@ -377,25 +402,7 @@ impl Store {
         offset: i64,
     ) -> Result<Vec<Episode>> {
         let mut stmt = self.conn.prepare_cached(&episode_page_sql())?;
-        let rows = stmt.query_map(params![id, query, limit, offset], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<u64>>(1)?,
-                r.get::<_, Option<u64>>(2)?,
-                r.get::<_, Option<bool>>(3)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (json, position, duration, completed) = row?;
-            let mut episode: Episode = serde_json::from_str(&json)?;
-            if let Some(position) = position {
-                episode.position_ms = position;
-                episode.observed_duration_ms = duration;
-                episode.completed = completed.unwrap_or(false);
-            }
-            Ok(episode)
-        })
-        .collect()
+        read_episode_rows(&mut stmt, params![id, query, limit, offset])
     }
     /// Save progress only while the supplied media snapshot is still current.
     pub fn podcast_progress(
@@ -511,12 +518,13 @@ impl Store {
             .collect()
     }
     pub fn podcast_queue(&self) -> Result<Vec<Episode>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT episode_id FROM podcast_queue ORDER BY position,rowid")?;
-        stmt.query_map([], |r| r.get::<_, String>(0))?
-            .map(|id| self.podcast_episode(&id?))
-            .collect()
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.json,p.position_ms,p.duration_ms,p.completed FROM podcast_queue q
+             LEFT JOIN podcast_episodes e ON e.id=q.episode_id
+             LEFT JOIN podcast_progress p ON p.episode_id=q.episode_id
+             ORDER BY q.position,q.rowid",
+        )?;
+        read_episode_rows(&mut stmt, [])
     }
     pub fn podcast_queue_set(&self, ids: &[String]) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
@@ -607,21 +615,18 @@ impl Store {
     pub(crate) fn podcast_queue_complete(
         &self,
         id: &str,
-    ) -> Result<(Vec<Episode>, u64, Vec<String>)> {
+    ) -> Result<(Vec<Episode>, u64, std::collections::HashSet<String>)> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let before = self.podcast_queue()?;
-        let earlier = before
+        let mut items = self.podcast_queue()?;
+        let earlier = items
             .iter()
             .take_while(|e| e.id != id)
             .map(|e| e.id.clone())
             .collect();
-        let ids = before
-            .into_iter()
-            .filter(|e| e.id != id)
-            .map(|e| e.id)
-            .collect::<Vec<_>>();
-        self.podcast_queue_write(&ids)?;
-        let items = self.podcast_queue()?;
+        if tx.execute("DELETE FROM podcast_queue WHERE episode_id=?1", [id])? != 0 {
+            items.retain(|e| e.id != id);
+            self.advance_queue_revision()?;
+        }
         let revision = self.podcast_queue_revision()?;
         tx.commit()?;
         Ok((items, revision, earlier))
@@ -634,6 +639,9 @@ impl Store {
                 params![id, i],
             )?;
         }
+        self.advance_queue_revision()
+    }
+    fn advance_queue_revision(&self) -> Result<()> {
         self.conn.execute(
             "INSERT INTO meta(key,value) VALUES ('podcast_queue_revision','1')
             ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",
@@ -1140,6 +1148,25 @@ mod tests {
         actual.sort();
         expected.sort();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn completing_an_episode_only_removes_its_queue_entry() -> Result<()> {
+        let (_dir, config, episodes) = queue_fixture();
+        let store = Store::open(&config.data_dir.join("radio.db"))?;
+        store.podcast_queue_set(&episodes.iter().map(|e| e.id.clone()).collect::<Vec<_>>())?;
+        store.podcast_progress(&episodes[1], 100, Some(200), false)?;
+        let revision = store.podcast_revision()?;
+        let (remaining, queue_revision, _) = store.podcast_queue_complete(&episodes[0].id)?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, episodes[1].id);
+        assert_eq!(remaining[0].position_ms, 100);
+        assert_eq!(store.podcast_revision()?, revision + 1);
+        assert_eq!(
+            store.podcast_queue_complete(&episodes[0].id)?.1,
+            queue_revision
+        );
+        Ok(())
     }
 
     #[test]
