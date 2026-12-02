@@ -1490,6 +1490,24 @@ mod tests {
     }
 
     #[test]
+    fn connection_revision_distinguishes_local_and_external_activity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("radio.db");
+        let one = Store::open(&path)?;
+        let two = Store::open(&path)?;
+        let before = one.revision()?;
+        one.set_meta("diagnostic", "first")?;
+        let local = one.revision()?;
+        assert_eq!(before.0, local.0);
+        assert!(local.1 > before.1);
+        two.set_meta("diagnostic", "second")?;
+        let external = one.revision()?;
+        assert_ne!(external.0, local.0);
+        assert_eq!(external.1, local.1);
+        Ok(())
+    }
+
+    #[test]
     fn read_snapshot_pins_revision_before_a_concurrent_commit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("radio.db");
