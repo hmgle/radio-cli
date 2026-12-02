@@ -416,6 +416,7 @@ fn run(
                 return Err(error(crate::t!("podcast_invalid_range")));
             }
         }
+        let fresh = stage.is_unregistered();
         let mut file = store.podcast_download_transaction(id, |current| {
             if current.is_none_or(|current| current.generation != d.generation) {
                 return Err(DomainError::new(ErrorCode::Cancelled).into());
@@ -430,9 +431,11 @@ fn run(
                 )
                 .with_context(|| format!("initialize download file {}", part.display()))?;
             if !append {
-                file.set_len(0)?;
-                // Make truncation durable before associating this path with
-                // the response validators, including in the error handler.
+                // Persist the new reservation token or the truncation of stale
+                // media before committing the new response validators.
+                if !fresh {
+                    file.set_len(0)?;
+                }
                 file.sync_all()?;
             }
             d.etag = r
@@ -451,6 +454,10 @@ fn run(
             store.podcast_download_update(&d)?;
             Ok(file)
         })?;
+        if fresh {
+            // Registration committed. Replace the reservation token with media.
+            file.set_len(0)?;
+        }
         let mut buf = [0; 65536];
         let mut saved = Instant::now();
         d.total_bytes = total_length

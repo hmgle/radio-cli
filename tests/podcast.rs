@@ -1628,6 +1628,83 @@ fn download_rejects_a_valid_partial_range_until_the_full_resource_is_present() {
 }
 
 #[test]
+fn registration_rollback_does_not_accumulate_staging_directories() -> anyhow::Result<()> {
+    let audio = support::fixture("libmp3lame", "mp3");
+    let body = audio.clone();
+    let server =
+        support::Server::new(move |_, stream| support::response(stream, 200, "audio/mpeg", &body));
+    for fail_commit in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let config = support::config(dir.path());
+        let db = config.data_dir.join("radio.db");
+        let store = Store::open(&db)?;
+        let feed = store.podcast_subscribe(&preview(&server.url), &server.url)?;
+        let episode = store.podcast_episodes(&feed.id)?.remove(0);
+        let target = podcast::download_path(&config, &episode.id);
+        let parent = target.parent().unwrap();
+        std::fs::create_dir_all(parent)?;
+        let foreign = parent.join("unrelated.part");
+        std::fs::write(&foreign, b"unrelated")?;
+        let stages = || -> std::io::Result<usize> {
+            Ok(std::fs::read_dir(parent)?
+                .collect::<std::io::Result<Vec<_>>>()?
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".radio-download-")
+                })
+                .count())
+        };
+        let conn = rusqlite::Connection::open(&db)?;
+        let rejection = if fail_commit {
+            conn.execute_batch("CREATE TABLE registration_fault(id TEXT REFERENCES podcast_episodes(id) DEFERRABLE INITIALLY DEFERRED);")?;
+            "INSERT INTO registration_fault VALUES ('missing')"
+        } else {
+            "SELECT RAISE(ABORT,'injected stage registration failure')"
+        };
+        conn.execute_batch(&format!("CREATE TRIGGER fail_registration AFTER UPDATE ON meta
+            WHEN NEW.key LIKE 'podcast_download_stage:%' AND json_extract(NEW.value,'$.identity') IS NOT NULL
+            BEGIN {rejection}; END;"))?;
+        let stop = Arc::default();
+        let remove = || {
+            podcast::manage(
+                &config,
+                &store,
+                Action::Downloads {
+                    action: podcast::DownloadAction::Remove {
+                        id: episode.id.clone(),
+                    },
+                },
+                &stop,
+            )
+        };
+        for _ in 0..3 {
+            let err = podcast::download(&config, &episode.id, &stop).unwrap_err();
+            let expected = if fail_commit {
+                "FOREIGN KEY constraint failed"
+            } else {
+                "injected stage registration failure"
+            };
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+            assert!(stages()? <= 1);
+        }
+        remove()?;
+        assert_eq!(stages()?, 0);
+        assert!(podcast::download(&config, &episode.id, &stop).is_err());
+        conn.execute_batch("DROP TRIGGER fail_registration")?;
+        let fresh = podcast::download(&config, &episode.id, &stop)?;
+        assert_eq!(std::fs::read(&fresh.path)?, audio);
+        assert_eq!(stages()?, 0);
+        remove()?;
+        assert_eq!(stages()?, 0);
+        assert_eq!(std::fs::read(&foreign)?, b"unrelated");
+    }
+    Ok(())
+}
+
+#[test]
 fn remove_discards_the_recorded_partial_and_keeps_the_public_part() {
     let dir = tempfile::tempdir().unwrap();
     let config = support::config(dir.path());

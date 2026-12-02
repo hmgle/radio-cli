@@ -7,7 +7,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -57,7 +57,12 @@ impl Stage {
             if stage.identity.is_some() && stage.owned(target)? {
                 let meta = fs::symlink_metadata(&path)?;
                 if meta.nlink() == 1 {
-                    return Ok((stage, meta.len()));
+                    let offset = if meta.len() == 16 && stage.has_reservation_token(&path)? {
+                        0
+                    } else {
+                        meta.len()
+                    };
+                    return Ok((stage, offset));
                 }
             }
             stage.discard(target)?;
@@ -70,17 +75,47 @@ impl Stage {
         Ok((stage, 0))
     }
 
-    fn owned(&self, target: &Path) -> Result<bool> {
-        let Some(identity) = self.identity.as_deref() else {
-            return Ok(false);
+    // Before registration commits, the only bytes in a new file are the
+    // reservation UUID. A rollback leaves this proof available to the next
+    // process even when the filesystem does not support extended attributes.
+    fn has_reservation_token(&self, path: &Path) -> io::Result<bool> {
+        let file = match fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) || matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)) =>
+            {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
         };
+        let meta = file.metadata()?;
+        let mut bytes = [0; 16];
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() != bytes.len() as u64 {
+            return Ok(false);
+        }
+        file.read_exact_at(&mut bytes, 0)?;
+        Ok(&bytes == self.token.as_bytes())
+    }
+
+    fn owned(&self, target: &Path) -> Result<bool> {
         match crate::files::open_private_directory(&self.directory(target)) {
             Ok(_) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         }
+        let path = self.path(target);
+        let Some(identity) = self.identity.as_deref() else {
+            return Ok(self.has_reservation_token(&path)?);
+        };
         Ok(matches!(
-            download_ownership::inspect(&self.path(target), Some(identity))?,
+            download_ownership::inspect(&path, Some(identity))?,
             Ownership::Verified | Ownership::Legacy
         ))
     }
@@ -119,10 +154,15 @@ impl Stage {
                 return Err(error(crate::t!("podcast_file_exists")));
             }
         } else {
+            file.write_all_at(self.token.as_bytes(), 0)?;
             self.identity = Some(stamp(&file)?);
             store.set_meta(&Self::key(id), &serde_json::to_string(self)?)?;
         }
         Ok(file)
+    }
+
+    pub(super) fn is_unregistered(&self) -> bool {
+        self.identity.is_none()
     }
 
     pub(super) fn identity(&self) -> &str {
@@ -165,6 +205,42 @@ impl Stage {
                 .conn
                 .execute("DELETE FROM meta WHERE key=?1", [Self::key(id)])?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_committed_reservation_token_is_never_used_as_a_range_offset() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(&root.path().join("radio.db"))?;
+        let target = root.path().join("episode.audio");
+        let (mut stage, _) = Stage::reserve(&store, "episode", &target)?;
+        let file = stage.open(&store, "episode", &target, 0, download_ownership::stamp)?;
+
+        // The process exited after registration committed and before truncation.
+        assert_eq!(Stage::reserve(&store, "episode", &target)?.1, 0);
+        file.write_all_at(&[0; 16], 0)?;
+        assert_eq!(Stage::reserve(&store, "episode", &target)?.1, 16);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unregistered_stage_preserves_a_foreign_file_of_the_same_length() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(&root.path().join("radio.db"))?;
+        let target = root.path().join("episode.audio");
+        let (stage, _) = Stage::reserve(&store, "episode", &target)?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(stage.directory(&target))?;
+        let path = stage.path(&target);
+        fs::write(&path, [0; 16])?;
+        Stage::clear(&store, "episode", &target)?;
+        assert_eq!(fs::read(path)?, [0; 16]);
         Ok(())
     }
 }
