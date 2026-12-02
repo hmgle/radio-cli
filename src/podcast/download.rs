@@ -61,16 +61,17 @@ fn remove_download(
     };
     let identity_key = format!("podcast_download_inode:{}", download.episode_id);
     let verified = store.meta(&identity_key)?;
-    let ownership = download_ownership::inspect(&path, verified.as_deref())?;
+    download_removal::recover(&path, verified.as_deref())?;
+    let mut ownership = download_ownership::inspect(&path, verified.as_deref())?;
+    if ownership == Ownership::Verified {
+        ownership = download_removal::claim(&path, verified.as_deref())?;
+    }
     if automatic && matches!(ownership, Ownership::Unverified | Ownership::Legacy) {
         return Ok(false);
     }
     let default = path.with_file_name(format!("{}.audio", download.episode_id));
     if managed_destination(&default, &path) {
         remove_if_present(&default.with_extension("part"))?;
-    }
-    if ownership == Ownership::Verified {
-        remove_if_present(&path)?;
     }
     store
         .conn
@@ -232,7 +233,14 @@ fn run(
             )
         })?;
         let identity_key = format!("podcast_download_inode:{id}");
-        let verified = store.meta(&identity_key)?;
+        let verified = store.podcast_download_transaction(id, |current| {
+            if current.is_none_or(|row| row.generation != d.generation) {
+                return Err(DomainError::new(ErrorCode::Cancelled).into());
+            }
+            let recorded = store.meta(&identity_key)?;
+            download_removal::recover(&final_path, recorded.as_deref())?;
+            Ok(recorded)
+        })?;
         let ownership = download_ownership::inspect(&final_path, verified.as_deref())?;
         if ownership == Ownership::Verified
             && download_ownership::inspect(&part, verified.as_deref())? == Ownership::Verified
@@ -240,6 +248,7 @@ fn run(
             // A hard-link publication was interrupted before removing the part.
             crate::files::publish_noclobber(&part, &final_path)?;
         }
+        let mut occupied = ownership != Ownership::Missing;
         if final_path.is_file()
             && previous_path == final_path
             && d.bytes > 0
@@ -254,8 +263,15 @@ fn run(
             }
             // Remove our obsolete completed file before recording a new media
             // snapshot, so a crash cannot relabel the old file as the new one.
-            fs::remove_file(&final_path)?;
-        } else if ownership != Ownership::Missing {
+            occupied = store.podcast_download_transaction(id, |current| {
+                if current.is_none_or(|row| row.generation != d.generation) {
+                    return Err(DomainError::new(ErrorCode::Cancelled).into());
+                }
+                let claimed = download_removal::claim(&final_path, verified.as_deref())?;
+                Ok(claimed == Ownership::Unverified || final_path.try_exists()?)
+            })?;
+        }
+        if occupied {
             // An occupied legacy or foreign path cannot be safely replaced.
             // Save the new destination before attaching any new media or bytes
             // to the row, so retries and post-publication recovery use it too.

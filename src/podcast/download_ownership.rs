@@ -48,9 +48,8 @@ pub(super) fn inspect(path: &Path, recorded: Option<&str>) -> io::Result<Ownersh
     if recorded.is_none() || recorded == Some(&identity) {
         return Ok(Ownership::Legacy);
     }
-    if let Some((expected, token)) = recorded.and_then(|s| s.rsplit_once(':'))
+    if let Some((expected, token)) = recorded.and_then(marked_identity)
         && expected == identity
-        && let Ok(token) = Uuid::parse_str(token)
         && has_marker(path, token)?
     {
         return Ok(Ownership::Verified);
@@ -58,16 +57,37 @@ pub(super) fn inspect(path: &Path, recorded: Option<&str>) -> io::Result<Ownersh
     Ok(Ownership::Unverified)
 }
 
+pub(super) fn marked_identity(recorded: &str) -> Option<(&str, Uuid)> {
+    let (identity, token) = recorded.rsplit_once(':')?;
+    Some((identity, Uuid::parse_str(token).ok()?))
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn has_marker(path: &Path, token: Uuid) -> io::Result<bool> {
-    use rustix::{fs::lgetxattr, io::Errno};
+    marker_matches(token, |value| rustix::fs::lgetxattr(path, MARKER, value))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn marked_file(file: &fs::File, identity: &str, token: Uuid) -> io::Result<bool> {
+    let meta = file.metadata()?;
+    Ok(meta.is_file()
+        && identity == format!("{}:{}", meta.dev(), meta.ino())
+        && marker_matches(token, |value| rustix::fs::fgetxattr(file, MARKER, value))?)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn marker_matches(
+    token: Uuid,
+    read: impl FnOnce(&mut [u8]) -> rustix::io::Result<usize>,
+) -> io::Result<bool> {
+    use rustix::io::Errno;
     #[cfg(target_os = "linux")]
     const ABSENT: Errno = Errno::NODATA;
     #[cfg(target_os = "macos")]
     const ABSENT: Errno = Errno::NOATTR;
 
     let mut value = [0; 16];
-    match lgetxattr(path, MARKER, &mut value[..]) {
+    match read(&mut value) {
         Ok(n) => Ok(&value[..n] == token.as_bytes()),
         Err(ABSENT | Errno::NOTSUP | Errno::NOENT | Errno::RANGE | Errno::ACCESS) => Ok(false),
         #[cfg(target_os = "macos")]
