@@ -375,7 +375,7 @@ pub(super) fn refresh_feeds(
                     let mut f = f;
                     f.error = Some(e.to_string());
                     f.failures = f.failures.saturating_add(1);
-                    f.refreshed_at = Some(chrono::Utc::now().to_rfc3339());
+                    f.refreshed_at = Some(crate::timestamp::now());
                     store.podcast_refresh_error(&f)?;
                     results
                         .push(json!({"id":f.id,"title":f.title,"ok":false,"error":e.to_string()}));

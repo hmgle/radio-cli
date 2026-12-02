@@ -762,7 +762,7 @@ impl PlaybackController {
                                     let id = episode.id.clone();
                                     session.save_preference(
                                         &format!("podcast_played:{id}"),
-                                        &chrono::Utc::now().to_rfc3339(),
+                                        &crate::timestamp::now(),
                                     )?;
                                     session.save_preference("pref_last_media", "episode")?;
                                     session.save_preference("pref_last_episode", &id)?;

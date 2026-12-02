@@ -289,11 +289,11 @@ fn metadata(v: &Value) -> String {
         });
         if let Some(date) = v["published"]
             .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
         {
             parts.push(
-                date.with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d")
+                date.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%Y-%m-%d")
                     .to_string(),
             );
         }

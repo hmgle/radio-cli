@@ -2435,7 +2435,9 @@ fn expired_catalog_syncs_at_startup_and_can_be_disabled() {
         .store()
         .set_meta(
             "last_sync",
-            &(chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339(),
+            &crate::timestamp::format(
+                jiff::Timestamp::now() - jiff::SignedDuration::from_hours(192),
+            ),
         )
         .unwrap();
     assert!(worker::auto_sync_due(engine.store(), 7).unwrap());

@@ -259,7 +259,7 @@ pub fn recover(store: &Store) -> Result<Vec<String>> {
             }
             if r.status == "recording" {
                 r.status = "interrupted".into();
-                r.stopped_at = Some(chrono::Utc::now().to_rfc3339());
+                r.stopped_at = Some(crate::timestamp::now());
                 r.error = Some("上一个会话未正常结束；保留临时文件供恢复".into());
                 r.size_bytes = fs::metadata(&r.path).map(|m| m.len()).unwrap_or(0);
                 r.recovery_pending = true;
@@ -430,7 +430,7 @@ impl Recorder {
         };
         let base = format!(
             "{}-{}-{}",
-            chrono::Local::now().format("%Y%m%d-%H%M%S"),
+            jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S"),
             label,
             &id[..8]
         );
@@ -531,7 +531,7 @@ impl Recorder {
             station_name: station.name.clone(),
             track,
             source_url_resolved: url.into(),
-            started_at: chrono::Utc::now().to_rfc3339(),
+            started_at: crate::timestamp::now(),
             stopped_at: None,
             media_duration_ms: None,
             codec,
@@ -617,7 +617,7 @@ impl Recorder {
             let _ = handle.join();
         }
         self.duration_ms = self.progress.load(Ordering::Relaxed);
-        self.record.stopped_at = Some(chrono::Utc::now().to_rfc3339());
+        self.record.stopped_at = Some(crate::timestamp::now());
         self.record.reconnects = self.reconnects.load(Ordering::Relaxed);
         self.record.size_bytes = fs::metadata(&self.partial)?.len();
         let verification = probe_with_timeout(

@@ -433,7 +433,7 @@ impl Store {
         )?;
         tx.execute(
             "INSERT OR REPLACE INTO meta(key,value) VALUES ('last_sync',?1)",
-            [chrono::Utc::now().to_rfc3339()],
+            [crate::timestamp::now()],
         )?;
         facets::apply_delta(&tx, facet_delta)?;
         if cancelled() {
@@ -993,7 +993,7 @@ impl Store {
         if add {
             self.conn.execute(
                 "INSERT OR IGNORE INTO favorites(uuid,created_at) VALUES (?1,?2)",
-                params![uuid, chrono::Utc::now().to_rfc3339()],
+                params![uuid, crate::timestamp::now()],
             )?;
         } else {
             self.conn
@@ -1016,7 +1016,7 @@ impl Store {
         if added {
             tx.execute(
                 "INSERT INTO favorites(uuid,created_at) VALUES (?1,?2)",
-                params![uuid, chrono::Utc::now().to_rfc3339()],
+                params![uuid, crate::timestamp::now()],
             )?;
         }
         tx.commit()?;
@@ -1026,7 +1026,7 @@ impl Store {
     pub fn played(&self, uuid: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO history(uuid,played_at) VALUES (?1,?2)",
-            params![uuid, chrono::Utc::now().to_rfc3339()],
+            params![uuid, crate::timestamp::now()],
         )?;
         let threshold = self.conn.last_insert_rowid().saturating_sub(1000);
         self.conn

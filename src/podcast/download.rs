@@ -112,16 +112,16 @@ pub(super) fn foreground(
         let retry = current
             .retry_at
             .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
             .filter(|_| current.state == "queued");
         let Some(retry) = retry else { return result };
         if expected_download_progress() {
             eprintln!(
                 "{}",
-                crate::t!("podcast_download_retry", "time" => retry.to_rfc3339())
+                crate::t!("podcast_download_retry", "time" => crate::timestamp::format(retry))
             );
         }
-        while !stop.load(Ordering::Relaxed) && chrono::Utc::now() < retry {
+        while !stop.load(Ordering::Relaxed) && jiff::Timestamp::now() < retry {
             std::thread::sleep(Duration::from_millis(250));
             if store
                 .podcast_download(id)?
@@ -247,9 +247,9 @@ fn run(
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| {
                     v.parse().ok().or_else(|| {
-                        chrono::DateTime::parse_from_rfc2822(v)
+                        jiff::fmt::rfc2822::parse(v)
                             .ok()
-                            .map(|d| (d.to_utc() - chrono::Utc::now()).num_seconds())
+                            .map(|d| (d.timestamp() - jiff::Timestamp::now()).as_secs())
                     })
                 })
                 .unwrap_or(0);
@@ -441,10 +441,10 @@ fn run(
         if transient && d.retries < 3 && d.state == "failed" {
             let delay = [5i64, 30, 120][usize::from(d.retries)].max(retry_after);
             d.retries += 1;
-            let delay = chrono::TimeDelta::try_seconds(delay)
-                .and_then(|delay| chrono::Utc::now().checked_add_signed(delay))
-                .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
-            d.retry_at = Some(delay.to_rfc3339());
+            let delay = jiff::Timestamp::now()
+                .checked_add(jiff::SignedDuration::from_secs(delay))
+                .unwrap_or(jiff::Timestamp::MAX);
+            d.retry_at = Some(crate::timestamp::format(delay));
             d.state = "queued".into();
         }
         d.error = Some(crate::clean_text(&format!("{e:#}")));

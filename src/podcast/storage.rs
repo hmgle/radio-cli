@@ -251,7 +251,7 @@ impl Store {
         feed.error = None;
         feed.failures = 0;
         feed.revision = old.revision.saturating_add(1);
-        feed.refreshed_at = Some(chrono::Utc::now().to_rfc3339());
+        feed.refreshed_at = Some(crate::timestamp::now());
         if self
             .podcast_by_url(&feed.url)?
             .is_some_and(|owner| owner.id != feed.id)
@@ -311,7 +311,7 @@ impl Store {
                     self.podcast_save_download(&Download {
                         episode_id: e.id.clone(),
                         state: "queued".into(),
-                        enqueued_at: Some(chrono::Utc::now().to_rfc3339()),
+                        enqueued_at: Some(crate::timestamp::now()),
                         ..Default::default()
                     })?;
                 }
@@ -445,13 +445,13 @@ impl Store {
         if episode.media() != progress.media {
             return Ok(());
         }
-        tx.execute("INSERT INTO podcast_progress VALUES (?1,?2,?3,?4,?5) ON CONFLICT(episode_id) DO UPDATE SET position_ms=excluded.position_ms,duration_ms=COALESCE(excluded.duration_ms,duration_ms),completed=excluded.completed,updated_at=excluded.updated_at",params![id,progress.position_ms.min(i64::MAX as u64),progress.observed_duration_ms.map(|d|d.min(i64::MAX as u64)),progress.completed,chrono::Utc::now().to_rfc3339()])?;
+        tx.execute("INSERT INTO podcast_progress VALUES (?1,?2,?3,?4,?5) ON CONFLICT(episode_id) DO UPDATE SET position_ms=excluded.position_ms,duration_ms=COALESCE(excluded.duration_ms,duration_ms),completed=excluded.completed,updated_at=excluded.updated_at",params![id,progress.position_ms.min(i64::MAX as u64),progress.observed_duration_ms.map(|d|d.min(i64::MAX as u64)),progress.completed,crate::timestamp::now()])?;
         Ok(())
     }
     pub fn podcast_played(&self, id: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO podcast_history(episode_id,played_at) VALUES (?1,?2)",
-            params![id, chrono::Utc::now().to_rfc3339()],
+            params![id, crate::timestamp::now()],
         )?;
         self.set_meta("pref_last_episode", id)?;
         self.set_meta("pref_last_media", "episode")

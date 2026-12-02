@@ -109,9 +109,7 @@ impl Writer {
         if pending.closing.is_some() || pending.cancelled || pending.finished {
             bail!(crate::t!("session_save_failed"));
         }
-        pending
-            .plays
-            .push((uuid.into(), chrono::Utc::now().to_rfc3339()));
+        pending.plays.push((uuid.into(), crate::timestamp::now()));
         if pending.plays.len() > 1000 {
             pending.plays.remove(0);
         }

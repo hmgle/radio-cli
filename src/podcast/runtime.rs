@@ -381,9 +381,9 @@ impl Runtime {
                         .filter(|f| {
                             f.refreshed_at
                                 .as_deref()
-                                .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                                .and_then(|v| v.parse::<jiff::Timestamp>().ok())
                                 .is_none_or(|at| {
-                                    (chrono::Utc::now() - at.to_utc()).num_seconds()
+                                    (jiff::Timestamp::now() - at).as_secs()
                                         >= if f.error.is_some() {
                                             300i64
                                                 .saturating_mul(1i64 << f.failures.min(8))
@@ -448,8 +448,8 @@ impl Runtime {
             if matches!(d.state.as_str(), "queued" | "downloading")
                 && d.retry_at
                     .as_deref()
-                    .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-                    .is_none_or(|at| at <= chrono::Utc::now())
+                    .and_then(|v| v.parse::<jiff::Timestamp>().ok())
+                    .is_none_or(|at| at <= jiff::Timestamp::now())
                 && !self.downloads.contains_key(&d.episode_id)
                 && !self
                     .retiring_subtitles
@@ -497,7 +497,7 @@ impl Runtime {
                 d.error = None;
                 d.retries = 0;
                 d.retry_at = None;
-                d.enqueued_at = Some(chrono::Utc::now().to_rfc3339());
+                d.enqueued_at = Some(crate::timestamp::now());
                 store.podcast_save_download(&d)?;
             }
             Ok(d)

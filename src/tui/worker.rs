@@ -388,8 +388,13 @@ impl View {
     }
     fn log(&mut self, message: &str) {
         let message = crate::clean_text(&super::display::diagnostic(message));
-        Arc::make_mut(&mut self.logs)
-            .push_back(format!("{} {message}", chrono::Local::now().format("%H:%M:%S")).into());
+        Arc::make_mut(&mut self.logs).push_back(
+            format!(
+                "{} {message}",
+                jiff::ZonedDateTime::now().strftime("%H:%M:%S")
+            )
+            .into(),
+        );
         while self.logs.len() > 200 {
             Arc::make_mut(&mut self.logs).pop_front();
         }
@@ -456,19 +461,18 @@ pub(super) fn auto_sync_due(store: &Store, days: u16) -> Result<bool> {
         return Ok(false);
     }
     Ok(store.meta("last_sync")?.is_some_and(|time| {
-        chrono::DateTime::parse_from_rfc3339(&time).map_or(true, |time| {
-            chrono::Utc::now().signed_duration_since(time).num_days() >= i64::from(days)
+        time.parse::<jiff::Timestamp>().map_or(true, |time| {
+            (jiff::Timestamp::now() - time).as_secs() / 86_400 >= i64::from(days)
         })
     }))
 }
 
 fn catalog_note(store: &Store, days: u16) -> Result<String> {
     Ok(match store.meta("last_sync")? {
-        Some(time) => match chrono::DateTime::parse_from_rfc3339(&time) {
+        Some(time) => match time.parse::<jiff::Timestamp>() {
             Ok(time)
                 if days == 0
-                    || chrono::Utc::now().signed_duration_since(time).num_days()
-                        < i64::from(days) =>
+                    || (jiff::Timestamp::now() - time).as_secs() / 86_400 < i64::from(days) =>
             {
                 crate::t!("catalog_synced", "time" => time)
             }

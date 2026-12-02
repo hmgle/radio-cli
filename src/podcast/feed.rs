@@ -166,7 +166,7 @@ pub fn fetch(
             p.feed.etag = etag;
             p.feed.modified = modified;
         }
-        p.feed.refreshed_at = Some(chrono::Utc::now().to_rfc3339());
+        p.feed.refreshed_at = Some(crate::timestamp::now());
         return Ok(Some(p));
     }
     Err(error(crate::t!("podcast_limit")))
@@ -257,12 +257,13 @@ fn duration(value: &str) -> Option<u64> {
 }
 fn published(value: &str) -> Option<String> {
     let strict = |s: &str| {
-        chrono::DateTime::parse_from_rfc2822(s)
-            .or_else(|_| chrono::DateTime::parse_from_rfc3339(s))
+        jiff::fmt::rfc2822::parse(s)
+            .map(|date| date.timestamp())
+            .or_else(|_| s.parse::<jiff::Timestamp>())
             .ok()
     };
     if let Some(d) = strict(value) {
-        return Some(d.to_utc().to_rfc3339());
+        return Some(crate::timestamp::format(d));
     }
     let value = value.split_once(',').map_or(value, |(_, rest)| rest.trim());
     let mut parts: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
@@ -274,7 +275,7 @@ fn published(value: &str) -> Option<String> {
             z => z.into(),
         };
     }
-    strict(&parts.join(" ")).map(|d| d.to_utc().to_rfc3339())
+    strict(&parts.join(" ")).map(crate::timestamp::format)
 }
 
 struct Node {
@@ -574,9 +575,10 @@ fn finish(
                     e.published = published(text);
                 }
                 "updated" => {
-                    stack.last_mut().unwrap().updated = chrono::DateTime::parse_from_rfc3339(text)
+                    stack.last_mut().unwrap().updated = text
+                        .parse::<jiff::Timestamp>()
                         .ok()
-                        .map(|d| d.to_utc().to_rfc3339());
+                        .map(crate::timestamp::format);
                 }
                 "link" if !text.is_empty() => e.website = resolved(),
                 "duration" => e.duration_ms = duration(text),
