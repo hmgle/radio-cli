@@ -460,6 +460,19 @@ impl Store {
         Ok(count)
     }
 
+    // A different sync may have published between the rollback and this write.
+    pub(crate) fn record_rolled_back_sync(
+        &self,
+        previous: Option<&str>,
+        report: &str,
+    ) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if self.meta("last_sync_attempt")?.as_deref() == previous {
+            self.set_meta("last_sync_attempt", report)?;
+        }
+        Ok(tx.commit()?)
+    }
+
     /// Connection activity for diagnostics, including preferences and SQL
     /// maintenance. This is not a list cache key; use [`Self::list_revision`].
     /// Values are meaningful only for repeated reads on the same connection.
@@ -1247,6 +1260,24 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_diagnostics_preserve_a_newer_sync_report() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("radio.db");
+        let store = Store::open(&db)?;
+        store.record_rolled_back_sync(None, "first failure")?;
+        let previous = store.meta("last_sync_attempt")?;
+        assert_eq!(previous.as_deref(), Some("first failure"));
+        let other = Store::open(&db)?;
+        other.set_meta("last_sync_attempt", "newer attempt")?;
+        store.record_rolled_back_sync(previous.as_deref(), "late failure")?;
+        assert_eq!(
+            store.meta("last_sync_attempt")?.as_deref(),
+            Some("newer attempt")
+        );
+        Ok(())
+    }
 
     #[test]
     fn recording_order_index_migrates_without_losing_old_or_malformed_entries() {

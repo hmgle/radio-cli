@@ -250,6 +250,65 @@ fn shrink_requires_diagnosable_explicit_acceptance() {
 }
 
 #[test]
+fn publication_failure_preserves_the_catalog_and_records_the_failed_attempt() {
+    let new = Station {
+        stationuuid: uuid::Uuid::new_v4().to_string(),
+        name: "new".into(),
+        ..Default::default()
+    };
+    let body = serde_json::to_vec(&[new]).unwrap();
+    let server = Server::new(move |_, s| response(s, 200, "application/json", &body));
+    for (trigger, message) in [
+        ("SELECT RAISE(ABORT, 'injected abort')", "injected abort"),
+        (
+            "SELECT RAISE(ROLLBACK, 'injected rollback')",
+            "injected rollback",
+        ),
+        (
+            "INSERT INTO deferred_check VALUES ('missing')",
+            "FOREIGN KEY constraint failed",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = support::config_with_api(dir.path(), &server.url);
+        let db = dir.path().join("radio.db");
+        let mut store = Store::open(&db).unwrap();
+        let old = Station {
+            stationuuid: uuid::Uuid::new_v4().to_string(),
+            name: "old".into(),
+            active: true,
+            ..Default::default()
+        };
+        store.upsert(&old).unwrap();
+        store.set_meta("last_sync", "prior success").unwrap();
+        store.set_meta("last_sync_attempt", "{}").unwrap();
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE deferred_check (id TEXT REFERENCES stations(uuid) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER fail_publication BEFORE INSERT ON stations BEGIN {trigger}; END;"
+            ))
+            .unwrap();
+        let mut directory = Directory::new(&config, Arc::new(AtomicBool::new(false))).unwrap();
+        let error = directory.sync(&mut store, |_| {}).unwrap_err();
+        assert!(format!("{error:#}").contains(message));
+        assert!(store.station(&old.stationuuid).unwrap().active);
+        assert_eq!(store.directory_count().unwrap(), 1);
+        assert_eq!(
+            store.meta("last_sync").unwrap().as_deref(),
+            Some("prior success")
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&store.meta("last_sync_attempt").unwrap().unwrap()).unwrap();
+        assert_eq!(report["server"], server.url);
+        assert_eq!(report["previous"], 1);
+        assert_eq!(report["unique"], 1);
+        assert!(report["error"].as_str().unwrap().contains(message));
+        assert_eq!(report["attempts"][0]["error"], report["error"]);
+    }
+}
+
+#[test]
 fn shrink_policy_uses_the_catalog_active_at_publication() {
     let stations: Vec<_> = (0..10)
         .map(|i| Station {

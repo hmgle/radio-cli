@@ -159,6 +159,7 @@ impl Directory {
         self.discover()?;
         let mut failures = Vec::new();
         let mut attempts = Vec::new();
+        let sync_id = uuid::Uuid::new_v4();
         // A failed page discards the entire staging snapshot before failover.
         for server in self.servers.iter().take(3) {
             store.begin_sync()?;
@@ -202,18 +203,20 @@ impl Directory {
                 bail!(DomainError::new(ErrorCode::Cancelled));
             }
             let error = result.as_ref().err().map(|error| format!("{error:#}"));
+            let mut report_before_publication = None;
             let mut record_attempt = |store: &Store, count: usize| -> Result<Option<DomainError>> {
                 let previous = store.directory_count()?;
                 let suspicious =
                     error.is_none() && count.saturating_mul(4) < previous.saturating_mul(3);
-                let mut report = serde_json::json!({
+                attempts.push(serde_json::json!({
                     "server":server, "raw":offset, "valid":valid, "invalid":invalid,
                     "duplicates":valid.saturating_sub(count), "unique":count, "previous":previous,
                     "shrink_requires_acceptance":suspicious, "accepted":accept_shrink, "error":error,
-                });
-                attempts.push(report.clone());
-                report["attempts"] = serde_json::json!(attempts);
-                store.set_meta("last_sync_attempt", &report.to_string())?;
+                }));
+                if error.is_none() && (!suspicious || accept_shrink) {
+                    report_before_publication = Some(store.meta("last_sync_attempt")?);
+                }
+                store.set_meta("last_sync_attempt", &sync_report(sync_id, &attempts))?;
                 if suspicious && !accept_shrink {
                     failures.push(format!("{server}: {previous} → {count} (>25%)"));
                     return Ok(Some(
@@ -225,10 +228,27 @@ impl Directory {
             };
             match result {
                 Ok(()) => {
-                    return store.finish_sync_cancellable(
+                    let published = store.finish_sync_cancellable(
                         || self.stop.load(Ordering::Relaxed),
                         record_attempt,
                     );
+                    if let Err(error) = &published
+                        && let Some(previous) = report_before_publication
+                    {
+                        attempts
+                            .last_mut()
+                            .expect("publication recorded an attempt")["error"] =
+                            serde_json::json!(format!("{error:#}"));
+                        let report = sync_report(sync_id, &attempts);
+                        store
+                            .record_rolled_back_sync(previous.as_deref(), &report)
+                            .with_context(|| {
+                                format!(
+                                    "saving diagnostics for catalog publication error: {error:#}"
+                                )
+                            })?;
+                    }
+                    return published;
                 }
                 Err(error) => {
                     record_attempt(store, store.incoming_count()?)?;
@@ -257,6 +277,16 @@ impl Directory {
             .error_for_status()?;
         Ok(())
     }
+}
+
+fn sync_report(sync_id: uuid::Uuid, attempts: &[serde_json::Value]) -> String {
+    let mut report = attempts
+        .last()
+        .expect("a sync report requires an attempt")
+        .clone();
+    report["sync_id"] = serde_json::json!(sync_id);
+    report["attempts"] = serde_json::json!(attempts);
+    report.to_string()
 }
 
 fn validate_page(offset: usize, received: usize) -> Result<()> {
