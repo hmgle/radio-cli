@@ -828,7 +828,7 @@ fn write_export(
 
     let mut target = path.to_owned();
     let mut builder = tempfile::Builder::new();
-    let mut permissions = None;
+    let mut existing = None;
     if overwrite {
         match std::fs::symlink_metadata(path) {
             Ok(_) => {
@@ -838,14 +838,13 @@ fn write_export(
                     "{}",
                     crate::t!("podcast_file_exists")
                 );
-                let existing = std::fs::OpenOptions::new().write(true).open(&target)?;
-                permissions = Some(existing.metadata()?.permissions());
+                existing = Some(std::fs::OpenOptions::new().write(true).open(&target)?);
             }
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
         }
     }
-    if permissions.is_none() {
+    if existing.is_none() {
         builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
     let directory = target
@@ -853,12 +852,16 @@ fn write_export(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
     let mut temp = builder.tempfile_in(directory)?;
+    let permissions = existing
+        .as_ref()
+        .map(|source| crate::files::prepare_replacement_permissions(source, temp.as_file()))
+        .transpose()?;
     write(temp.as_file_mut())?;
-    if let Some(mode) = permissions {
-        temp.as_file().set_permissions(mode)?;
+    if let Some(permissions) = permissions {
+        temp.as_file().set_permissions(permissions)?;
     }
     temp.as_file().sync_all()?;
-    if overwrite {
+    if existing.is_some() {
         temp.persist(target)?;
     } else {
         temp.persist_noclobber(target)?;
@@ -874,13 +877,101 @@ mod export_tests {
         os::unix::fs::{PermissionsExt, symlink},
     };
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overwrite_preserves_named_acl_entries_and_removes_inherited_grants() -> Result<()> {
+        use rustix::fs::{XattrFlags, getxattr, removexattr, setxattr};
+        use rustix::io::Errno;
+
+        // Linux POSIX ACL xattr version 2. Only the named user has group-class
+        // read permission; chmod(0640) alone gives that permission to the group.
+        let named_reader = |uid: u32| {
+            let mut bytes = 2u32.to_le_bytes().to_vec();
+            for (tag, permissions, id) in [
+                (1u16, 6u16, u32::MAX), // owner
+                (2, 4, uid),            // named user
+                (4, 0, u32::MAX),       // owning group
+                (16, 4, u32::MAX),      // mask
+                (32, 0, u32::MAX),      // other
+            ] {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(permissions.to_le_bytes());
+                bytes.extend(id.to_le_bytes());
+            }
+            bytes
+        };
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("feeds.opml");
+        std::fs::write(&target, b"old")?;
+        let access = c"system.posix_acl_access";
+        let original = named_reader(65534);
+        match setxattr(&target, access, &original, XattrFlags::empty()) {
+            Err(Errno::NOTSUP) => return Ok(()),
+            result => result?,
+        }
+        setxattr(
+            dir.path(),
+            c"system.posix_acl_default",
+            &named_reader(65533),
+            XattrFlags::empty(),
+        )?;
+        for extended in [true, false] {
+            if !extended {
+                removexattr(&target, access)?;
+            }
+            let mode = std::fs::metadata(&target)?.permissions().mode();
+            write_export(&target, true, |f| f.write_all(b"new"))?;
+            assert_eq!(std::fs::metadata(&target)?.permissions().mode(), mode);
+            let mut bytes = [0; 128];
+            let acl = getxattr(&target, access, &mut bytes[..]);
+            if extended {
+                assert_eq!(mode & 0o777, 0o640);
+                assert_eq!(&bytes[..acl?], original);
+            } else {
+                assert_eq!(acl, Err(Errno::NODATA));
+            }
+            assert_eq!(std::fs::read(&target)?, b"new");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn overwrite_preserves_darwin_access_entries() -> Result<()> {
+        use std::process::Command;
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("feeds.opml");
+        std::fs::write(&target, b"old")?;
+        anyhow::ensure!(
+            Command::new("/bin/chmod")
+                .args(["+a", "everyone allow read"])
+                .arg(&target)
+                .status()?
+                .success()
+        );
+        let entries = || -> Result<Vec<String>> {
+            let listing = Command::new("/bin/ls").arg("-le").arg(&target).output()?;
+            anyhow::ensure!(listing.status.success());
+            Ok(String::from_utf8(listing.stdout)?
+                .lines()
+                .skip(1)
+                .map(str::to_owned)
+                .collect())
+        };
+        let before = entries()?;
+        assert!(!before.is_empty());
+        write_export(&target, true, |f| f.write_all(b"new"))?;
+        assert_eq!(entries()?, before);
+        Ok(())
+    }
+
     #[test]
     fn interrupted_export_preserves_the_old_file_and_its_symlink() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("old");
         let link = dir.path().join("link");
         std::fs::write(&file, b"old")?;
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640))?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o4640))?;
         symlink(&file, &link)?;
         assert!(
             write_export(&link, true, |f| {
@@ -893,7 +984,10 @@ mod export_tests {
         write_export(&link, true, |f| f.write_all(b"new"))?;
         assert!(link.is_symlink());
         assert_eq!(std::fs::read(&file)?, b"new");
-        assert_eq!(std::fs::metadata(file)?.permissions().mode() & 0o777, 0o640);
+        assert_eq!(
+            std::fs::metadata(file)?.permissions().mode() & 0o7777,
+            0o4640
+        );
         Ok(())
     }
 }
