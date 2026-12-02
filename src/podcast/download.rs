@@ -31,8 +31,20 @@ pub(super) fn remove(config: &Config, store: &Store, download: &mut Download) ->
     } else {
         PathBuf::from(&download.path)
     };
-    for path in [path.with_extension("part"), path] {
-        match fs::remove_file(path) {
+    let identity_key = format!("podcast_download_inode:{}", download.episode_id);
+    let verified = store.meta(&identity_key)?;
+    for candidate in [path.with_extension("part"), path.clone()] {
+        if candidate == path
+            && let Some(expected) = &verified
+        {
+            match file_identity(&candidate) {
+                Ok(actual) if actual != *expected => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+                _ => (),
+            }
+        }
+        match fs::remove_file(candidate) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),

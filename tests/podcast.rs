@@ -855,6 +855,18 @@ fn download_publication_preserves_a_competing_file_and_recovers_a_failed_commit(
     let stop = Arc::default();
     assert!(podcast::download(&config, &episode.id, &stop).is_err());
     assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+    podcast::manage(
+        &config,
+        &store,
+        Action::Downloads {
+            action: podcast::DownloadAction::Remove {
+                id: episode.id.clone(),
+            },
+        },
+        &stop,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
     std::fs::remove_file(&target).unwrap();
     config.settings.ffprobe = real_probe;
     let conn = rusqlite::Connection::open(db).unwrap();
