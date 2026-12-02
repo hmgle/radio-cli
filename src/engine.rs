@@ -1556,6 +1556,8 @@ mod tests {
         {
             let dir = tempfile::tempdir().unwrap();
             let mut config = crate::test_support::config(dir.path());
+            // A scheduled feed refresh can hold the session lock across restart.
+            config.settings.podcasts.refresh_hours = 0;
             let mpv = crate::test_support::fake_mpv(dir.path());
             config.settings.mpv = mpv.to_string_lossy().into_owned();
             let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
