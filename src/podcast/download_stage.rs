@@ -142,7 +142,9 @@ impl Stage {
             .read(true)
             .write(true)
             .append(offset > 0)
-            .mode(0o600)
+            // Publication keeps this inode's mode. The 0700 directory
+            // protects the partial while the caller's umask governs the audio.
+            .mode(0o666)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.path(target))?;
         let meta = file.metadata()?;

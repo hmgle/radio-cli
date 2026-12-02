@@ -1628,6 +1628,44 @@ fn download_rejects_a_valid_partial_range_until_the_full_resource_is_present() {
 }
 
 #[test]
+fn published_podcast_audio_respects_the_downloading_process_umask() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let audio = support::fixture("libmp3lame", "mp3");
+    let server =
+        support::Server::new(move |_, stream| support::response(stream, 200, "audio/mpeg", &audio));
+    for (mask, expected) in [("022", 0o644), ("027", 0o640), ("077", 0o600)] {
+        let dir = tempfile::tempdir()?;
+        let config = support::config(dir.path());
+        let store = Store::open(&config.data_dir.join("radio.db"))?;
+        let feed = store.podcast_subscribe(&preview(&server.url), &server.url)?;
+        let episode = store.podcast_episodes(&feed.id)?.remove(0);
+        // A child shell sets the umask without changing other parallel tests.
+        let output = std::process::Command::new("sh")
+            .args(["-c", r#"umask "$1" && shift && exec "$@""#, "sh", mask])
+            .arg(env!("CARGO_BIN_EXE_radio"))
+            .arg("--data-dir")
+            .arg(&config.data_dir)
+            .arg("--config")
+            .arg(config.data_dir.join("test-default.toml"))
+            .args(["podcast", "download", &episode.id])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let target = podcast::download_path(&config, &episode.id);
+        assert_eq!(
+            std::fs::metadata(target)?.permissions().mode() & 0o777,
+            expected,
+            "umask {mask}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn registration_rollback_does_not_accumulate_staging_directories() -> anyhow::Result<()> {
     let audio = support::fixture("libmp3lame", "mp3");
     let body = audio.clone();
