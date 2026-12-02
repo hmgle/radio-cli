@@ -1169,6 +1169,28 @@ mod cleanup_tests {
                 .unwrap();
             paths.push(path);
         }
+        // Legacy downloads have no recorded inode. Keep their audio and index
+        // until the user explicitly removes the index or moves the file.
+        assert!(!super::super::download::cleanup(&config, &store, &episodes[0].id).unwrap());
+        assert_eq!(
+            store
+                .podcast_download(&episodes[0].id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "complete"
+        );
+        assert!(paths[0].is_file());
+        use std::os::unix::fs::MetadataExt;
+        for (episode, path) in episodes.iter().zip(&paths) {
+            let metadata = std::fs::metadata(path).unwrap();
+            store
+                .set_meta(
+                    &format!("podcast_download_inode:{}", episode.id),
+                    &format!("{}:{}", metadata.dev(), metadata.ino()),
+                )
+                .unwrap();
+        }
         // A pause can commit after the scheduler selected its candidates.
         let mut paused = store.podcast_download(&episodes[1].id).unwrap().unwrap();
         paused.state = "paused".into();

@@ -825,6 +825,39 @@ fn pausing_a_download_during_verification_prevents_publication() {
     );
 }
 #[test]
+fn removing_a_download_that_failed_before_verification_keeps_an_existing_file() {
+    let server = support::Server::new(|_, s| support::response(s, 404, "text/plain", b"missing"));
+    let dir = tempfile::tempdir().unwrap();
+    let config = support::config(dir.path());
+    let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let feed = store
+        .podcast_subscribe(&preview(&server.url), &server.url)
+        .unwrap();
+    let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
+    let path = podcast::download_path(&config, &episode.id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"existing audio").unwrap();
+    let stop = Arc::default();
+    let error = podcast::download(&config, &episode.id, &stop).unwrap_err();
+    assert!(error.to_string().contains("404"), "{error}");
+    for _ in 0..2 {
+        let result = podcast::manage(
+            &config,
+            &store,
+            Action::Downloads {
+                action: podcast::DownloadAction::Remove {
+                    id: episode.id.clone(),
+                },
+            },
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(result["state"], "removed");
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing audio");
+    }
+}
+
+#[test]
 fn download_publication_preserves_a_competing_file_and_recovers_a_failed_commit() {
     use std::os::unix::fs::PermissionsExt;
     let audio = support::fixture("libmp3lame", "mp3");
@@ -909,6 +942,22 @@ fn download_publishes_verified_media_and_reuses_completed_file() {
     }
     assert!(std::path::Path::new(&d.path).is_file());
     assert_eq!(podcast::download(&c, &e.id, &stop).unwrap(), d);
+    let remove = || {
+        podcast::manage(
+            &c,
+            &s,
+            Action::Downloads {
+                action: podcast::DownloadAction::Remove { id: e.id.clone() },
+            },
+            &stop,
+        )
+        .unwrap()
+    };
+    remove();
+    assert!(!std::path::Path::new(&d.path).exists());
+    std::fs::write(&d.path, b"replacement").unwrap();
+    remove();
+    assert_eq!(std::fs::read(&d.path).unwrap(), b"replacement");
 }
 
 #[test]

@@ -1765,6 +1765,10 @@ mod tests {
     #[test]
     fn download_removal_checks_the_active_input_instead_of_the_saved_episode() {
         use crate::podcast::{self, Action, Episode, Feed, Preview};
+        let audio = crate::test_support::fixture("libmp3lame", "mp3");
+        let server = crate::test_support::Server::new(move |_, stream| {
+            crate::test_support::response(stream, 200, "audio/mpeg", &audio);
+        });
         for streaming in [false, true] {
             for background in [false, true] {
                 let dir = tempfile::tempdir().unwrap();
@@ -1783,31 +1787,21 @@ mod tests {
                     },
                     episodes: vec![Episode {
                         guid: Some("episode".into()),
-                        url: "https://example.test/audio".into(),
+                        url: format!("{}/audio", server.url),
                         ..Default::default()
                     }],
                 };
                 let feed = engine.store().podcast_subscribe(&p, &p.feed.url).unwrap();
                 let episode = engine.store().podcast_episodes(&feed.id).unwrap().remove(0);
                 let path = podcast::download_path(engine.config(), &episode.id);
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(&path, b"fixture").unwrap();
-                let download = podcast::Download {
-                    episode_id: episode.id.clone(),
-                    url: episode.url.clone(),
-                    media: Some(episode.media()),
-                    state: "complete".into(),
-                    path: path.to_string_lossy().into_owned(),
-                    bytes: 7,
-                    ..Default::default()
-                };
+                let stop = Arc::default();
                 // An online player must not reserve a download completed later.
                 if !streaming {
-                    engine.store().podcast_save_download(&download).unwrap();
+                    podcast::download(engine.config(), &episode.id, &stop).unwrap();
                 }
                 engine.play_episode(&episode.id, false, None).unwrap();
                 if streaming {
-                    engine.store().podcast_save_download(&download).unwrap();
+                    podcast::download(engine.config(), &episode.id, &stop).unwrap();
                 }
                 assert!(engine.playback_active());
                 let remove = Action::Downloads {

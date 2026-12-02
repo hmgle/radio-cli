@@ -21,8 +21,18 @@ pub fn download_path(config: &Config, id: &str) -> PathBuf {
         .join(format!("{id}.audio"))
 }
 
-// The caller holds the download's write transaction.
 pub(super) fn remove(config: &Config, store: &Store, download: &mut Download) -> Result<()> {
+    remove_download(config, store, download, false).map(|_| ())
+}
+
+// The caller holds the download's write transaction. Explicit removal can
+// forget an unverified file. Automatic cleanup keeps it in the library.
+fn remove_download(
+    config: &Config,
+    store: &Store,
+    download: &mut Download,
+    automatic: bool,
+) -> Result<bool> {
     if download.phase() == DownloadState::Downloading {
         return Err(error(crate::t!("podcast_download_busy")));
     }
@@ -33,27 +43,35 @@ pub(super) fn remove(config: &Config, store: &Store, download: &mut Download) ->
     };
     let identity_key = format!("podcast_download_inode:{}", download.episode_id);
     let verified = store.meta(&identity_key)?;
-    for candidate in [path.with_extension("part"), path.clone()] {
-        if candidate == path
-            && let Some(expected) = &verified
-        {
-            match file_identity(&candidate) {
-                Ok(actual) if actual != *expected => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-                _ => (),
-            }
-        }
-        match fs::remove_file(candidate) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
+    let owned = match file_identity(&path) {
+        Ok(actual) if verified.as_ref() == Some(&actual) => true,
+        Ok(_) if automatic => return Ok(false),
+        Ok(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    let part = path.with_extension("part");
+    if part != path {
+        remove_if_present(&part)?;
     }
+    if owned {
+        remove_if_present(&path)?;
+    }
+    store
+        .conn
+        .execute("DELETE FROM meta WHERE key=?1", [&identity_key])?;
     download.set_phase(DownloadState::Removed);
     download.bytes = 0;
     download.generation = download.generation.saturating_add(1);
-    store.podcast_save_download(download)
+    store.podcast_save_download(download)?;
+    Ok(true)
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 pub(super) fn cleanup(config: &Config, store: &Store, id: &str) -> Result<bool> {
@@ -78,8 +96,7 @@ pub(super) fn cleanup(config: &Config, store: &Store, id: &str) -> Result<bool> 
         if queued {
             return Ok(false);
         }
-        remove(config, store, &mut download)?;
-        Ok(true)
+        remove_download(config, store, &mut download, true)
     })
 }
 
@@ -177,6 +194,7 @@ fn run(
         episode_id: id.into(),
         ..Default::default()
     });
+    let previously_complete = d.phase() == DownloadState::Complete;
     let previous_path = d.path.clone();
     d.set_phase(DownloadState::Downloading);
     d.error = None;
@@ -214,9 +232,12 @@ fn run(
             && d.bytes > 0
             && fs::metadata(&final_path)?.len() == d.bytes
             && !part.exists()
-            && verified
-                .as_ref()
-                .is_none_or(|expected| file_identity(&final_path).as_ref().ok() == Some(expected))
+            && match &verified {
+                Some(expected) => file_identity(&final_path)? == *expected,
+                // An older completed file can still be reused for playback.
+                // Its recorded size alone cannot authorize an unlink.
+                None => previously_complete && d.matches_media(&e),
+            }
         {
             if d.matches_media(&e) {
                 d.set_phase(DownloadState::Complete);
