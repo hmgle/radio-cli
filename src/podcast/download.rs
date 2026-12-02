@@ -239,11 +239,27 @@ fn run(
     d.retry_at = None;
     d.bytes_per_second = 0;
     d.path = final_path.to_string_lossy().into_owned();
-    if exists {
-        store.podcast_download_update(&d)?;
-    } else {
-        store.podcast_save_download(&d)?;
-    }
+    let identity_key = format!("podcast_download_inode:{id}");
+    let verified = store.podcast_download_transaction(id, |current| {
+        let recorded = store.meta(&identity_key)?;
+        match current {
+            Some(row)
+                if exists
+                    && row.generation == d.generation
+                    && Path::new(&row.path) == previous_path =>
+            {
+                // The holding directory is next to the persisted destination,
+                // which can differ from the newly configured download directory.
+                if !row.path.is_empty() {
+                    download_removal::recover(&previous_path, recorded.as_deref())?;
+                }
+                store.podcast_download_update(&d)?;
+            }
+            None if !exists => store.podcast_save_download(&d)?,
+            _ => return Err(DomainError::new(ErrorCode::Cancelled).into()),
+        }
+        Ok(recorded)
+    })?;
     let mut transient = false;
     let mut retry_after = 0i64;
     let result = (|| -> Result<()> {
@@ -253,15 +269,6 @@ fn run(
                 "create download directory {}",
                 final_path.parent().unwrap().display()
             )
-        })?;
-        let identity_key = format!("podcast_download_inode:{id}");
-        let verified = store.podcast_download_transaction(id, |current| {
-            if current.is_none_or(|row| row.generation != d.generation) {
-                return Err(DomainError::new(ErrorCode::Cancelled).into());
-            }
-            let recorded = store.meta(&identity_key)?;
-            download_removal::recover(&final_path, recorded.as_deref())?;
-            Ok(recorded)
         })?;
         let ownership = download_ownership::inspect(&final_path, verified.as_deref())?;
         let recovered_content = previous_path == final_path

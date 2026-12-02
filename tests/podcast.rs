@@ -947,6 +947,80 @@ fn removing_a_download_that_failed_before_verification_keeps_an_existing_file() 
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn directory_change_finishes_interrupted_removal_before_replacing_the_old_path()
+-> anyhow::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let audio = support::fixture("libmp3lame", "mp3");
+    let body = audio.clone();
+    let server =
+        support::Server::new(move |_, stream| support::response(stream, 200, "audio/mpeg", &body));
+    for conflict in [false, true] {
+        let root = tempfile::tempdir()?;
+        let mut config = support::config(root.path());
+        let db = config.data_dir.join("radio.db");
+        let store = Store::open(&db)?;
+        let feed = store.podcast_subscribe(&preview(&server.url), &server.url)?;
+        let episode = store.podcast_episodes(&feed.id)?.remove(0);
+        let stop = Arc::default();
+        let old = podcast::download(&config, &episode.id, &stop)?;
+        let path = std::path::Path::new(&old.path);
+        let key = format!("podcast_download_inode:{}", episode.id);
+        let identity = store.meta(&key)?.unwrap();
+        let Some(token) = identity
+            .rsplit(':')
+            .next()
+            .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        else {
+            return Ok(());
+        };
+        let holding = path.with_file_name(format!(".radio-remove-{token}"));
+        std::fs::DirBuilder::new().mode(0o700).create(&holding)?;
+        let held = holding.join("audio");
+        std::fs::rename(path, &held)?;
+        config.settings.podcasts.directory = Some(root.path().join("new"));
+        drop(store);
+        let reopened = Store::open(&db)?;
+        let resume = || {
+            podcast::manage(
+                &config,
+                &reopened,
+                Action::Downloads {
+                    action: podcast::DownloadAction::Resume {
+                        id: episode.id.clone(),
+                    },
+                },
+                &stop,
+            )
+        };
+        if conflict {
+            std::fs::remove_file(&held)?;
+            std::fs::write(&held, b"held replacement")?;
+            std::fs::write(path, b"public replacement")?;
+            let err = resume().unwrap_err();
+            assert!(format!("{err:#}").contains(held.to_str().unwrap()));
+            assert_eq!(
+                reopened.podcast_download(&episode.id)?.unwrap().path,
+                old.path
+            );
+            assert_eq!(reopened.meta(&key)?.as_deref(), Some(identity.as_str()));
+            assert_eq!(std::fs::read(path)?, b"public replacement");
+            assert_eq!(std::fs::read(&held)?, b"held replacement");
+            std::fs::rename(path, root.path().join("saved"))?;
+        }
+        let result = resume()?;
+        let new_path = podcast::download_path(&config, &episode.id);
+        assert_eq!(result["path"], new_path.to_str().unwrap());
+        assert_eq!(std::fs::read(new_path)?, audio);
+        assert!(!holding.exists());
+        if conflict {
+            assert_eq!(std::fs::read(path)?, b"held replacement");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn download_publication_preserves_a_competing_file_and_recovers_a_failed_commit() {
     use std::os::unix::fs::PermissionsExt;
