@@ -23,7 +23,7 @@ pub fn download_path(config: &Config, id: &str) -> PathBuf {
 
 // The caller holds the download's write transaction.
 pub(super) fn remove(config: &Config, store: &Store, download: &mut Download) -> Result<()> {
-    if download.state == "downloading" {
+    if download.phase() == DownloadState::Downloading {
         return Err(error(crate::t!("podcast_download_busy")));
     }
     let path = if download.path.is_empty() {
@@ -38,7 +38,7 @@ pub(super) fn remove(config: &Config, store: &Store, download: &mut Download) ->
             Err(err) => return Err(err.into()),
         }
     }
-    download.state = "removed".into();
+    download.set_phase(DownloadState::Removed);
     download.bytes = 0;
     download.generation = download.generation.saturating_add(1);
     store.podcast_save_download(download)
@@ -49,7 +49,9 @@ pub(super) fn cleanup(config: &Config, store: &Store, id: &str) -> Result<bool> 
         let Some(mut download) = current else {
             return Ok(false);
         };
-        if download.state != "complete" || Path::new(&download.path) != download_path(config, id) {
+        if download.phase() != DownloadState::Complete
+            || Path::new(&download.path) != download_path(config, id)
+        {
             return Ok(false);
         }
         let episode = store.podcast_episode(id)?;
@@ -87,9 +89,9 @@ pub(super) fn foreground(
             store.podcast_download_transaction(id, |latest| {
                 if let Some(mut d) = latest
                     && d.generation == generation
-                    && d.state != "complete"
+                    && d.phase() != DownloadState::Complete
                 {
-                    d.state = "paused".into();
+                    d.set_phase(DownloadState::Paused);
                     d.retry_at = None;
                     d.generation = d.generation.saturating_add(1);
                     store.podcast_save_download(&d)?;
@@ -113,7 +115,7 @@ pub(super) fn foreground(
             .retry_at
             .as_deref()
             .and_then(|s| s.parse::<jiff::Timestamp>().ok())
-            .filter(|_| current.state == "queued");
+            .filter(|_| current.phase() == DownloadState::Queued);
         let Some(retry) = retry else { return result };
         if expected_download_progress() {
             eprintln!(
@@ -164,7 +166,7 @@ fn run(
         ..Default::default()
     });
     let previous_path = d.path.clone();
-    d.state = "downloading".into();
+    d.set_phase(DownloadState::Downloading);
     d.error = None;
     d.retry_at = None;
     d.bytes_per_second = 0;
@@ -205,7 +207,7 @@ fn run(
                 .is_none_or(|expected| file_identity(&final_path).as_ref().ok() == Some(expected))
         {
             if d.matches_media(&e) {
-                d.state = "complete".into();
+                d.set_phase(DownloadState::Complete);
                 return store.podcast_download_update(&d);
             }
             // Remove our obsolete completed file before recording a new media
@@ -366,7 +368,10 @@ fn run(
             }
             if saved.elapsed() >= Duration::from_secs(1) {
                 if let Some(current) = store.podcast_download(id)?
-                    && matches!(current.state.as_str(), "paused" | "cancelled")
+                    && matches!(
+                        current.phase(),
+                        DownloadState::Paused | DownloadState::Cancelled
+                    )
                 {
                     d.state = current.state;
                     return Err(DomainError::new(ErrorCode::Cancelled).into());
@@ -433,9 +438,9 @@ fn run(
             store.set_meta(&identity_key, &file_identity(&part)?)
         })?;
         store.podcast_download_transaction(id, |current| {
-            if !current
-                .is_some_and(|row| row.generation == d.generation && row.state == "downloading")
-                || stop.load(Ordering::Relaxed)
+            if !current.is_some_and(|row| {
+                row.generation == d.generation && row.phase() == DownloadState::Downloading
+            }) || stop.load(Ordering::Relaxed)
             {
                 return Err(DomainError::new(ErrorCode::Cancelled).into());
             }
@@ -449,7 +454,7 @@ fn run(
                     err
                 }
             })?;
-            d.state = "complete".into();
+            d.set_phase(DownloadState::Complete);
             store.podcast_download_update(&d)
         })?;
         Ok(())
@@ -467,22 +472,21 @@ fn run(
         return Ok(d);
     }
     if let Err(e) = &result {
-        if !matches!(d.state.as_str(), "paused" | "cancelled") {
-            d.state = if stop.load(Ordering::Relaxed) {
-                "queued"
+        if !matches!(d.phase(), DownloadState::Paused | DownloadState::Cancelled) {
+            d.set_phase(if stop.load(Ordering::Relaxed) {
+                DownloadState::Queued
             } else {
-                "failed"
-            }
-            .into();
+                DownloadState::Failed
+            });
         }
-        if transient && d.retries < 3 && d.state == "failed" {
+        if transient && d.retries < 3 && d.phase() == DownloadState::Failed {
             let delay = [5i64, 30, 120][usize::from(d.retries)].max(retry_after);
             d.retries += 1;
             let delay = jiff::Timestamp::now()
                 .checked_add(jiff::SignedDuration::from_secs(delay))
                 .unwrap_or(jiff::Timestamp::MAX);
             d.retry_at = Some(crate::timestamp::format(delay));
-            d.state = "queued".into();
+            d.set_phase(DownloadState::Queued);
         }
         d.error = Some(crate::clean_text(&format!("{e:#}")));
     }

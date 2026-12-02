@@ -768,6 +768,63 @@ fn download_keeps_its_original_media_snapshot_when_refreshed_in_flight() {
 }
 
 #[test]
+fn pausing_a_download_during_verification_prevents_publication() {
+    use std::os::unix::fs::PermissionsExt;
+    let audio = support::fixture("libmp3lame", "mp3");
+    let server =
+        support::Server::new(move |_, stream| support::response(stream, 200, "audio/mpeg", &audio));
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = support::config(dir.path());
+    let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let feed = store
+        .podcast_subscribe(&preview(&server.url), &server.url)
+        .unwrap();
+    let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
+    let probe = dir.path().join("probe");
+    let ready = dir.path().join("ready");
+    let release = dir.path().join("release");
+    std::fs::write(
+        &probe,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\necho audio\n",
+            ready.display(),
+            release.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    config.settings.ffprobe = probe.to_string_lossy().into_owned();
+    let target = podcast::download_path(&config, &episode.id);
+    let stop = Arc::default();
+    std::thread::scope(|scope| {
+        let task = scope.spawn(|| podcast::download(&config, &episode.id, &stop));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !ready.exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let result = podcast::manage(
+            &config,
+            &store,
+            Action::Downloads {
+                action: podcast::DownloadAction::Pause {
+                    id: episode.id.clone(),
+                },
+            },
+            &stop,
+        );
+        std::fs::write(release, b"ok").unwrap();
+        result.unwrap();
+        assert!(task.join().unwrap().is_err());
+    });
+    assert!(!target.exists());
+    assert!(target.with_extension("part").is_file());
+    assert_eq!(
+        store.podcast_download(&episode.id).unwrap().unwrap().state,
+        "paused"
+    );
+}
+#[test]
 fn download_publication_preserves_a_competing_file_and_recovers_a_failed_commit() {
     use std::os::unix::fs::PermissionsExt;
     let audio = support::fixture("libmp3lame", "mp3");
@@ -831,6 +888,13 @@ fn download_publishes_verified_media_and_reuses_completed_file() {
     let d = podcast::download(&c, &e.id, &stop).unwrap();
     assert_eq!(d.state, "complete");
     assert_eq!(d.bytes, bytes as u64);
+    for action in [
+        podcast::DownloadAction::Pause { id: e.id.clone() },
+        podcast::DownloadAction::Cancel { id: e.id.clone() },
+    ] {
+        podcast::manage(&c, &s, Action::Downloads { action }, &stop).unwrap();
+        assert_eq!(s.podcast_download(&e.id).unwrap().unwrap(), d);
+    }
     assert!(std::path::Path::new(&d.path).is_file());
     assert_eq!(podcast::download(&c, &e.id, &stop).unwrap(), d);
 }

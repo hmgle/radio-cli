@@ -414,7 +414,7 @@ impl Runtime {
                 };
                 let mut downloads = store.podcast_downloads()?;
                 for d in &mut downloads {
-                    if d.state == "complete" {
+                    if d.phase() == DownloadState::Complete {
                         let e = store.podcast_episode(&d.episode_id)?;
                         d.cleanup_eligible =
                             e.completed && store.podcast_settings(&e.feed_id)?.auto_cleanup;
@@ -462,11 +462,14 @@ impl Runtime {
             if self.downloads.len() >= 2 {
                 break;
             }
-            if matches!(d.state.as_str(), "queued" | "downloading")
-                && d.retry_at
-                    .as_deref()
-                    .and_then(|v| v.parse::<jiff::Timestamp>().ok())
-                    .is_none_or(|at| at <= jiff::Timestamp::now())
+            if matches!(
+                d.phase(),
+                DownloadState::Queued | DownloadState::Downloading
+            ) && d
+                .retry_at
+                .as_deref()
+                .and_then(|v| v.parse::<jiff::Timestamp>().ok())
+                .is_none_or(|at| at <= jiff::Timestamp::now())
                 && !self.downloads.contains_key(&d.episode_id)
                 && !self
                     .retiring_subtitles
@@ -510,7 +513,7 @@ impl Runtime {
             });
             if d.offline_path(&episode).is_none() {
                 d.generation = d.generation.saturating_add(1);
-                d.state = "queued".into();
+                d.set_phase(DownloadState::Queued);
                 d.error = None;
                 d.retries = 0;
                 d.retry_at = None;

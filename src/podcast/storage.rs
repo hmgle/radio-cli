@@ -69,7 +69,7 @@ pub(super) fn register_download_availability(
             };
             let d: Download = serde_json::from_str(&download)
                 .map_err(|e| Error::UserFunctionError(Box::new(e)))?;
-            if d.state != "complete" {
+            if d.phase() != DownloadState::Complete {
                 return Ok(false);
             }
             let episode = context.get::<String>(1)?;
@@ -310,7 +310,7 @@ impl Store {
                 if settings.auto_download && !e.completed {
                     self.podcast_save_download(&Download {
                         episode_id: e.id.clone(),
-                        state: "queued".into(),
+                        state: DownloadState::Queued.as_str().into(),
                         enqueued_at: Some(crate::timestamp::now()),
                         ..Default::default()
                     })?;

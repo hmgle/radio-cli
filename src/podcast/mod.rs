@@ -136,7 +136,49 @@ pub struct Download {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadState<'a> {
+    Queued,
+    Downloading,
+    Paused,
+    Cancelled,
+    Failed,
+    Complete,
+    Removed,
+    Unknown(&'a str),
+}
+impl<'a> DownloadState<'a> {
+    fn as_str(self) -> &'a str {
+        match self {
+            Self::Queued => "queued",
+            Self::Downloading => "downloading",
+            Self::Paused => "paused",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::Complete => "complete",
+            Self::Removed => "removed",
+            Self::Unknown(raw) => raw,
+        }
+    }
+}
+
 impl Download {
+    fn phase(&self) -> DownloadState<'_> {
+        match self.state.as_str() {
+            "queued" => DownloadState::Queued,
+            "downloading" => DownloadState::Downloading,
+            "paused" => DownloadState::Paused,
+            "cancelled" => DownloadState::Cancelled,
+            "failed" => DownloadState::Failed,
+            "complete" => DownloadState::Complete,
+            "removed" => DownloadState::Removed,
+            raw => DownloadState::Unknown(raw),
+        }
+    }
+    fn set_phase(&mut self, phase: DownloadState<'_>) {
+        self.state = phase.as_str().into();
+    }
+
     pub(crate) fn matches_media(&self, episode: &Episode) -> bool {
         self.url == episode.url && self.media.as_ref() == Some(&episode.media())
     }
@@ -150,8 +192,10 @@ impl Download {
         episode: &Episode,
         is_file: impl FnOnce(&str) -> bool,
     ) -> Option<&str> {
-        (self.state == "complete" && self.matches_media(episode) && is_file(&self.path))
-            .then_some(self.path.as_str())
+        (self.phase() == DownloadState::Complete
+            && self.matches_media(episode)
+            && is_file(&self.path))
+        .then_some(self.path.as_str())
     }
 }
 
@@ -258,5 +302,36 @@ pub fn text_output(value: &serde_json::Value) -> String {
         rows.iter().map(row).collect::<Vec<_>>().join("\n")
     } else {
         row(value)
+    }
+}
+
+#[cfg(test)]
+mod download_state_tests {
+    use super::*;
+    #[test]
+    fn legacy_and_unknown_download_states_roundtrip_without_becoming_runnable() {
+        for raw in ["", "deferred-v2"] {
+            let json = if raw.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({"state":raw})
+            };
+            let d: Download = serde_json::from_value(json).unwrap();
+            assert_eq!(d.phase(), DownloadState::Unknown(raw));
+            assert_eq!(serde_json::to_value(&d).unwrap()["state"], raw);
+        }
+        for state in [
+            DownloadState::Queued,
+            DownloadState::Downloading,
+            DownloadState::Paused,
+            DownloadState::Cancelled,
+            DownloadState::Failed,
+            DownloadState::Complete,
+            DownloadState::Removed,
+        ] {
+            let mut d = Download::default();
+            d.set_phase(state);
+            assert_eq!(d.phase(), state);
+        }
     }
 }

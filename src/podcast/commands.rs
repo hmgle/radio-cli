@@ -449,7 +449,7 @@ pub(super) fn episode_value(
         |r| r.get::<_, bool>(0)
     )?);
     if let Some(d) = store.podcast_download(&e.id)? {
-        value["download_state"] = json!(if d.state == "complete"
+        value["download_state"] = json!(if d.phase() == DownloadState::Complete
             && d.offline_path_if(e, is_file).is_none()
         {
             "stale"
@@ -647,7 +647,7 @@ pub(super) fn manage_with_files(
                     .directory
                     .clone()
                     .unwrap_or_else(|| config.data_dir.join("podcasts"));
-                json!({"downloads":rows.len(),"bytes":bytes,"completed":rows.iter().filter(|d| d.state=="complete").count(),"available_bytes":fs2::available_space(directory).ok()})
+                json!({"downloads":rows.len(),"bytes":bytes,"completed":rows.iter().filter(|d| d.phase() == DownloadState::Complete).count(),"available_bytes":fs2::available_space(directory).ok()})
             }
             DownloadAction::List => {
                 let mut rows = Vec::new();
@@ -676,12 +676,14 @@ pub(super) fn manage_with_files(
                         super::download::remove(config, store, &mut d)?;
                         return Ok(d);
                     }
-                    d.state = if matches!(action, DownloadAction::Pause { .. }) {
-                        "paused"
-                    } else {
-                        "cancelled"
+                    if d.phase() == DownloadState::Complete {
+                        return Ok(d);
                     }
-                    .into();
+                    d.set_phase(if matches!(action, DownloadAction::Pause { .. }) {
+                        DownloadState::Paused
+                    } else {
+                        DownloadState::Cancelled
+                    });
                     d.retry_at = None;
                     d.generation = d.generation.saturating_add(1);
                     store.podcast_save_download(&d)?;
