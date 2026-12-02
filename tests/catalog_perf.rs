@@ -496,7 +496,12 @@ fn catalog_performance_matrix() {
     );
     let start = Instant::now();
     let migrated = Store::open(&legacy_path).unwrap();
-    println!("v2-to-v5 migration {:.2}s", start.elapsed().as_secs_f64());
+    let elapsed = start.elapsed();
+    let version: u32 = rusqlite::Connection::open(&legacy_path)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    println!("v2-to-v{version} migration {:.2}s", elapsed.as_secs_f64());
     assert_eq!(migrated.count().unwrap(), 200001);
 }
 
