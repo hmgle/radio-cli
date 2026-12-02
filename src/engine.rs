@@ -324,10 +324,8 @@ impl Engine {
                 show_settings: Default::default(),
                 episode: None,
                 progress: Default::default(),
-                seek_request: None,
+                seek: playback::EpisodeSeek::Idle,
                 loaded: false,
-                resume_pending: false,
-                resume_blocked: false,
                 last_save: Instant::now(),
                 queue_mode: false,
                 auto_next: false,
@@ -533,7 +531,7 @@ impl Engine {
                 } else {
                     self.play_episode(&id, false, None)?;
                     self.playback.episode.as_mut().unwrap().position_ms = target;
-                    self.playback.resume_pending = target > 0;
+                    self.playback.seek = playback::EpisodeSeek::from_position(target);
                     Ok(())
                 }
             }

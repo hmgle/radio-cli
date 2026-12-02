@@ -18,6 +18,56 @@ pub(super) enum SleepTimer {
     Deadline(Instant),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EpisodeSeek {
+    Idle,
+    AwaitingResume,
+    ResumeBlocked,
+    Resuming(u64),
+    Seeking(u64),
+}
+impl EpisodeSeek {
+    pub(super) fn from_position(position: u64) -> Self {
+        if position > 0 {
+            Self::AwaitingResume
+        } else {
+            Self::Idle
+        }
+    }
+    fn resuming(self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingResume | Self::ResumeBlocked | Self::Resuming(_)
+        )
+    }
+    fn sent(&mut self, id: u64) {
+        *self = if self.resuming() {
+            Self::Resuming(id)
+        } else {
+            Self::Seeking(id)
+        };
+    }
+    fn request(self) -> Option<u64> {
+        match self {
+            Self::Resuming(id) | Self::Seeking(id) => Some(id),
+            _ => None,
+        }
+    }
+    /// Only the latest seek can release a player initially paused for resume.
+    fn reply(&mut self, id: u64, ok: bool) -> Option<bool> {
+        if self.request() != Some(id) {
+            return None;
+        }
+        let resume = self.resuming();
+        *self = if resume && !ok {
+            Self::ResumeBlocked
+        } else {
+            Self::Idle
+        };
+        Some(resume && ok)
+    }
+}
+
 pub(super) struct PlaybackController {
     pub(super) resolving_url: Option<Background<ResolvedUrl>>,
     pub(super) direct_episode: Option<(Arc<Playlist>, usize)>,
@@ -25,10 +75,8 @@ pub(super) struct PlaybackController {
     pub(super) show_settings: crate::podcast::ShowSettings,
     pub(super) episode: Option<crate::podcast::Episode>,
     pub(super) progress: std::collections::HashMap<String, crate::podcast::Episode>,
-    pub(super) seek_request: Option<u64>,
+    pub(super) seek: EpisodeSeek,
     pub(super) loaded: bool,
-    pub(super) resume_pending: bool,
-    pub(super) resume_blocked: bool,
     pub(super) last_save: Instant,
     pub(super) queue_mode: bool,
     pub(super) auto_next: bool,
@@ -181,7 +229,7 @@ impl PlaybackController {
         )?;
         self.apply_show_settings(session, settings);
         session.status.podcast_auto_next = session.podcast_auto_next;
-        self.resume_pending = e.position_ms > 0;
+        self.seek = EpisodeSeek::from_position(e.position_ms);
         session.status.episode = Some(e.clone());
         session.status.speed = speed;
         self.episode = Some(e);
@@ -215,7 +263,7 @@ impl PlaybackController {
         if !session.status.seekable || !self.loaded {
             bail!(crate::podcast::error(crate::t!("podcast_no_seek")));
         }
-        self.seek_request = Some(
+        self.seek.sent(
             self.player
                 .as_mut()
                 .context(DomainError::new(ErrorCode::NotPlaying))?
@@ -231,8 +279,7 @@ impl PlaybackController {
             .player
             .as_mut()
             .context(DomainError::new(ErrorCode::NotPlaying))?;
-        self.resume_blocked = false;
-        self.seek_request = Some(player.request(serde_json::json!([
+        self.seek.sent(player.request(serde_json::json!([
             "seek",
             pos as f64 / 1000.,
             "absolute+exact"
@@ -377,10 +424,8 @@ impl PlaybackController {
     ) -> Result<()> {
         self.save_episode(session, false)?;
         self.episode = None;
-        self.seek_request = None;
+        self.seek = EpisodeSeek::Idle;
         self.loaded = false;
-        self.resume_blocked = false;
-        self.resume_pending = false;
         self.queue_mode = false;
         session.status.episode = None;
         session.status.seekable = false;
@@ -427,9 +472,7 @@ impl PlaybackController {
 
     fn start_url(&mut self, session: &mut Session) -> Result<()> {
         self.loaded = false;
-        self.resume_blocked = false;
-        self.seek_request = None;
-        self.resume_pending = self.episode.as_ref().is_some_and(|e| e.position_ms > 0);
+        self.seek = EpisodeSeek::from_position(self.episode.as_ref().map_or(0, |e| e.position_ms));
         let episode = matches!(
             self.source_kind,
             SourceKind::Episode | SourceKind::DirectPodcast
@@ -671,7 +714,7 @@ impl PlaybackController {
                                         session.status.speed
                                     ]))?;
                                 }
-                                if !self.resume_pending {
+                                if !self.seek.resuming() {
                                     self.player.as_mut().unwrap().command(serde_json::json!([
                                         "set_property",
                                         "pause",
@@ -685,13 +728,13 @@ impl PlaybackController {
                                 session.status.seekable = can;
                             }
                             Event::Position(pos) if self.episode.is_some() => {
-                                if !self.resume_pending
+                                if !self.seek.resuming()
                                     && let Some(pos) = pos
                                 {
                                     let previous = self.episode.as_ref().unwrap().position_ms;
                                     let advancing = session.status.playback_state
                                         == PlaybackState::Playing
-                                        && self.seek_request.is_none()
+                                        && self.seek.request().is_none()
                                         && pos > previous
                                         && pos - previous < 5000;
                                     self.episode.as_mut().unwrap().position_ms = pos;
@@ -735,29 +778,26 @@ impl PlaybackController {
                                     session.status.episode = self.episode.clone();
                                 }
                             }
-                            Event::Reply(id, ok) if self.seek_request == Some(id) => {
-                                self.seek_request = None;
-                                if !ok {
-                                    self.resume_blocked = true;
-                                    session.status.message = crate::t!("podcast_no_seek").into();
-                                } else if self.resume_pending {
-                                    self.resume_pending = false;
-                                    self.player.as_mut().unwrap().command(serde_json::json!([
-                                        "set_property",
-                                        "pause",
-                                        false
-                                    ]))?;
+                            Event::Reply(id, ok) => {
+                                if let Some(unpause) = self.seek.reply(id, ok) {
+                                    if !ok {
+                                        session.status.message =
+                                            crate::t!("podcast_no_seek").into();
+                                    } else if unpause {
+                                        self.player.as_mut().unwrap().command(
+                                            serde_json::json!(["set_property", "pause", false]),
+                                        )?;
+                                    }
                                 }
                             }
                             Event::Loaded
                             | Event::Position(_)
                             | Event::Duration(_)
-                            | Event::Seekable(_)
-                            | Event::Reply(_, _) => {}
+                            | Event::Seekable(_) => {}
                             Event::Playing => {
                                 if let Some(episode) = &self.episode
                                     && !self.session_started
-                                    && !self.resume_pending
+                                    && !self.seek.resuming()
                                 {
                                     session.remember_play(crate::store::Played::Episode(
                                         episode.id.clone(),
@@ -896,15 +936,14 @@ impl PlaybackController {
             }
             if self.player.is_some()
                 && !self.confirmed
-                && !(self.loaded && self.resume_pending)
+                && !(self.loaded && self.seek.resuming())
                 && self.started.elapsed()
                     > Duration::from_secs(session.config.settings.playback_timeout_secs)
             {
                 self.stream_failed(session, recording, crate::t!("playback_timeout"))?;
             }
         }
-        if self.loaded && self.resume_pending && !self.resume_blocked && self.seek_request.is_none()
-        {
+        if self.loaded && self.seek == EpisodeSeek::AwaitingResume {
             if session.status.seekable {
                 let pos = self.episode.as_ref().unwrap().position_ms;
                 self.seek_episode(session, pos)?;
@@ -923,7 +962,7 @@ impl PlaybackController {
     }
 
     pub(super) fn pause(&mut self, session: &mut Session) -> Result<()> {
-        if self.resume_pending {
+        if self.seek.resuming() {
             bail!(crate::podcast::error(crate::t!("podcast_no_seek")));
         }
         self.save_episode(session, false)?;
@@ -950,9 +989,7 @@ impl PlaybackController {
         self.sleep = SleepTimer::Off;
         session.status.sleep_remaining = None;
         self.loaded = false;
-        self.seek_request = None;
-        self.resume_pending = false;
-        self.resume_blocked = false;
+        self.seek = EpisodeSeek::Idle;
         session.status.seekable = false;
         session.subtitles.cancel();
         session.artwork.cancel();
@@ -1144,5 +1181,25 @@ mod sleep_tests {
             .set_sleep(&mut engine.session, "off")
             .unwrap();
         assert_eq!(engine.playback.sleep, SleepTimer::Off);
+    }
+}
+
+#[cfg(test)]
+mod seek_tests {
+    use super::*;
+    #[test]
+    fn replacing_a_resume_seek_ignores_the_old_reply() {
+        let mut seek = EpisodeSeek::from_position(5000);
+        seek.sent(10);
+        seek.sent(11);
+        assert_eq!(seek.reply(10, true), None);
+        assert!(seek.resuming());
+        assert_eq!(seek.reply(11, false), Some(false));
+        assert_eq!(seek, EpisodeSeek::ResumeBlocked);
+        seek.sent(12);
+        assert_eq!(seek.reply(12, true), Some(true));
+        seek.sent(13);
+        assert_eq!(seek.reply(13, true), Some(false));
+        assert_eq!(seek, EpisodeSeek::Idle);
     }
 }
