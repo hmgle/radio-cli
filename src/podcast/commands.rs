@@ -434,21 +434,38 @@ pub(super) fn episode_value(
     e: &Episode,
     is_file: impl FnOnce(&str) -> bool,
 ) -> Result<Value> {
-    let mut value = json!(e);
     let feed = store.podcast_feed(&e.feed_id)?;
-    value["author"] = json!(feed.author);
-    value["feed_title"] = json!(feed.title);
-    value["saved"] = json!(store.conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM podcast_saved WHERE episode_id=?1)",
+    let (saved, queued) = store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM podcast_saved WHERE episode_id=?1),
+                EXISTS(SELECT 1 FROM podcast_queue WHERE episode_id=?1)",
         [&e.id],
-        |r| r.get::<_, bool>(0)
-    )?);
-    value["queued"] = json!(store.conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM podcast_queue WHERE episode_id=?1)",
-        [&e.id],
-        |r| r.get::<_, bool>(0)
-    )?);
-    if let Some(d) = store.podcast_download(&e.id)? {
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(episode_details(
+        e,
+        &feed.title,
+        &feed.author,
+        saved,
+        queued,
+        store.podcast_download(&e.id)?.as_ref(),
+        is_file,
+    ))
+}
+pub(super) fn episode_details(
+    e: &Episode,
+    feed_title: &str,
+    author: &str,
+    saved: bool,
+    queued: bool,
+    download: Option<&Download>,
+    is_file: impl FnOnce(&str) -> bool,
+) -> Value {
+    let mut value = json!(e);
+    value["author"] = json!(author);
+    value["feed_title"] = json!(feed_title);
+    value["saved"] = json!(saved);
+    value["queued"] = json!(queued);
+    if let Some(d) = download {
         value["download_state"] = json!(if d.phase() == DownloadState::Complete
             && d.offline_path_if(e, is_file).is_none()
         {
@@ -457,8 +474,9 @@ pub(super) fn episode_value(
             &d.state
         });
     }
-    Ok(value)
+    value
 }
+
 pub fn manage(
     config: &Config,
     store: &Store,

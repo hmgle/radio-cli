@@ -19,25 +19,22 @@ fn read_episode_rows(
     stmt: &mut rusqlite::Statement<'_>,
     parameters: impl rusqlite::Params,
 ) -> Result<Vec<Episode>> {
-    let rows = stmt.query_map(parameters, |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<u64>>(1)?,
-            r.get::<_, Option<u64>>(2)?,
-            r.get::<_, Option<bool>>(3)?,
-        ))
-    })?;
-    rows.map(|row| {
-        let (json, position, duration, completed) = row?;
-        let mut episode: Episode = serde_json::from_str(&json)?;
-        if let Some(position) = position {
-            episode.position_ms = position;
-            episode.observed_duration_ms = duration;
-            episode.completed = completed.unwrap_or(false);
-        }
-        Ok(episode)
-    })
-    .collect()
+    let mut rows = stmt.query(parameters)?;
+    let mut episodes = Vec::new();
+    while let Some(row) = rows.next()? {
+        episodes.push(episode_from_row(row)?);
+    }
+    Ok(episodes)
+}
+
+pub(super) fn episode_from_row(row: &rusqlite::Row<'_>) -> Result<Episode> {
+    let mut episode: Episode = serde_json::from_str(&row.get::<_, String>(0)?)?;
+    if let Some(position) = row.get::<_, Option<u64>>(1)? {
+        episode.position_ms = position;
+        episode.observed_duration_ms = row.get(2)?;
+        episode.completed = row.get(3)?;
+    }
+    Ok(episode)
 }
 
 pub(crate) fn register_functions(conn: &rusqlite::Connection) -> Result<()> {
@@ -509,6 +506,28 @@ impl Store {
     pub fn podcast_save_download(&self, d: &Download) -> Result<()> {
         self.conn.execute("INSERT INTO podcast_downloads VALUES (?1,?2) ON CONFLICT(episode_id) DO UPDATE SET json=excluded.json",params![d.episode_id,serde_json::to_string(d)?])?;
         Ok(())
+    }
+    pub(super) fn scheduled_downloads(&self) -> Result<Vec<Download>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT d.json, json_extract(d.json,'$.state')='complete'
+             FROM podcast_downloads d JOIN podcast_episodes e ON e.id=d.episode_id
+             LEFT JOIN podcast_progress p ON p.episode_id=e.id
+             LEFT JOIN meta m ON m.key='podcast_settings:' || e.feed_id
+             WHERE json_extract(d.json,'$.state') IN ('queued','downloading')
+                OR (json_extract(d.json,'$.state')='complete'
+                    AND COALESCE(p.completed,json_extract(e.json,'$.completed'),0)
+                    AND json_extract(m.value,'$.auto_cleanup')
+                    AND NOT EXISTS(SELECT 1 FROM podcast_queue q WHERE q.episode_id=e.id))
+             ORDER BY COALESCE(json_extract(d.json,'$.enqueued_at'),''),d.rowid",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut downloads = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut download: Download = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            download.cleanup_eligible = row.get(1)?;
+            downloads.push(download);
+        }
+        Ok(downloads)
     }
     pub fn podcast_downloads(&self) -> Result<Vec<Download>> {
         let mut stmt = self
@@ -1227,6 +1246,37 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn schedule_reads_only_runnable_downloads_and_eligible_completions() -> Result<()> {
+        let (_dir, config, episodes) = queue_fixture();
+        let store = Store::open(&config.data_dir.join("radio.db"))?;
+        for (e, state) in episodes.iter().zip(["queued", "complete", "future-state"]) {
+            store.podcast_save_download(&Download {
+                episode_id: e.id.clone(),
+                state: state.into(),
+                ..Default::default()
+            })?;
+        }
+        let candidates = || -> Result<Vec<_>> {
+            Ok(store
+                .scheduled_downloads()?
+                .into_iter()
+                .map(|d| (d.episode_id, d.cleanup_eligible))
+                .collect())
+        };
+        assert_eq!(candidates()?, [(episodes[0].id.clone(), false)]);
+        let e = &episodes[1];
+        store.podcast_progress(e, 100, Some(100), true)?;
+        store.podcast_set_setting(&e.feed_id, "auto_cleanup", "true")?;
+        assert_eq!(
+            candidates()?,
+            [(episodes[0].id.clone(), false), (e.id.clone(), true)]
+        );
+        store.podcast_queue_set(std::slice::from_ref(&e.id))?;
+        assert_eq!(candidates()?, [(episodes[0].id.clone(), false)]);
+        Ok(())
+    }
+
     #[test]
     fn equivalent_edits_keep_the_queue_revision_and_rows() -> Result<()> {
         let (_dir, config, episodes) = queue_fixture();

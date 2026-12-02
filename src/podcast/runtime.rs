@@ -412,15 +412,7 @@ impl Runtime {
                         })
                         .collect()
                 };
-                let mut downloads = store.podcast_downloads()?;
-                for d in &mut downloads {
-                    if d.phase() == DownloadState::Complete {
-                        let e = store.podcast_episode(&d.episode_id)?;
-                        d.cleanup_eligible =
-                            e.completed && store.podcast_settings(&e.feed_id)?.auto_cleanup;
-                    }
-                }
-                Ok((downloads, due))
+                Ok((store.scheduled_downloads()?, due))
             })?);
         }
         let Some(result) = self.scan_task.as_ref().and_then(|t| t.poll()) else {
