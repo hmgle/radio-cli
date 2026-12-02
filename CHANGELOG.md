@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.14.0 — 2026-12-02
+
+- Open a podcast feed or Xiaoyuzhou episode link with `radio URL` in the TUI,
+  or use `radio play URL` for foreground playback. Feeds play in feed order
+  without a subscription. Use `--no-probe` with single-use audio links.
+- Protect unrelated files when resuming, replacing or removing podcast audio.
+  Interrupted downloads use private staging directories. New audio respects
+  the process umask. A retry can recover a verified publication after a
+  database write fails, including on filesystems without extended attributes.
+- Deliver mpv’s final audio-device error when its IPC connection closes,
+  so a device failure does not trigger a stream retry.
+- Honor pause and cancel during foreground download retries. Preserve queue
+  edits during playback and apply the same progress rules to single and
+  batch episode updates. Save incremental caption progress after each window.
+- Read paginated exports from one SQLite snapshot. OPML overwrites are atomic
+  and preserve access permissions. Large podcast libraries load subscription
+  details by page and batch download scheduling queries.
+- Check catalog shrinkage against the snapshot being replaced, keep diagnostics
+  when publication fails, and accept complete catalogs at the configured limit.
+  Enforce media probe timeouts even when child processes keep output pipes open.
+- Update `rustix` for RUSTSEC-2026-0486 and replace unmaintained dependencies.
+
+### Compatibility
+
+- The database schema remains v11 and source builds require Rust 1.89 or newer.
+- Public `<episode>.part` files from earlier versions are left in place.
+  Resume starts a fresh transfer. When an outdated audio file's ownership
+  cannot be verified, the new download uses a separate path.
+- Existing partial caption checkpoints can be resumed. Once updated by
+  0.14.0, those checkpoints require the new reader to resume generation.
+
 ## 0.13.1 — 2026-11-23
 
 - Show queue membership, author and download status in podcast queue rows.

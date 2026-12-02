@@ -216,6 +216,31 @@ fn subscription_search_filters_before_pagination() {
         p.feed.title = title.into();
         store.podcast_subscribe(&p, &p.feed.url).unwrap();
     }
+    // Metadata outside the requested page need not be loaded.
+    let last = store.podcast_feed_id("节目 Γάμμα").unwrap();
+    store
+        .set_meta(&format!("podcast_settings:{last}"), "invalid")
+        .unwrap();
+    let first = podcast::manage(
+        &c,
+        &store,
+        Action::List {
+            query: String::new(),
+            page: radio_cli::cli::Page {
+                offset: 0,
+                limit: 1,
+                all: false,
+            },
+        },
+        &Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(first["total"], 3);
+    assert_eq!(first["items"][0]["title"], "Alpha");
+    assert_eq!(first["has_more"], true);
+    store
+        .set_meta(&format!("podcast_settings:{last}"), "{}")
+        .unwrap();
     let result = podcast::manage(
         &c,
         &store,
@@ -305,6 +330,37 @@ fn opml_import_stops_on_cancellation_and_keeps_prior_successes() {
             assert_eq!(store.podcast_feeds().unwrap().len(), successful);
         }
     }
+}
+
+#[test]
+fn opml_import_keeps_the_first_occurrence_of_each_normalized_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = support::config(dir.path());
+    let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let file = dir.path().join("feeds.opml");
+    std::fs::write(
+        &file,
+        r#"<opml><body><outline text="group">
+        <outline xmlUrl="https://example.test/z"></outline>
+        <outline xmlUrl="https://example.test/a" />
+        <outline xmlUrl="https://EXAMPLE.test:443/z"/>
+        </outline></body></opml>"#,
+    )
+    .unwrap();
+    let result = podcast::manage(
+        &config,
+        &store,
+        Action::Import {
+            file,
+            dry_run: true,
+        },
+        &Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(
+        result["urls"],
+        serde_json::json!(["https://example.test/z", "https://example.test/a"])
+    );
 }
 
 #[test]
@@ -534,7 +590,7 @@ fn stale_downloads_are_skipped_for_playback_and_replaced_on_download() {
         .unwrap();
     assert!(output.status.success());
     let new_audio = output.stdout;
-    for changed in ["url", "bytes", "duration", "legacy", "missing"] {
+    for changed in ["url", "bytes", "duration", "missing_media", "missing"] {
         let serve_new = Arc::new(AtomicBool::new(false));
         let flag = serve_new.clone();
         let old = old_audio.clone();
@@ -576,7 +632,7 @@ fn stale_downloads_are_skipped_for_playback_and_replaced_on_download() {
             "url" => p.episodes[0].url = format!("{}/new.mp3", server.url),
             "bytes" => p.episodes[0].bytes = Some(new_audio.len() as u64),
             "duration" => p.episodes[0].duration_ms = Some(8000),
-            "legacy" => {
+            "missing_media" => {
                 let mut value = serde_json::to_value(&old_download).unwrap();
                 value.as_object_mut().unwrap().remove("media");
                 engine
@@ -629,6 +685,96 @@ fn stale_downloads_are_skipped_for_playback_and_replaced_on_download() {
 }
 
 #[test]
+fn stale_main_download_upgrades_to_a_separate_managed_file() {
+    let audio = support::fixture("libmp3lame", "mp3");
+    let expected = audio.clone();
+    let server = support::Server::new(move |_, s| support::response(s, 200, "audio/mpeg", &audio));
+    for scenario in ["download", "resume", "interrupted"] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = support::config(dir.path());
+        let db = config.data_dir.join("radio.db");
+        let store = Store::open(&db).unwrap();
+        let mut p = preview(&server.url);
+        p.episodes[0].duration_ms = Some(1000);
+        p.episodes[0].bytes = Some(8403);
+        let feed = store.podcast_subscribe(&p, &p.feed.url).unwrap();
+        let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
+        // Captured from a real 40fc5a9 download. Bind its paths and IDs to
+        // this run, and insert its raw JSON without any newer ownership data.
+        let mut row: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/podcast-download-40fc5a9.json")).unwrap();
+        let path = podcast::download_path(&config, &episode.id);
+        row["episode_id"] = serde_json::json!(episode.id);
+        row["path"] = serde_json::json!(path);
+        row["url"] = serde_json::json!(episode.url);
+        row["media"]["url"] = row["url"].clone();
+        let original = include_bytes!("fixtures/podcast-download-40fc5a9.mp3").as_slice();
+        assert_eq!(row["bytes"].as_u64().unwrap(), original.len() as u64);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, original).unwrap();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "INSERT INTO podcast_downloads(episode_id,json) VALUES(?1,?2)",
+                rusqlite::params![episode.id, row.to_string()],
+            )
+            .unwrap();
+        p.episodes[0].duration_ms = Some(2000);
+        store.podcast_refresh_merge(&feed, Some(p)).unwrap();
+        let stop = Arc::default();
+        let remove = || {
+            podcast::manage(
+                &config,
+                &store,
+                Action::Downloads {
+                    action: podcast::DownloadAction::Remove {
+                        id: episode.id.clone(),
+                    },
+                },
+                &stop,
+            )
+            .unwrap()
+        };
+        let action = if scenario == "resume" {
+            remove();
+            Action::Downloads {
+                action: podcast::DownloadAction::Resume {
+                    id: episode.id.clone(),
+                },
+            }
+        } else {
+            Action::Download {
+                id: episode.id.clone(),
+            }
+        };
+        let mut recovery_config = config.clone();
+        if scenario == "interrupted" {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch("CREATE TRIGGER fail_completion BEFORE UPDATE ON podcast_downloads
+                WHEN json_extract(NEW.json,'$.state')='complete' BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+            assert!(podcast::manage(&config, &store, action.clone(), &stop).is_err());
+            let published = store.podcast_download(&episode.id).unwrap().unwrap().path;
+            assert_ne!(std::path::Path::new(&published), path);
+            assert_eq!(std::fs::read(&published).unwrap(), expected);
+            conn.execute_batch("DROP TRIGGER fail_completion").unwrap();
+            recovery_config.settings.ffprobe = "/missing-probe".into();
+        }
+        let updated = podcast::manage(&recovery_config, &store, action, &stop).unwrap();
+        let fresh = std::path::Path::new(updated["path"].as_str().unwrap());
+        assert_ne!(fresh, path);
+        assert_eq!(std::fs::read(fresh).unwrap(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(
+            podcast::download(&config, &episode.id, &stop).unwrap().path,
+            fresh.to_str().unwrap()
+        );
+        assert_eq!(remove()["state"], "removed");
+        assert!(!fresh.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+}
+
+#[test]
 fn download_restarts_stale_partial_media_even_when_the_url_is_unchanged() {
     let audio = support::fixture("libmp3lame", "mp3");
     let expected = audio.clone();
@@ -666,7 +812,11 @@ fn download_restarts_stale_partial_media_even_when_the_url_is_unchanged() {
         download.media,
         Some(store.podcast_episode(&episode.id).unwrap().media())
     );
-    assert_eq!(std::fs::read(path).unwrap(), expected);
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+    assert_eq!(
+        std::fs::read(path.with_extension("part")).unwrap(),
+        expected[..expected.len() / 2]
+    );
 }
 
 #[test]
@@ -712,6 +862,280 @@ fn download_keeps_its_original_media_snapshot_when_refreshed_in_flight() {
 }
 
 #[test]
+fn pausing_a_download_during_verification_prevents_publication() {
+    use std::os::unix::fs::PermissionsExt;
+    let audio = support::fixture("libmp3lame", "mp3");
+    let server =
+        support::Server::new(move |_, stream| support::response(stream, 200, "audio/mpeg", &audio));
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = support::config(dir.path());
+    let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let feed = store
+        .podcast_subscribe(&preview(&server.url), &server.url)
+        .unwrap();
+    let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
+    let probe = dir.path().join("probe");
+    let ready = dir.path().join("ready");
+    let release = dir.path().join("release");
+    std::fs::write(
+        &probe,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\necho audio\n",
+            ready.display(),
+            release.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    config.settings.ffprobe = probe.to_string_lossy().into_owned();
+    let target = podcast::download_path(&config, &episode.id);
+    let stop = Arc::default();
+    std::thread::scope(|scope| {
+        let task = scope.spawn(|| podcast::download(&config, &episode.id, &stop));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !ready.exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let result = podcast::manage(
+            &config,
+            &store,
+            Action::Downloads {
+                action: podcast::DownloadAction::Pause {
+                    id: episode.id.clone(),
+                },
+            },
+            &stop,
+        );
+        std::fs::write(release, b"ok").unwrap();
+        result.unwrap();
+        assert!(task.join().unwrap().is_err());
+    });
+    assert!(!target.exists());
+    assert!(staged_path(&config, &store, &episode).is_file());
+    assert_eq!(
+        store.podcast_download(&episode.id).unwrap().unwrap().state,
+        "paused"
+    );
+}
+#[test]
+fn removing_a_download_that_failed_before_verification_keeps_an_existing_file() {
+    let server = support::Server::new(|_, s| support::response(s, 404, "text/plain", b"missing"));
+    let dir = tempfile::tempdir().unwrap();
+    let config = support::config(dir.path());
+    let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let feed = store
+        .podcast_subscribe(&preview(&server.url), &server.url)
+        .unwrap();
+    let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
+    let path = podcast::download_path(&config, &episode.id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"existing audio").unwrap();
+    let foreign_part = path.with_extension("part");
+    std::fs::write(&foreign_part, b"unrelated partial").unwrap();
+    let stop = Arc::default();
+    let error = podcast::download(&config, &episode.id, &stop).unwrap_err();
+    assert!(error.to_string().contains("404"), "{error}");
+    assert_eq!(std::fs::read(&foreign_part).unwrap(), b"unrelated partial");
+    for _ in 0..2 {
+        let result = podcast::manage(
+            &config,
+            &store,
+            Action::Downloads {
+                action: podcast::DownloadAction::Remove {
+                    id: episode.id.clone(),
+                },
+            },
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(result["state"], "removed");
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing audio");
+        assert_eq!(std::fs::read(&foreign_part).unwrap(), b"unrelated partial");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn directory_change_finishes_interrupted_removal_before_replacing_the_old_path()
+-> anyhow::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let audio = support::fixture("libmp3lame", "mp3");
+    let body = audio.clone();
+    let server =
+        support::Server::new(move |_, stream| support::response(stream, 200, "audio/mpeg", &body));
+    for conflict in [false, true] {
+        let root = tempfile::tempdir()?;
+        let mut config = support::config(root.path());
+        let db = config.data_dir.join("radio.db");
+        let store = Store::open(&db)?;
+        let feed = store.podcast_subscribe(&preview(&server.url), &server.url)?;
+        let episode = store.podcast_episodes(&feed.id)?.remove(0);
+        let stop = Arc::default();
+        let old = podcast::download(&config, &episode.id, &stop)?;
+        let path = std::path::Path::new(&old.path);
+        let key = format!("podcast_download_inode:{}", episode.id);
+        let identity = store.meta(&key)?.unwrap();
+        let Some(token) = identity
+            .rsplit(':')
+            .next()
+            .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        else {
+            return Ok(());
+        };
+        let holding = path.with_file_name(format!(".radio-remove-{token}"));
+        std::fs::DirBuilder::new().mode(0o700).create(&holding)?;
+        let held = holding.join("audio");
+        std::fs::rename(path, &held)?;
+        config.settings.podcasts.directory = Some(root.path().join("new"));
+        drop(store);
+        let reopened = Store::open(&db)?;
+        let resume = || {
+            podcast::manage(
+                &config,
+                &reopened,
+                Action::Downloads {
+                    action: podcast::DownloadAction::Resume {
+                        id: episode.id.clone(),
+                    },
+                },
+                &stop,
+            )
+        };
+        if conflict {
+            std::fs::remove_file(&held)?;
+            std::fs::write(&held, b"held replacement")?;
+            std::fs::write(path, b"public replacement")?;
+            let err = resume().unwrap_err();
+            assert!(format!("{err:#}").contains(held.to_str().unwrap()));
+            assert_eq!(
+                reopened.podcast_download(&episode.id)?.unwrap().path,
+                old.path
+            );
+            assert_eq!(reopened.meta(&key)?.as_deref(), Some(identity.as_str()));
+            assert_eq!(std::fs::read(path)?, b"public replacement");
+            assert_eq!(std::fs::read(&held)?, b"held replacement");
+            std::fs::rename(path, root.path().join("saved"))?;
+        }
+        let result = resume()?;
+        let new_path = podcast::download_path(&config, &episode.id);
+        assert_eq!(result["path"], new_path.to_str().unwrap());
+        assert_eq!(std::fs::read(new_path)?, audio);
+        assert!(!holding.exists());
+        if conflict {
+            assert_eq!(std::fs::read(path)?, b"held replacement");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn download_publication_preserves_a_competing_file_and_recovers_a_failed_commit() {
+    use std::os::unix::fs::PermissionsExt;
+    let audio = support::fixture("libmp3lame", "mp3");
+    let bytes = audio.clone();
+    let server =
+        support::Server::new(move |_, stream| support::response(stream, 200, "audio/mpeg", &bytes));
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = support::config(dir.path());
+    let db = config.data_dir.join("radio.db");
+    let store = Store::open(&db).unwrap();
+    let feed = store
+        .podcast_subscribe(&preview(&server.url), &server.url)
+        .unwrap();
+    let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
+    let target = podcast::download_path(&config, &episode.id);
+    let probe = dir.path().join("probe");
+    let real_probe = config.settings.ffprobe.clone();
+    std::fs::write(
+        &probe,
+        format!(
+            "#!/bin/sh\nprintf foreign > '{}'\necho audio\n",
+            target.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    config.settings.ffprobe = probe.to_string_lossy().into_owned();
+    let stop = Arc::default();
+    assert!(podcast::download(&config, &episode.id, &stop).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+    podcast::manage(
+        &config,
+        &store,
+        Action::Downloads {
+            action: podcast::DownloadAction::Remove {
+                id: episode.id.clone(),
+            },
+        },
+        &stop,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+    std::fs::remove_file(&target).unwrap();
+    config.settings.ffprobe = real_probe;
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail_complete BEFORE UPDATE ON podcast_downloads
+        WHEN json_extract(NEW.json,'$.state')='complete' BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    assert!(podcast::download(&config, &episode.id, &stop).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), audio);
+    conn.execute_batch("DROP TRIGGER fail_complete").unwrap();
+    config.settings.ffprobe = "/does-not-exist".into();
+    assert_eq!(
+        podcast::download(&config, &episode.id, &stop)
+            .unwrap()
+            .state,
+        "complete"
+    );
+}
+
+#[test]
+fn removal_preserves_a_foreign_file_with_the_recorded_inode_and_size() {
+    use std::os::unix::fs::MetadataExt;
+    let audio = support::fixture("libmp3lame", "mp3");
+    let replacement = vec![0x51; audio.len()];
+    let server =
+        support::Server::new(move |_, stream| support::response(stream, 200, "audio/mpeg", &audio));
+    let dir = tempfile::tempdir().unwrap();
+    let config = support::config(dir.path());
+    let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let feed = store
+        .podcast_subscribe(&preview(&server.url), &server.url)
+        .unwrap();
+    let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
+    let stop = Arc::default();
+    let download = podcast::download(&config, &episode.id, &stop).unwrap();
+    std::fs::remove_file(&download.path).unwrap();
+    std::fs::write(&download.path, &replacement).unwrap();
+    // Some allocators reuse the number immediately. Reproduce the same
+    // persisted device/inode on filesystems that allocate a different number.
+    let meta = std::fs::metadata(&download.path).unwrap();
+    let key = format!("podcast_download_inode:{}", episode.id);
+    let saved = store.meta(&key).unwrap().unwrap();
+    let mut fields = saved.splitn(3, ':');
+    let (dev, ino) = (fields.next().unwrap(), fields.next().unwrap());
+    if dev != meta.dev().to_string() || ino != meta.ino().to_string() {
+        let mut reused = format!("{}:{}", meta.dev(), meta.ino());
+        if let Some(marker) = fields.next() {
+            reused.push(':');
+            reused.push_str(marker);
+        }
+        store.set_meta(&key, &reused).unwrap();
+    }
+    let removed = podcast::manage(
+        &config,
+        &store,
+        Action::Downloads {
+            action: podcast::DownloadAction::Remove { id: episode.id },
+        },
+        &stop,
+    )
+    .unwrap();
+    assert_eq!(removed["state"], "removed");
+    assert_eq!(std::fs::read(download.path).unwrap(), replacement);
+}
+
+#[test]
 fn download_publishes_verified_media_and_reuses_completed_file() {
     let audio = support::fixture("libmp3lame", "mp3");
     let bytes = audio.len();
@@ -727,8 +1151,31 @@ fn download_publishes_verified_media_and_reuses_completed_file() {
     let d = podcast::download(&c, &e.id, &stop).unwrap();
     assert_eq!(d.state, "complete");
     assert_eq!(d.bytes, bytes as u64);
+    for action in [
+        podcast::DownloadAction::Pause { id: e.id.clone() },
+        podcast::DownloadAction::Cancel { id: e.id.clone() },
+    ] {
+        podcast::manage(&c, &s, Action::Downloads { action }, &stop).unwrap();
+        assert_eq!(s.podcast_download(&e.id).unwrap().unwrap(), d);
+    }
     assert!(std::path::Path::new(&d.path).is_file());
     assert_eq!(podcast::download(&c, &e.id, &stop).unwrap(), d);
+    let remove = || {
+        podcast::manage(
+            &c,
+            &s,
+            Action::Downloads {
+                action: podcast::DownloadAction::Remove { id: e.id.clone() },
+            },
+            &stop,
+        )
+        .unwrap()
+    };
+    remove();
+    assert!(!std::path::Path::new(&d.path).exists());
+    std::fs::write(&d.path, b"replacement").unwrap();
+    remove();
+    assert_eq!(std::fs::read(&d.path).unwrap(), b"replacement");
 }
 
 #[test]
@@ -835,6 +1282,67 @@ fn m4a_resume_seek_pause_and_queue_completion_use_episode_progress() {
     engine.shutdown().unwrap();
 }
 
+// A short HTTP body leaves actual app-created staging data with validators,
+// so these tests exercise a retry across connections without assuming its name.
+fn seed_partial_download(
+    config: &radio_cli::config::Config,
+    store: &Store,
+    episode: &Episode,
+    data: &[u8],
+    etag: &str,
+) -> std::path::PathBuf {
+    let body = data.to_vec();
+    let tag = etag.to_owned();
+    let short = support::Server::new(move |_, stream| {
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nETag: {tag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len() + 1
+        )
+        .unwrap();
+        stream.write_all(&body).unwrap();
+    });
+    let mut endpoint = episode.clone();
+    endpoint.url = short.url.clone();
+    let conn = rusqlite::Connection::open(config.data_dir.join("radio.db")).unwrap();
+    let set_episode = |e: &Episode| {
+        conn.execute(
+            "UPDATE podcast_episodes SET json=?2 WHERE id=?1",
+            rusqlite::params![e.id, serde_json::to_string(e).unwrap()],
+        )
+        .unwrap();
+    };
+    set_episode(&endpoint);
+    assert!(podcast::download(config, &episode.id, &Arc::default()).is_err());
+    set_episode(episode);
+    let mut d = store.podcast_download(&episode.id).unwrap().unwrap();
+    assert_eq!(d.etag.as_deref(), Some(etag));
+    d.url = episode.url.clone();
+    d.media = Some(episode.media());
+    d.state = "paused".into();
+    d.bytes = data.len() as u64;
+    store.podcast_save_download(&d).unwrap();
+    staged_path(config, store, episode)
+}
+
+fn staged_path(
+    config: &radio_cli::config::Config,
+    store: &Store,
+    episode: &Episode,
+) -> std::path::PathBuf {
+    let value = store
+        .meta(&format!("podcast_download_stage:{}", episode.id))
+        .unwrap()
+        .unwrap();
+    let record: serde_json::Value = serde_json::from_str(&value).unwrap();
+    podcast::download_path(config, &episode.id)
+        .with_file_name(format!(
+            ".radio-download-{}",
+            record["token"].as_str().unwrap()
+        ))
+        .join("audio.part")
+}
+
 fn seed_restarting_download(
     config: &radio_cli::config::Config,
     store: &Store,
@@ -845,8 +1353,7 @@ fn seed_restarting_download(
     let feed = store.podcast_subscribe(&p, &p.feed.url).unwrap();
     let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
     let path = podcast::download_path(config, &episode.id);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path.with_extension("part"), old).unwrap();
+    seed_partial_download(config, store, &episode, old, "\"old\"");
     let download = podcast::Download {
         episode_id: episode.id.clone(),
         state: "paused".into(),
@@ -913,7 +1420,7 @@ fn rejected_download_resume_keeps_old_validators_when_truncation_fails() {
     });
     let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
     let (episode, path, download) = seed_restarting_download(&config, &store, &server.url, &old);
-    let part = path.with_extension("part");
+    let part = staged_path(&config, &store, &episode);
     *part_slot.lock().unwrap() = part.clone();
     let stop = Arc::new(AtomicBool::new(false));
     assert!(podcast::download(&config, &episode.id, &stop).is_err());
@@ -963,7 +1470,7 @@ fn download_restart_recovers_if_metadata_publication_rolls_back() {
     let stop = Arc::new(AtomicBool::new(false));
     assert!(podcast::download(&config, &episode.id, &stop).is_err());
     assert_eq!(
-        std::fs::metadata(path.with_extension("part"))
+        std::fs::metadata(staged_path(&config, &store, &episode))
             .unwrap()
             .len(),
         0
@@ -1029,7 +1536,7 @@ fn download_restart_recovers_after_sigkill_following_validator_publication() {
         if download.etag.as_deref() == Some("\"new\"") {
             assert_eq!(download.bytes, 0);
             assert_eq!(
-                std::fs::metadata(path.with_extension("part"))
+                std::fs::metadata(staged_path(&config, &store, &episode))
                     .unwrap()
                     .len(),
                 0
@@ -1094,8 +1601,7 @@ fn download_rejects_a_valid_partial_range_until_the_full_resource_is_present() {
     let f = s.podcast_subscribe(&p, &p.feed.url).unwrap();
     let e = s.podcast_episodes(&f.id).unwrap().remove(0);
     let path = podcast::download_path(&c, &e.id);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path.with_extension("part"), &initial).unwrap();
+    let part = seed_partial_download(&c, &s, &e, &initial, "\"resource\"");
     s.podcast_save_download(&podcast::Download {
         episode_id: e.id.clone(),
         state: "paused".into(),
@@ -1111,7 +1617,7 @@ fn download_rejects_a_valid_partial_range_until_the_full_resource_is_present() {
     assert!(!path.exists());
     assert_eq!(s.podcast_download(&e.id).unwrap().unwrap().state, "failed");
     assert_eq!(
-        std::fs::read(path.with_extension("part")).unwrap(),
+        std::fs::read(&part).unwrap(),
         expected[..expected.len() / 2]
     );
     assert_eq!(
@@ -1119,6 +1625,153 @@ fn download_rejects_a_valid_partial_range_until_the_full_resource_is_present() {
         "complete"
     );
     assert_eq!(std::fs::read(path).unwrap(), expected);
+}
+
+#[test]
+fn published_podcast_audio_respects_the_downloading_process_umask() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let audio = support::fixture("libmp3lame", "mp3");
+    let server =
+        support::Server::new(move |_, stream| support::response(stream, 200, "audio/mpeg", &audio));
+    for (mask, expected) in [("022", 0o644), ("027", 0o640), ("077", 0o600)] {
+        let dir = tempfile::tempdir()?;
+        let config = support::config(dir.path());
+        let store = Store::open(&config.data_dir.join("radio.db"))?;
+        let feed = store.podcast_subscribe(&preview(&server.url), &server.url)?;
+        let episode = store.podcast_episodes(&feed.id)?.remove(0);
+        // A child shell sets the umask without changing other parallel tests.
+        let output = std::process::Command::new("sh")
+            .args(["-c", r#"umask "$1" && shift && exec "$@""#, "sh", mask])
+            .arg(env!("CARGO_BIN_EXE_radio"))
+            .arg("--data-dir")
+            .arg(&config.data_dir)
+            .arg("--config")
+            .arg(config.data_dir.join("test-default.toml"))
+            .args(["podcast", "download", &episode.id])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let target = podcast::download_path(&config, &episode.id);
+        assert_eq!(
+            std::fs::metadata(target)?.permissions().mode() & 0o777,
+            expected,
+            "umask {mask}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn registration_rollback_does_not_accumulate_staging_directories() -> anyhow::Result<()> {
+    let audio = support::fixture("libmp3lame", "mp3");
+    let body = audio.clone();
+    let server =
+        support::Server::new(move |_, stream| support::response(stream, 200, "audio/mpeg", &body));
+    for fail_commit in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let config = support::config(dir.path());
+        let db = config.data_dir.join("radio.db");
+        let store = Store::open(&db)?;
+        let feed = store.podcast_subscribe(&preview(&server.url), &server.url)?;
+        let episode = store.podcast_episodes(&feed.id)?.remove(0);
+        let target = podcast::download_path(&config, &episode.id);
+        let parent = target.parent().unwrap();
+        std::fs::create_dir_all(parent)?;
+        let foreign = parent.join("unrelated.part");
+        std::fs::write(&foreign, b"unrelated")?;
+        let stages = || -> std::io::Result<usize> {
+            Ok(std::fs::read_dir(parent)?
+                .collect::<std::io::Result<Vec<_>>>()?
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".radio-download-")
+                })
+                .count())
+        };
+        let conn = rusqlite::Connection::open(&db)?;
+        let rejection = if fail_commit {
+            conn.execute_batch("CREATE TABLE registration_fault(id TEXT REFERENCES podcast_episodes(id) DEFERRABLE INITIALLY DEFERRED);")?;
+            "INSERT INTO registration_fault VALUES ('missing')"
+        } else {
+            "SELECT RAISE(ABORT,'injected stage registration failure')"
+        };
+        conn.execute_batch(&format!("CREATE TRIGGER fail_registration AFTER UPDATE ON meta
+            WHEN NEW.key LIKE 'podcast_download_stage:%' AND json_extract(NEW.value,'$.identity') IS NOT NULL
+            BEGIN {rejection}; END;"))?;
+        let stop = Arc::default();
+        let remove = || {
+            podcast::manage(
+                &config,
+                &store,
+                Action::Downloads {
+                    action: podcast::DownloadAction::Remove {
+                        id: episode.id.clone(),
+                    },
+                },
+                &stop,
+            )
+        };
+        for _ in 0..3 {
+            let err = podcast::download(&config, &episode.id, &stop).unwrap_err();
+            let expected = if fail_commit {
+                "FOREIGN KEY constraint failed"
+            } else {
+                "injected stage registration failure"
+            };
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+            assert!(stages()? <= 1);
+        }
+        remove()?;
+        assert_eq!(stages()?, 0);
+        assert!(podcast::download(&config, &episode.id, &stop).is_err());
+        conn.execute_batch("DROP TRIGGER fail_registration")?;
+        let fresh = podcast::download(&config, &episode.id, &stop)?;
+        assert_eq!(std::fs::read(&fresh.path)?, audio);
+        assert_eq!(stages()?, 0);
+        remove()?;
+        assert_eq!(stages()?, 0);
+        assert_eq!(std::fs::read(&foreign)?, b"unrelated");
+    }
+    Ok(())
+}
+
+#[test]
+fn remove_discards_the_recorded_partial_and_keeps_the_public_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = support::config(dir.path());
+    let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let (episode, path, _) =
+        seed_restarting_download(&config, &store, "http://127.0.0.1:1", b"owned partial");
+    let stage = staged_path(&config, &store, &episode);
+    let public = path.with_extension("part");
+    std::fs::write(&public, b"foreign partial").unwrap();
+    assert_eq!(std::fs::read(&stage).unwrap(), b"owned partial");
+    podcast::manage(
+        &config,
+        &store,
+        Action::Downloads {
+            action: podcast::DownloadAction::Remove {
+                id: episode.id.clone(),
+            },
+        },
+        &Arc::default(),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(public).unwrap(), b"foreign partial");
+    assert!(!stage.parent().unwrap().exists());
+    assert!(
+        store
+            .meta(&format!("podcast_download_stage:{}", episode.id))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -1165,8 +1818,7 @@ fn download_range_resume_validates_the_resource() {
     let f = s.podcast_subscribe(&p, &p.feed.url).unwrap();
     let e = s.podcast_episodes(&f.id).unwrap().remove(0);
     let path = podcast::download_path(&c, &e.id);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path.with_extension("part"), &partial).unwrap();
+    seed_partial_download(&c, &s, &e, &partial, "\"resource\"");
     s.podcast_save_download(&podcast::Download {
         episode_id: e.id.clone(),
         state: "paused".into(),
@@ -1578,18 +2230,46 @@ fn library_filters_before_paging_and_preserves_initial_inbox_baseline() {
     q.view = "saved".into();
     q.query = "New".into();
     assert_eq!(store.podcast_library(&q).unwrap()["total"], 1);
-    q.page.offset = 1;
-    assert_eq!(
-        store.podcast_library(&q).unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        0
-    );
+    for offset in [1, usize::MAX] {
+        q.page.offset = offset;
+        let page = store.podcast_library(&q).unwrap();
+        assert_eq!(page["offset"], offset);
+        assert_eq!(page["total"], 1);
+        assert!(page["items"].as_array().unwrap().is_empty());
+    }
     store.podcast_dismiss_inbox(id).unwrap();
     q.view = "inbox".into();
     q.page.offset = 0;
     assert_eq!(store.podcast_library(&q).unwrap()["total"], 0);
+}
+
+#[test]
+fn marking_one_episode_and_marking_a_batch_use_the_same_duration() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = support::config(dir.path());
+    let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let mut p = preview("https://example.test/feed");
+    p.episodes[0].duration_ms = Some(30_000);
+    let feed = store.podcast_subscribe(&p, &p.feed.url).unwrap();
+    let e = store.podcast_episodes(&feed.id).unwrap().remove(0);
+    let stop = Arc::new(AtomicBool::new(false));
+    for action in [
+        Action::Mark {
+            id: e.id.clone(),
+            state: "played".into(),
+        },
+        Action::MarkBatch {
+            ids: vec![e.id.clone()],
+            unplayed: false,
+        },
+    ] {
+        store.podcast_progress(&e, 1200, None, false).unwrap();
+        podcast::manage(&config, &store, action, &stop).unwrap();
+        let saved = store.podcast_episode(&e.id).unwrap();
+        assert!(saved.completed);
+        assert_eq!(saved.position_ms, 30_000);
+        assert_eq!(saved.observed_duration_ms, None);
+    }
 }
 
 #[test]
@@ -1872,4 +2552,67 @@ fn foreground_download_retries_and_cancelling_backoff_requires_manual_resume() {
     let d = store.podcast_download(&id).unwrap().unwrap();
     assert_eq!(d.state, "paused");
     assert!(d.retry_at.is_none());
+}
+
+#[test]
+fn cancelling_a_foreground_retry_from_another_connection_ends_the_wait() {
+    use std::sync::{atomic::Ordering, mpsc};
+    let server = support::Server::new(|_, stream| {
+        support::response(stream, 503, "text/plain", b"Later");
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config = support::config(dir.path());
+    let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let p = preview(&server.url);
+    let feed = store.podcast_subscribe(&p, &p.feed.url).unwrap();
+    let id = store.podcast_episodes(&feed.id).unwrap().remove(0).id;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (done, result) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let worker = Store::open(&config.data_dir.join("radio.db")).unwrap();
+            done.send(podcast::manage(
+                &config,
+                &worker,
+                Action::Download { id: id.clone() },
+                &stop,
+            ))
+            .unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while store
+            .podcast_download(&id)
+            .unwrap()
+            .is_none_or(|d| d.retry_at.is_none())
+        {
+            if Instant::now() >= deadline {
+                stop.store(true, Ordering::Relaxed);
+                panic!("download did not enter retry backoff");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        podcast::manage(
+            &config,
+            &store,
+            Action::Downloads {
+                action: podcast::DownloadAction::Cancel { id: id.clone() },
+            },
+            &stop,
+        )
+        .unwrap();
+        let finished = result.recv_timeout(Duration::from_secs(2));
+        stop.store(true, Ordering::Relaxed);
+        let err = finished
+            .expect("external cancellation should end backoff")
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<radio_cli::error::DomainError>()
+                .unwrap()
+                .code,
+            radio_cli::error::ErrorCode::Cancelled
+        );
+    });
+    let saved = store.podcast_download(&id).unwrap().unwrap();
+    assert_eq!(saved.state, "cancelled");
+    assert!(saved.retry_at.is_none());
 }

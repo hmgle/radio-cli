@@ -19,6 +19,20 @@ pub(super) struct RecordingProbe {
 }
 
 impl RecordingController {
+    pub(super) fn busy(&self) -> bool {
+        self.recording_probe.is_some()
+            || self.recorder.is_some()
+            || self.finalizing.is_some()
+            || !self.retiring_probes.is_empty()
+    }
+
+    fn require_idle(&self) -> Result<()> {
+        if self.busy() {
+            bail!(DomainError::new(ErrorCode::RecordingBusy));
+        }
+        Ok(())
+    }
+
     pub(super) fn clear_finished(&self, session: &mut Session) {
         if matches!(
             session.status.recording_state,
@@ -33,10 +47,10 @@ impl RecordingController {
     pub(super) fn toggle_recording(
         &mut self,
         session: &mut Session,
-        playback: &mut PlaybackController,
+        playback: &PlaybackController,
     ) -> Result<()> {
         if self.recorder.is_some() || self.recording_probe.is_some() {
-            return self.stop_recording(session, playback, None);
+            return self.stop_recording(session, None);
         }
         self.record_current(session, playback, None, None)
     }
@@ -44,10 +58,11 @@ impl RecordingController {
     pub(super) fn record_current(
         &mut self,
         session: &mut Session,
-        playback: &mut PlaybackController,
+        playback: &PlaybackController,
         duration: Option<Duration>,
         dir: Option<&std::path::Path>,
     ) -> Result<()> {
+        self.require_idle()?;
         if matches!(
             playback.source_kind,
             super::playback::SourceKind::Local | super::playback::SourceKind::Episode
@@ -70,13 +85,6 @@ impl RecordingController {
             .context(DomainError::new(ErrorCode::NotPlaying))?;
         let track = session.status.title.clone();
         if session.background_media {
-            if self.recorder.is_some()
-                || self.recording_probe.is_some()
-                || self.finalizing.is_some()
-                || !self.retiring_probes.is_empty()
-            {
-                bail!(DomainError::new(ErrorCode::RecordingBusy));
-            }
             let config = session.config.clone();
             let url = playback.url.clone();
             let input = url.clone();
@@ -106,7 +114,6 @@ impl RecordingController {
         } else {
             self.start_recording(
                 session,
-                playback,
                 recorder::RecordingMetadata {
                     station: &station,
                     track: Some(&track),
@@ -121,14 +128,11 @@ impl RecordingController {
     pub(super) fn standalone_record(
         &mut self,
         session: &mut Session,
-        playback: &mut PlaybackController,
         uuid: &str,
         duration: Option<Duration>,
         dir: Option<&std::path::Path>,
     ) -> Result<()> {
-        if self.recorder.is_some() {
-            bail!(DomainError::new(ErrorCode::RecordingBusy));
-        }
+        self.require_idle()?;
         let mut station = session.store.station(uuid)?;
         let mut tried = Vec::new();
         let mut last = None;
@@ -164,7 +168,7 @@ impl RecordingController {
                             duration,
                             info,
                         )?;
-                        self.attach_recorder(session, playback, recorder);
+                        self.attach_recorder(session, recorder);
                         return Ok(());
                     }
                     Err(error) => {
@@ -190,18 +194,14 @@ impl RecordingController {
             .context(DomainError::new(ErrorCode::RecordingSourcesFailed))
     }
 
-    pub(super) fn start_recording(
+    fn start_recording(
         &mut self,
         session: &mut Session,
-        playback: &mut PlaybackController,
         metadata: recorder::RecordingMetadata<'_>,
         url: String,
         duration: Option<Duration>,
         dir: Option<&std::path::Path>,
     ) -> Result<()> {
-        if self.recorder.is_some() {
-            bail!(DomainError::new(ErrorCode::RecordingBusy));
-        }
         let dir = dir.unwrap_or(&session.config.recording_dir);
         let info = recorder::probe(&session.config, &url, &session.stop)?;
         let recorder = Recorder::start_with_metadata(
@@ -213,16 +213,11 @@ impl RecordingController {
             duration,
             info,
         )?;
-        self.attach_recorder(session, playback, recorder);
+        self.attach_recorder(session, recorder);
         Ok(())
     }
 
-    pub(super) fn attach_recorder(
-        &mut self,
-        session: &mut Session,
-        _playback: &mut PlaybackController,
-        recorder: Recorder,
-    ) {
+    fn attach_recorder(&mut self, session: &mut Session, recorder: Recorder) {
         session.status.recording_path = recorder.record.path.clone();
         let estimated = recorder.space_estimated;
         self.recorder = Some(recorder);
@@ -236,12 +231,7 @@ impl RecordingController {
         .into();
     }
 
-    pub(super) fn recording_finished(
-        &mut self,
-        session: &mut Session,
-        _playback: &mut PlaybackController,
-        record: crate::model::Recording,
-    ) {
+    fn recording_finished(&mut self, session: &mut Session, record: crate::model::Recording) {
         session.status.recording_state = if record.status == "complete" {
             RecordingState::Done
         } else {
@@ -271,7 +261,6 @@ impl RecordingController {
     pub(super) fn stop_recording(
         &mut self,
         session: &mut Session,
-        playback: &mut PlaybackController,
         reason: Option<&str>,
     ) -> Result<()> {
         if let Some(probe) = self.recording_probe.take() {
@@ -296,7 +285,7 @@ impl RecordingController {
                 session.status.message = crate::t!("recording_finalizing_background").into();
             } else {
                 let record = recorder.finish(&session.config, &session.store, reason)?;
-                self.recording_finished(session, playback, record);
+                self.recording_finished(session, record);
             }
         }
         Ok(())
@@ -305,7 +294,7 @@ impl RecordingController {
     pub(super) fn record_poll_background(
         &mut self,
         session: &mut Session,
-        playback: &mut PlaybackController,
+        playback_generation: u64,
     ) -> Result<()> {
         self.retiring_probes.retain(|task| task.poll().is_none());
         if let Some(probe) = &self.recording_probe
@@ -337,7 +326,7 @@ impl RecordingController {
         {
             let probe = self.recording_probe.take().unwrap();
             session.status.recording_state = RecordingState::Idle;
-            if probe.generation == playback.generation {
+            if probe.generation == playback_generation {
                 match result.and_then(|info| {
                     Recorder::start_with_metadata(
                         &session.config,
@@ -352,7 +341,7 @@ impl RecordingController {
                         info,
                     )
                 }) {
-                    Ok(recorder) => self.attach_recorder(session, playback, recorder),
+                    Ok(recorder) => self.attach_recorder(session, recorder),
                     Err(error) => {
                         session.status.recording_state = RecordingState::Failed {
                             reason: format!("{error:#}"),
@@ -366,7 +355,7 @@ impl RecordingController {
         if let Some(result) = self.finalizing.as_ref().and_then(Background::poll) {
             self.finalizing = None;
             match result {
-                Ok(record) => self.recording_finished(session, playback, record),
+                Ok(record) => self.recording_finished(session, record),
                 Err(error) => {
                     session.status.recording_state = RecordingState::Failed {
                         reason: format!("{error:#}"),
@@ -379,16 +368,12 @@ impl RecordingController {
         Ok(())
     }
 
-    pub(super) fn recording_tick(
-        &mut self,
-        session: &mut Session,
-        playback: &mut PlaybackController,
-    ) -> Result<()> {
+    pub(super) fn recording_tick(&mut self, session: &mut Session) -> Result<()> {
         if let Some(recorder) = self.recorder.as_mut() {
             let ended = recorder.poll()?;
             session.status.recording_ms = recorder.elapsed_ms();
             if ended {
-                self.stop_recording(session, playback, None)?;
+                self.stop_recording(session, None)?;
             }
         }
         Ok(())

@@ -15,6 +15,11 @@ const RECORDING_ORDER: &str =
     "CASE WHEN json_valid(json) THEN json_extract(json,'$.started_at') END DESC,id DESC";
 const SCHEMA_VERSION: u32 = 11;
 
+pub(crate) enum Played {
+    Station(String),
+    Episode(String),
+}
+
 pub struct Store {
     pub(crate) conn: Connection,
 }
@@ -312,35 +317,36 @@ impl Store {
     }
 
     pub(crate) fn save_session(
-        &mut self,
+        &self,
         preferences: &std::collections::BTreeMap<String, String>,
-        plays: &[(String, String)],
+        plays: &[(Played, String)],
     ) -> Result<()> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (uuid, at) in plays {
-            tx.execute(
-                "INSERT INTO history(uuid,played_at) VALUES (?1,?2)",
-                params![uuid, at],
-            )?;
-            let threshold = tx.last_insert_rowid().saturating_sub(1000);
-            tx.execute("DELETE FROM history WHERE id<=?1", [threshold])?;
-            Self::write_meta(&tx, "pref_last_station", uuid)?;
-            Self::write_meta(&tx, "pref_last_media", "station")?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        for (play, at) in plays {
+            match play {
+                Played::Station(uuid) => {
+                    tx.execute(
+                        "INSERT INTO history(uuid,played_at) VALUES (?1,?2)",
+                        params![uuid, at],
+                    )?;
+                    let threshold = tx.last_insert_rowid().saturating_sub(1000);
+                    tx.execute("DELETE FROM history WHERE id<=?1", [threshold])?;
+                    Self::write_meta(&tx, "pref_last_station", uuid)?;
+                    Self::write_meta(&tx, "pref_last_media", "station")?;
+                }
+                Played::Episode(id) => {
+                    tx.execute(
+                        "INSERT INTO podcast_history(episode_id,played_at) VALUES (?1,?2)",
+                        params![id, at],
+                    )?;
+                    Self::write_meta(&tx, "pref_last_episode", id)?;
+                    Self::write_meta(&tx, "pref_last_media", "episode")?;
+                }
+            }
         }
         for (key, value) in preferences {
             if let Some(id) = key.strip_prefix("podcast_progress:") {
                 Self::write_podcast_progress(&tx, id, &serde_json::from_str(value)?)?;
-                continue;
-            }
-            if let Some(id) = key.strip_prefix("podcast_played:") {
-                tx.execute(
-                    "INSERT INTO podcast_history(episode_id,played_at) VALUES (?1,?2)",
-                    params![id, value],
-                )?;
-                Self::write_meta(&tx, "pref_last_episode", id)?;
-                Self::write_meta(&tx, "pref_last_media", "episode")?;
                 continue;
             }
             Self::write_meta(&tx, key, value)?;
@@ -385,19 +391,23 @@ impl Store {
     }
 
     pub fn finish_sync(&mut self) -> Result<usize> {
-        self.finish_sync_cancellable(|| false)
+        self.finish_sync_cancellable(|| false, |_, _| Ok(None))
     }
 
     pub(crate) fn finish_sync_cancellable(
         &mut self,
         mut cancelled: impl FnMut() -> bool,
+        record_attempt: impl FnOnce(&Self, usize) -> Result<Option<DomainError>>,
     ) -> Result<usize> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let count: usize = tx.query_row("SELECT count(*) FROM incoming", [], |r| r.get(0))?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let count: usize = self.incoming_count()?;
         if count == 0 {
             bail!(DomainError::new(ErrorCode::EmptyCatalog));
+        }
+        if let Some(rejected) = record_attempt(self, count)? {
+            // Keep the rejection report without touching the published catalog.
+            tx.commit()?;
+            return Err(rejected.into());
         }
         let search_changed: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM incoming i LEFT JOIN stations s ON s.uuid=i.uuid
@@ -429,7 +439,7 @@ impl Store {
         )?;
         tx.execute(
             "INSERT OR REPLACE INTO meta(key,value) VALUES ('last_sync',?1)",
-            [chrono::Utc::now().to_rfc3339()],
+            [crate::timestamp::now()],
         )?;
         facets::apply_delta(&tx, facet_delta)?;
         if cancelled() {
@@ -448,6 +458,19 @@ impl Store {
             let _ = self.conn.execute_batch("PRAGMA optimize;");
         }
         Ok(count)
+    }
+
+    // A different sync may have published between the rollback and this write.
+    pub(crate) fn record_rolled_back_sync(
+        &self,
+        previous: Option<&str>,
+        report: &str,
+    ) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if self.meta("last_sync_attempt")?.as_deref() == previous {
+            self.set_meta("last_sync_attempt", report)?;
+        }
+        Ok(tx.commit()?)
     }
 
     /// Connection activity for diagnostics, including preferences and SQL
@@ -989,7 +1012,7 @@ impl Store {
         if add {
             self.conn.execute(
                 "INSERT OR IGNORE INTO favorites(uuid,created_at) VALUES (?1,?2)",
-                params![uuid, chrono::Utc::now().to_rfc3339()],
+                params![uuid, crate::timestamp::now()],
             )?;
         } else {
             self.conn
@@ -1012,7 +1035,7 @@ impl Store {
         if added {
             tx.execute(
                 "INSERT INTO favorites(uuid,created_at) VALUES (?1,?2)",
-                params![uuid, chrono::Utc::now().to_rfc3339()],
+                params![uuid, crate::timestamp::now()],
             )?;
         }
         tx.commit()?;
@@ -1022,7 +1045,7 @@ impl Store {
     pub fn played(&self, uuid: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO history(uuid,played_at) VALUES (?1,?2)",
-            params![uuid, chrono::Utc::now().to_rfc3339()],
+            params![uuid, crate::timestamp::now()],
         )?;
         let threshold = self.conn.last_insert_rowid().saturating_sub(1000);
         self.conn
@@ -1043,6 +1066,34 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::write_custom(&tx, station, backups)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn edit_custom(
+        &self,
+        uuid: &str,
+        backups: Option<&[String]>,
+        edit: impl FnOnce(&mut Station) -> Result<()>,
+    ) -> Result<Station> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut station = self.station(uuid)?;
+        if !station.custom {
+            bail!(DomainError::new(ErrorCode::NotCustom));
+        }
+        edit(&mut station)?;
+        Self::write_custom(&tx, &station, backups)?;
+        let updated = self.station(uuid)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    fn write_custom(
+        tx: &rusqlite::Transaction<'_>,
+        station: &Station,
+        backups: Option<&[String]>,
+    ) -> Result<()> {
         let key = crate::service::normalized_url(station.primary_url())?;
         if let Some(uuid) = tx.query_row(
             "SELECT uuid FROM stations WHERE active=1 AND normalized_url=?1 AND uuid<>?2 LIMIT 1",
@@ -1050,7 +1101,7 @@ impl Store {
         ).optional()? {
             bail!(DomainError::new(ErrorCode::DuplicateStation).with("uuid", uuid));
         }
-        Self::write_station_with_policy(&tx, "stations", station, true, true)?;
+        Self::write_station_with_policy(tx, "stations", station, true, true)?;
         if let Some(backups) = backups {
             tx.execute("DELETE FROM streams WHERE uuid=?1", [&station.stationuuid])?;
             for url in backups {
@@ -1061,9 +1112,7 @@ impl Store {
                 )?;
             }
         }
-        geo::changed(&tx)?;
-        tx.commit()?;
-        Ok(())
+        geo::changed(tx)
     }
 
     pub fn remove_custom(&mut self, uuid: &str, keep_references: bool) -> Result<bool> {
@@ -1211,6 +1260,24 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_diagnostics_preserve_a_newer_sync_report() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("radio.db");
+        let store = Store::open(&db)?;
+        store.record_rolled_back_sync(None, "first failure")?;
+        let previous = store.meta("last_sync_attempt")?;
+        assert_eq!(previous.as_deref(), Some("first failure"));
+        let other = Store::open(&db)?;
+        other.set_meta("last_sync_attempt", "newer attempt")?;
+        store.record_rolled_back_sync(previous.as_deref(), "late failure")?;
+        assert_eq!(
+            store.meta("last_sync_attempt")?.as_deref(),
+            Some("newer attempt")
+        );
+        Ok(())
+    }
 
     #[test]
     fn recording_order_index_migrates_without_losing_old_or_malformed_entries() {
@@ -1460,6 +1527,24 @@ mod tests {
     }
 
     #[test]
+    fn connection_revision_distinguishes_local_and_external_activity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("radio.db");
+        let one = Store::open(&path)?;
+        let two = Store::open(&path)?;
+        let before = one.revision()?;
+        one.set_meta("diagnostic", "first")?;
+        let local = one.revision()?;
+        assert_eq!(before.0, local.0);
+        assert!(local.1 > before.1);
+        two.set_meta("diagnostic", "second")?;
+        let external = one.revision()?;
+        assert_ne!(external.0, local.0);
+        assert_eq!(external.1, local.1);
+        Ok(())
+    }
+
+    #[test]
     fn read_snapshot_pins_revision_before_a_concurrent_commit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("radio.db");
@@ -1499,7 +1584,11 @@ mod tests {
         store
             .stage(&[row("replacementneedle", "replacementtag")])
             .unwrap();
-        assert!(store.finish_sync_cancellable(|| true).is_err());
+        assert!(
+            store
+                .finish_sync_cancellable(|| true, |_, _| Ok(None))
+                .is_err()
+        );
         assert_eq!(store.count().unwrap(), 1);
         for (query, expected) in [("originalneedle", 1), ("replacementneedle", 0)] {
             assert_eq!(

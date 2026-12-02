@@ -99,13 +99,7 @@ impl Directory {
             }
             let result = self.fetch(server, path, params);
             match result {
-                Ok(mut rows) => {
-                    for row in &mut rows {
-                        row.active = true;
-                        row.custom = false;
-                    }
-                    return Ok(rows);
-                }
+                Ok(rows) => return Ok(rows),
                 Err(e) => last = Some(e),
             }
         }
@@ -163,9 +157,9 @@ impl Directory {
         accept_shrink: bool,
     ) -> Result<usize> {
         self.discover()?;
-        let previous = store.directory_count()?;
         let mut failures = Vec::new();
         let mut attempts = Vec::new();
+        let sync_id = uuid::Uuid::new_v4();
         // A failed page discards the entire staging snapshot before failover.
         for server in self.servers.iter().take(3) {
             store.begin_sync()?;
@@ -185,10 +179,8 @@ impl Directory {
                             ("order", "name".into()),
                         ],
                     )?;
-                    if rows.len() > 1000 {
-                        bail!(DomainError::new(ErrorCode::InvalidPagination));
-                    }
                     let received = rows.len();
+                    validate_page(offset, received)?;
                     if self.stop.load(Ordering::Relaxed) {
                         bail!(DomainError::new(ErrorCode::Cancelled));
                     }
@@ -201,9 +193,6 @@ impl Directory {
                     if received < 1000 {
                         break;
                     }
-                    if offset >= 200_000 {
-                        bail!(DomainError::new(ErrorCode::CatalogTooLarge));
-                    }
                 }
                 if store.incoming_count()? == 0 {
                     bail!(DomainError::new(ErrorCode::EmptyCatalog));
@@ -213,31 +202,58 @@ impl Directory {
             if self.stop.load(Ordering::Relaxed) {
                 bail!(DomainError::new(ErrorCode::Cancelled));
             }
-            let count = store.incoming_count()?;
-            let suspicious = result.is_ok()
-                && previous > 0
-                && count.saturating_mul(4) < previous.saturating_mul(3);
             let error = result.as_ref().err().map(|error| format!("{error:#}"));
-            let mut report = serde_json::json!({
-                "server":server, "raw":offset, "valid":valid, "invalid":invalid,
-                "duplicates":valid.saturating_sub(count), "unique":count, "previous":previous,
-                "shrink_requires_acceptance":suspicious, "accepted":accept_shrink, "error":error,
-            });
-            attempts.push(report.clone());
-            report["attempts"] = serde_json::json!(attempts);
-            store.set_meta("last_sync_attempt", &report.to_string())?;
+            let mut report_before_publication = None;
+            let mut record_attempt = |store: &Store, count: usize| -> Result<Option<DomainError>> {
+                let previous = store.directory_count()?;
+                let suspicious =
+                    error.is_none() && count.saturating_mul(4) < previous.saturating_mul(3);
+                attempts.push(serde_json::json!({
+                    "server":server, "raw":offset, "valid":valid, "invalid":invalid,
+                    "duplicates":valid.saturating_sub(count), "unique":count, "previous":previous,
+                    "shrink_requires_acceptance":suspicious, "accepted":accept_shrink, "error":error,
+                }));
+                if error.is_none() && (!suspicious || accept_shrink) {
+                    report_before_publication = Some(store.meta("last_sync_attempt")?);
+                }
+                store.set_meta("last_sync_attempt", &sync_report(sync_id, &attempts))?;
+                if suspicious && !accept_shrink {
+                    failures.push(format!("{server}: {previous} → {count} (>25%)"));
+                    return Ok(Some(
+                        DomainError::new(ErrorCode::CatalogShrink)
+                            .with("servers", failures.join("; ")),
+                    ));
+                }
+                Ok(None)
+            };
             match result {
                 Ok(()) => {
-                    if suspicious && !accept_shrink {
-                        failures.push(format!("{server}: {previous} → {count} (>25%)"));
-                        bail!(
-                            DomainError::new(ErrorCode::CatalogShrink)
-                                .with("servers", failures.join("; "))
-                        );
+                    let published = store.finish_sync_cancellable(
+                        || self.stop.load(Ordering::Relaxed),
+                        record_attempt,
+                    );
+                    if let Err(error) = &published
+                        && let Some(previous) = report_before_publication
+                    {
+                        attempts
+                            .last_mut()
+                            .expect("publication recorded an attempt")["error"] =
+                            serde_json::json!(format!("{error:#}"));
+                        let report = sync_report(sync_id, &attempts);
+                        store
+                            .record_rolled_back_sync(previous.as_deref(), &report)
+                            .with_context(|| {
+                                format!(
+                                    "saving diagnostics for catalog publication error: {error:#}"
+                                )
+                            })?;
                     }
-                    return store.finish_sync_cancellable(|| self.stop.load(Ordering::Relaxed));
+                    return published;
                 }
-                Err(error) => failures.push(format!("{server}: {error:#}")),
+                Err(error) => {
+                    record_attempt(store, store.incoming_count()?)?;
+                    failures.push(format!("{server}: {error:#}"));
+                }
             }
         }
         bail!(DomainError::new(ErrorCode::DirectorySync).with("servers", failures.join("; ")))
@@ -261,6 +277,26 @@ impl Directory {
             .error_for_status()?;
         Ok(())
     }
+}
+
+fn sync_report(sync_id: uuid::Uuid, attempts: &[serde_json::Value]) -> String {
+    let mut report = attempts
+        .last()
+        .expect("a sync report requires an attempt")
+        .clone();
+    report["sync_id"] = serde_json::json!(sync_id);
+    report["attempts"] = serde_json::json!(attempts);
+    report.to_string()
+}
+
+fn validate_page(offset: usize, received: usize) -> Result<()> {
+    if received > 1000 {
+        bail!(DomainError::new(ErrorCode::InvalidPagination));
+    }
+    if offset.saturating_add(received) > 200_000 {
+        bail!(DomainError::new(ErrorCode::CatalogTooLarge));
+    }
+    Ok(())
 }
 
 fn valid_identity(station: &Station) -> bool {
@@ -296,6 +332,17 @@ mod tests {
             requests
         });
         (url, handle)
+    }
+
+    #[test]
+    fn a_full_catalog_at_the_limit_can_end_with_an_empty_page() {
+        assert!(validate_page(199_000, 1000).is_ok());
+        assert!(validate_page(200_000, 0).is_ok());
+        let error = validate_page(200_000, 1).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<DomainError>().unwrap().code,
+            ErrorCode::CatalogTooLarge
+        );
     }
 
     #[test]

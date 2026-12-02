@@ -2435,7 +2435,9 @@ fn expired_catalog_syncs_at_startup_and_can_be_disabled() {
         .store()
         .set_meta(
             "last_sync",
-            &(chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339(),
+            &crate::timestamp::format(
+                jiff::Timestamp::now() - jiff::SignedDuration::from_hours(192),
+            ),
         )
         .unwrap();
     assert!(worker::auto_sync_due(engine.store(), 7).unwrap());
@@ -6613,7 +6615,7 @@ fn rejected_library_browse_keeps_the_station_lookup() {
 fn explicit_library_browse_wins_over_late_startup_feed() {
     let (mut app, mut data) = podcast_action_view();
     let (tx, rx) = command::channel(4);
-    app.awaiting_opened_feed = true;
+    app.opened_feed_view = super::state::OpenedFeedView::Waiting;
     app.mode = Mode::Command;
     app.editor.begin("podcast list");
     app.key(key(KeyCode::Enter), &data, &tx);
@@ -6626,7 +6628,24 @@ fn explicit_library_browse_wins_over_late_startup_feed() {
     data.opened_index = Some(0);
     app.reconcile(&data);
     assert_eq!(app.source, Source::Podcasts);
-    assert!(!app.showing_opened_feed);
+    assert!(!app.showing_opened_feed());
+    // Jump into the opened feed, then issue the same library query again.
+    // An old page with the same action must not own the second request.
+    app.mode = Mode::Command;
+    app.editor.begin("podcast current");
+    app.key(key(KeyCode::Enter), &data, &tx);
+    assert!(app.showing_opened_feed());
+    app.mode = Mode::Command;
+    app.editor.begin("podcast list");
+    app.key(key(KeyCode::Enter), &data, &tx);
+    let Command::PodcastRequest {
+        request: latest, ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected library request")
+    };
+    assert_ne!(latest, request);
+    assert_ne!(data.podcast_request, Some(latest));
 }
 
 #[test]
@@ -6637,7 +6656,7 @@ fn exiting_the_startup_feed_loads_unfiltered_subscriptions_at_the_same_page_size
     };
 
     let mut app = App::default();
-    app.awaiting_opened_feed = true;
+    app.opened_feed_view = super::state::OpenedFeedView::Waiting;
     app.filter.limit = 2;
     app.filter.offset = 4;
     app.filter.query = "station search".into();
@@ -6653,7 +6672,7 @@ fn exiting_the_startup_feed_loads_unfiltered_subscriptions_at_the_same_page_size
     ))));
     data.opened_index = Some(0);
     app.reconcile(&data);
-    assert!(app.showing_opened_feed);
+    assert!(app.showing_opened_feed());
 
     let (sender, receiver) = command::channel(4);
     app.key(key(KeyCode::Char('/')), &data, &sender);
@@ -6666,7 +6685,7 @@ fn exiting_the_startup_feed_loads_unfiltered_subscriptions_at_the_same_page_size
     let Command::PodcastRequest { action, request } = receiver.try_recv().unwrap() else {
         panic!("expected a subscription list request");
     };
-    assert!(!app.showing_opened_feed);
+    assert!(!app.showing_opened_feed());
     assert!(matches!(&action, Action::List { page, query }
         if page.limit == 2 && page.offset == 0 && query.is_empty()));
 
@@ -6684,7 +6703,7 @@ fn exiting_the_startup_feed_loads_unfiltered_subscriptions_at_the_same_page_size
 #[test]
 fn refreshing_an_opened_feed_prompts_the_user_to_reopen_the_url() {
     let mut app = App::default();
-    app.awaiting_opened_feed = true;
+    app.opened_feed_view = super::state::OpenedFeedView::Waiting;
     let mut data = view();
     data.opened_index = Some(0);
     app.reconcile(&data);
@@ -6701,7 +6720,7 @@ fn refreshing_an_opened_feed_prompts_the_user_to_reopen_the_url() {
             app.key(key(KeyCode::F(5)), &data, &sender);
         }
         assert_eq!(app.message, crate::t!("podcast_opened_refresh"));
-        assert!(app.showing_opened_feed);
+        assert!(app.showing_opened_feed());
         assert_eq!(app.filter.query, "episode");
         assert!(receiver.try_recv().is_err());
     }
@@ -6711,7 +6730,7 @@ fn refreshing_an_opened_feed_prompts_the_user_to_reopen_the_url() {
 fn startup_feed_preserves_station_search_before_debounce() {
     for typed in [false, true] {
         let mut app = App::default();
-        app.awaiting_opened_feed = true;
+        app.opened_feed_view = super::state::OpenedFeedView::Waiting;
         let mut data = view();
         let (tx, rx) = command::channel(4);
         app.key(key(KeyCode::Char('/')), &data, &tx);
@@ -6738,7 +6757,7 @@ fn filter_editors_keep_late_navigation_out_of_the_draft() {
         let mut app = App::default();
         let mut data = view();
         let (tx, rx) = command::channel(4);
-        app.awaiting_opened_feed = true;
+        app.opened_feed_view = super::state::OpenedFeedView::Waiting;
         for _ in 0..2 {
             app.key(key(KeyCode::Char('\'')), &data, &tx);
         }
@@ -6767,7 +6786,7 @@ fn escape_from_station_lookup_ignores_late_results() {
         let mut data = view();
         let mut app = App::default();
         app.source = Source::Podcasts;
-        app.showing_opened_feed = true;
+        app.opened_feed_view = super::state::OpenedFeedView::Showing;
         let (tx, rx) = command::channel(4);
         for _ in 0..2 {
             app.key(key(KeyCode::Char('\'')), &data, &tx);
@@ -6785,7 +6804,7 @@ fn escape_from_station_lookup_ignores_late_results() {
         app.key(key(KeyCode::Esc), &data, &tx);
         data.rows_revision += 1;
         app.reconcile(&data);
-        assert!(app.showing_opened_feed);
+        assert!(app.showing_opened_feed());
         assert_eq!(app.source, Source::Podcasts);
         assert_ne!(app.message, crate::t!("jump_loading"));
         assert!(rx.try_recv().is_err());
@@ -6799,7 +6818,7 @@ fn jump_from_an_opened_feed_selects_the_station_in_cached_and_fetched_pages() {
         let playing = data.status.station.clone().unwrap();
         let mut app = App::default();
         app.source = Source::Podcasts;
-        app.showing_opened_feed = true;
+        app.opened_feed_view = super::state::OpenedFeedView::Showing;
         app.filter = data.filter.clone();
         if cached {
             Arc::make_mut(&mut data.rows).push(playing.clone());
@@ -6812,7 +6831,7 @@ fn jump_from_an_opened_feed_selects_the_station_in_cached_and_fetched_pages() {
             let Command::LocatePlaying { request, .. } = rx.try_recv().unwrap() else {
                 panic!("expected station lookup")
             };
-            assert!(app.showing_opened_feed);
+            assert!(app.showing_opened_feed());
             data.located = Some(worker::LocatedStation {
                 request,
                 filter: Ok(app.filter.clone()),
@@ -6828,14 +6847,14 @@ fn jump_from_an_opened_feed_selects_the_station_in_cached_and_fetched_pages() {
         }
         app.reconcile(&data);
         assert_eq!(app.source, Source::Stations);
-        assert!(!app.showing_opened_feed);
+        assert!(!app.showing_opened_feed());
         assert_eq!(
             app.selected(&data).unwrap().stationuuid,
             playing.stationuuid
         );
         assert_ne!(app.message, crate::t!("jump_loading"));
         app.key(key(KeyCode::Esc), &data, &tx);
-        assert!(app.showing_opened_feed);
+        assert!(app.showing_opened_feed());
         assert!(rx.try_recv().is_err());
     }
 }
@@ -9322,7 +9341,7 @@ fn opened_episode_locators_restore_the_absolute_feed_index() {
                 app.key(key(KeyCode::Char('\'')), &data, &sender);
             }
         }
-        assert!(app.showing_opened_feed);
+        assert!(app.showing_opened_feed());
         assert_eq!(app.list.selected(), Some(1));
         assert!(receiver.try_recv().is_err());
         app.key(key(KeyCode::Char(':')), &data, &sender);
@@ -9351,7 +9370,7 @@ fn opened_episode_locators_restore_the_absolute_feed_index() {
             }))
         ));
         app.key(key(KeyCode::Esc), &data, &sender);
-        assert!(!app.showing_opened_feed);
+        assert!(!app.showing_opened_feed());
         for _ in receiver.try_iter() {}
     }
 }
@@ -9360,7 +9379,7 @@ fn opened_episode_locators_restore_the_absolute_feed_index() {
 fn locating_a_library_episode_returns_to_the_opened_feed_on_escape() {
     let (mut app, mut data) = podcast_action_view();
     let (sender, receiver) = command::channel(8);
-    app.showing_opened_feed = true;
+    app.opened_feed_view = super::state::OpenedFeedView::Showing;
     app.filter.query = "original filter".into();
     app.list.select(Some(2));
     app.mode = Mode::Command;
@@ -9371,7 +9390,7 @@ fn locating_a_library_episode_returns_to_the_opened_feed_on_escape() {
     };
     data.located_episode = Some((request, Ok(("library-feed".into(), 100))));
     app.reconcile(&data);
-    assert!(!app.showing_opened_feed);
+    assert!(!app.showing_opened_feed());
     assert_eq!(app.podcast_feed.as_deref(), Some("library-feed"));
     app.flush_search(&sender);
     let Command::PodcastRequest { action, request } = receiver.try_recv().unwrap() else {
@@ -9389,7 +9408,7 @@ fn locating_a_library_episode_returns_to_the_opened_feed_on_escape() {
     assert_eq!(app.list.selected(), Some(0));
     assert_ne!(app.message, crate::t!("jump_loading"));
     app.key(key(KeyCode::Esc), &data, &sender);
-    assert!(app.showing_opened_feed);
+    assert!(app.showing_opened_feed());
     assert_eq!(app.filter.query, "original filter");
     assert_eq!(app.list.selected(), Some(2));
     assert!(receiver.try_recv().is_err());

@@ -1,5 +1,8 @@
 //! Coalesced session writes never wait for SQLite on the media thread.
-use crate::{process::MediaLock, store::Store};
+use crate::{
+    process::MediaLock,
+    store::{Played, Store},
+};
 use anyhow::{Result, bail};
 use std::{
     collections::BTreeMap,
@@ -16,7 +19,7 @@ const LOCK_RETRY_BUDGET: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct Pending {
     preferences: BTreeMap<String, String>,
-    plays: Vec<(String, String)>,
+    plays: Vec<(Played, String)>,
     due: Option<Instant>,
     closing: Option<Instant>,
     cancelled: bool,
@@ -104,17 +107,12 @@ impl Writer {
         Ok(())
     }
 
-    pub fn played(&self, uuid: &str) -> Result<()> {
+    pub fn played(&self, play: Played) -> Result<()> {
         let mut pending = self.shared.pending();
         if pending.closing.is_some() || pending.cancelled || pending.finished {
             bail!(crate::t!("session_save_failed"));
         }
-        pending
-            .plays
-            .push((uuid.into(), chrono::Utc::now().to_rfc3339()));
-        if pending.plays.len() > 1000 {
-            pending.plays.remove(0);
-        }
+        pending.plays.push((play, crate::timestamp::now()));
         pending.due = Some(Instant::now());
         self.shared.ready.notify_one();
         Ok(())
@@ -168,7 +166,7 @@ impl Drop for Writer {
 }
 
 fn run(path: &std::path::Path, shared: &Shared, retry_budget: Duration) -> Result<()> {
-    let mut store = Store::open_writer(path)?;
+    let store = Store::open_writer(path)?;
     let mut retry_deadline = None;
     loop {
         let mut pending = shared.pending();
@@ -220,9 +218,6 @@ fn run(path: &std::path::Path, shared: &Shared, retry_budget: Duration) -> Resul
                 }
                 let mut retained = plays;
                 retained.append(&mut pending.plays);
-                if retained.len() > 1000 {
-                    retained.drain(..retained.len() - 1000);
-                }
                 pending.plays = retained;
                 pending.due = Some((Instant::now() + Duration::from_millis(50)).min(deadline));
             } else {
@@ -383,7 +378,7 @@ mod tests {
             }
             writer.poll().unwrap();
             assert!(writer.preference("pref_volume", "40").is_err());
-            assert!(writer.played("station").is_err());
+            assert!(writer.played(Played::Station("station".into())).is_err());
             assert!(writer.finish().is_err());
         }
     }
@@ -406,7 +401,7 @@ mod tests {
         let connection = rusqlite::Connection::open(path).unwrap();
         connection.execute_batch("BEGIN IMMEDIATE").unwrap();
         writer.preference("pref_volume", "50").unwrap();
-        writer.played(&uuid).unwrap();
+        writer.played(Played::Station(uuid.clone())).unwrap();
         // Reproduce the lock duration of a large first publication. The old
         // five-second budget permanently disabled persistence during this wait.
         thread::sleep(Duration::from_secs(8));
@@ -476,7 +471,7 @@ mod tests {
         let connection = rusqlite::Connection::open(path).unwrap();
         connection.execute_batch("BEGIN IMMEDIATE").unwrap();
         writer.preference("pref_volume", "50").unwrap();
-        writer.played(&uuid).unwrap();
+        writer.played(Played::Station(uuid.clone())).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Err(error) = writer.poll() {
@@ -497,7 +492,7 @@ mod tests {
         }
         writer.poll().unwrap(); // Report the terminal failure only once.
         assert!(writer.preference("pref_volume", "30").is_err());
-        assert!(writer.played(&uuid).is_err());
+        assert!(writer.played(Played::Station(uuid.clone())).is_err());
         assert!(writer.finish().is_err());
         connection.execute_batch("ROLLBACK").unwrap();
         // Releasing the lock after failure must not cause a late commit.
@@ -534,7 +529,7 @@ mod tests {
         for (index, value) in ["40", "60"].into_iter().enumerate() {
             connection.execute_batch("BEGIN IMMEDIATE").unwrap();
             writer.preference("pref_volume", "20").unwrap();
-            writer.played(&uuid).unwrap();
+            writer.played(Played::Station(uuid.clone())).unwrap();
             thread::sleep(Duration::from_millis(150));
             writer.preference("pref_volume", value).unwrap();
             writer.poll().unwrap();
@@ -579,14 +574,14 @@ mod tests {
         }
         // Consuming the original error must not make future updates succeed.
         assert!(writer.preference("pref_volume", "50").is_err());
-        assert!(writer.played("station").is_err());
+        assert!(writer.played(Played::Station("station".into())).is_err());
         assert!(writer.finish().is_err());
 
         Store::open(&dir.path().join("radio.db")).unwrap();
         let writer = Writer::start(dir.path().join("radio.db"), lock).unwrap();
         writer.close(Instant::now() + Duration::from_secs(1));
         assert!(writer.preference("pref_volume", "50").is_err());
-        assert!(writer.played("station").is_err());
+        assert!(writer.played(Played::Station("station".into())).is_err());
         writer.finish().unwrap();
     }
 }

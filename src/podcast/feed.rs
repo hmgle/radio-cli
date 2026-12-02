@@ -166,7 +166,7 @@ pub fn fetch(
             p.feed.etag = etag;
             p.feed.modified = modified;
         }
-        p.feed.refreshed_at = Some(chrono::Utc::now().to_rfc3339());
+        p.feed.refreshed_at = Some(crate::timestamp::now());
         return Ok(Some(p));
     }
     Err(error(crate::t!("podcast_limit")))
@@ -252,17 +252,25 @@ fn notes(value: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n\n")
 }
+// Feed producers use non-canonical clock fields. Keep their permissive
+// duration and chapter parsing independent of the interactive command grammar.
 fn duration(value: &str) -> Option<u64> {
-    super::parse_time(value.trim()).ok()
+    let mut seconds = 0f64;
+    for part in value.trim().split(':') {
+        seconds = seconds * 60. + part.parse::<f64>().ok()?;
+    }
+    (seconds.is_finite() && (0.0..=i64::MAX as f64 / 1000.).contains(&seconds))
+        .then_some((seconds * 1000.) as u64)
 }
 fn published(value: &str) -> Option<String> {
     let strict = |s: &str| {
-        chrono::DateTime::parse_from_rfc2822(s)
-            .or_else(|_| chrono::DateTime::parse_from_rfc3339(s))
+        jiff::fmt::rfc2822::parse(s)
+            .map(|date| date.timestamp())
+            .or_else(|_| s.parse::<jiff::Timestamp>())
             .ok()
     };
     if let Some(d) = strict(value) {
-        return Some(d.to_utc().to_rfc3339());
+        return Some(crate::timestamp::format(d));
     }
     let value = value.split_once(',').map_or(value, |(_, rest)| rest.trim());
     let mut parts: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
@@ -274,7 +282,7 @@ fn published(value: &str) -> Option<String> {
             z => z.into(),
         };
     }
-    strict(&parts.join(" ")).map(|d| d.to_utc().to_rfc3339())
+    strict(&parts.join(" ")).map(crate::timestamp::format)
 }
 
 struct Node {
@@ -430,8 +438,7 @@ pub(super) fn parse_reader(
                         ep.chapters_url = attr_url("url");
                     } else if name == "chapter"
                         && matches!(ns, ResolveResult::Bound(ns) if ns.as_ref() == "http://podlove.org/simple-chapters")
-                        && let Some(position_ms) =
-                            attrs.get("start").and_then(|v| super::parse_time(v).ok())
+                        && let Some(position_ms) = attrs.get("start").and_then(|v| duration(v))
                     {
                         ep.chapters.push(Chapter {
                             title: crate::clean_text(
@@ -574,9 +581,10 @@ fn finish(
                     e.published = published(text);
                 }
                 "updated" => {
-                    stack.last_mut().unwrap().updated = chrono::DateTime::parse_from_rfc3339(text)
+                    stack.last_mut().unwrap().updated = text
+                        .parse::<jiff::Timestamp>()
                         .ok()
-                        .map(|d| d.to_utc().to_rfc3339());
+                        .map(crate::timestamp::format);
                 }
                 "link" if !text.is_empty() => e.website = resolved(),
                 "duration" => e.duration_ms = duration(text),

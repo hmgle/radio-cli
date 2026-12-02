@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::Result;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -19,7 +19,7 @@ struct Completion {
     retry_at: Instant,
     reported: bool,
     removed: bool,
-    earlier: Vec<String>,
+    earlier: HashSet<String>,
 }
 
 pub(super) struct Finished {
@@ -33,7 +33,7 @@ pub(super) struct Completions {
     pending: VecDeque<Completion>,
     task: Option<Background<Candidate>>,
 }
-type Candidate = (Option<Episode>, u64, Vec<String>);
+type Candidate = (Option<Episode>, u64, HashSet<String>);
 
 impl Completions {
     pub fn push(&mut self, id: String, generation: u64, advance: bool) {
@@ -44,7 +44,7 @@ impl Completions {
             retry_at: Instant::now(),
             reported: false,
             removed: false,
-            earlier: vec![],
+            earlier: HashSet::new(),
         });
     }
 

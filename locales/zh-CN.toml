@@ -492,6 +492,7 @@ cli_play_target = "电台 UUID、音频流 URL、RSS/Atom 订阅源（按源内�
 podcast_page_no_audio = "小宇宙单集页面没有可播放的音频地址"
 podcast_invalid_range = "服务器返回了无效的下载区间"
 podcast_invalid_download = "下载不完整或不包含可读音频"
+podcast_download_restore = "无法恢复 {path}，文件已保存在 {held}。"
 podcast_file_exists = "下载目标文件已存在"
 podcast_invalid_speed = "播客倍速必须介于 0.5 与 3.0 之间"
 podcast_invalid_time = "播客位置无效"

@@ -294,29 +294,61 @@ pub fn valid_speed(rate: f64) -> Result<f64> {
     Ok(rate)
 }
 pub fn parse_time(value: &str) -> Result<u64> {
-    let mut seconds = 0f64;
-    for part in value.split(':') {
-        seconds = seconds * 60.
-            + part
-                .parse::<f64>()
-                .map_err(|_| error(crate::t!("podcast_invalid_time")))?;
+    fn millis(value: &str) -> Option<u64> {
+        let (clock, fraction) = value
+            .split_once('.')
+            .map_or((value, None), |(c, f)| (c, Some(f)));
+        let mut seconds = 0u64;
+        for (index, field) in clock.split(':').enumerate() {
+            if index >= 3 || field.is_empty() || !field.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let part = field.parse::<u64>().ok()?;
+            if index > 0 && part >= 60 {
+                return None;
+            }
+            seconds = seconds.checked_mul(60)?.checked_add(part)?;
+        }
+        let mut result = seconds.checked_mul(1000)?;
+        if let Some(fraction) = fraction {
+            if fraction.is_empty() || !fraction.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            for (digit, weight) in fraction.bytes().zip([100, 10, 1]) {
+                result = result.checked_add(u64::from(digit - b'0') * weight)?;
+            }
+        }
+        (result <= i64::MAX as u64).then_some(result)
     }
-    if !seconds.is_finite() || seconds < 0. || seconds > i64::MAX as f64 / 1000. {
-        return Err(error(crate::t!("podcast_invalid_time")));
-    }
-    Ok((seconds * 1000.) as u64)
+    millis(value).ok_or_else(|| error(crate::t!("podcast_invalid_time")))
 }
-fn page<T: Serialize>(items: &[T], p: crate::cli::Page) -> Value {
-    let limit = if p.all {
-        items.len()
-    } else {
-        usize::from(p.limit)
-    };
-    page_result(
-        &items.iter().skip(p.offset).take(limit).collect::<Vec<_>>(),
-        items.len(),
-        p,
-    )
+
+#[cfg(test)]
+mod time_tests {
+    #[test]
+    fn validates_user_clock_fields_before_combining_them() {
+        for (v, ms) in [
+            ("65", 65000),
+            ("01:02.3456", 62345),
+            ("2:03:04", 7384000),
+            ("9223372036854775.807", i64::MAX as u64),
+        ] {
+            assert_eq!(super::parse_time(v).unwrap(), ms);
+        }
+        for v in [
+            "1:-1",
+            "1:2:3:4",
+            "1:60",
+            "+2",
+            "1e3",
+            "1.5:20",
+            "1::20",
+            "NaN",
+            "9223372036854775.808",
+        ] {
+            assert!(super::parse_time(v).is_err(), "{v}");
+        }
+    }
 }
 pub(super) fn page_result<T: Serialize>(items: &[T], total: usize, p: crate::cli::Page) -> Value {
     json!({"items":items,"total":total,"offset":p.offset,"limit":if p.all {None}else{Some(p.limit)},"has_more":p.offset.saturating_add(items.len())<total})
@@ -387,7 +419,7 @@ pub(super) fn refresh_feeds(
                     let mut f = f;
                     f.error = Some(e.to_string());
                     f.failures = f.failures.saturating_add(1);
-                    f.refreshed_at = Some(chrono::Utc::now().to_rfc3339());
+                    f.refreshed_at = Some(crate::timestamp::now());
                     store.podcast_refresh_error(&f)?;
                     results
                         .push(json!({"id":f.id,"title":f.title,"ok":false,"error":e.to_string()}));
@@ -402,22 +434,39 @@ pub(super) fn episode_value(
     e: &Episode,
     is_file: impl FnOnce(&str) -> bool,
 ) -> Result<Value> {
-    let mut value = json!(e);
     let feed = store.podcast_feed(&e.feed_id)?;
-    value["author"] = json!(feed.author);
-    value["feed_title"] = json!(feed.title);
-    value["saved"] = json!(store.conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM podcast_saved WHERE episode_id=?1)",
+    let (saved, queued) = store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM podcast_saved WHERE episode_id=?1),
+                EXISTS(SELECT 1 FROM podcast_queue WHERE episode_id=?1)",
         [&e.id],
-        |r| r.get::<_, bool>(0)
-    )?);
-    value["queued"] = json!(store.conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM podcast_queue WHERE episode_id=?1)",
-        [&e.id],
-        |r| r.get::<_, bool>(0)
-    )?);
-    if let Some(d) = store.podcast_download(&e.id)? {
-        value["download_state"] = json!(if d.state == "complete"
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(episode_details(
+        e,
+        &feed.title,
+        &feed.author,
+        saved,
+        queued,
+        store.podcast_download(&e.id)?.as_ref(),
+        is_file,
+    ))
+}
+pub(super) fn episode_details(
+    e: &Episode,
+    feed_title: &str,
+    author: &str,
+    saved: bool,
+    queued: bool,
+    download: Option<&Download>,
+    is_file: impl FnOnce(&str) -> bool,
+) -> Value {
+    let mut value = json!(e);
+    value["author"] = json!(author);
+    value["feed_title"] = json!(feed_title);
+    value["saved"] = json!(saved);
+    value["queued"] = json!(queued);
+    if let Some(d) = download {
+        value["download_state"] = json!(if d.phase() == DownloadState::Complete
             && d.offline_path_if(e, is_file).is_none()
         {
             "stale"
@@ -425,8 +474,9 @@ pub(super) fn episode_value(
             &d.state
         });
     }
-    Ok(value)
+    value
 }
+
 pub fn manage(
     config: &Config,
     store: &Store,
@@ -492,17 +542,9 @@ pub(super) fn manage_with_files(
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             for id in &ids {
-                let e = store.podcast_episode(id)?;
-                let mut progress = e.progress();
-                progress.position_ms = if unplayed {
-                    0
-                } else {
-                    e.observed_duration_ms
-                        .or(e.duration_ms)
-                        .unwrap_or(e.position_ms)
-                };
-                progress.completed = !unplayed;
-                Store::write_podcast_progress(&tx, &e.id, &progress)?;
+                let mut e = store.podcast_episode(id)?;
+                e.mark(!unplayed);
+                Store::write_podcast_progress(&tx, &e.id, &e.progress())?;
             }
             tx.commit()?;
             json!({"marked":ids.len()})
@@ -566,22 +608,24 @@ pub(super) fn manage_with_files(
             }
             json!(store.podcast_subscribe(&p, &url)?)
         }
-        Action::List { page: p, query } => {
+        Action::List { page: p, query } => store.read_snapshot(|store| {
             let query = query.to_lowercase();
             let feeds: Vec<_> = store
                 .podcast_feeds()?
                 .into_iter()
                 .filter(|feed| feed.title.to_lowercase().contains(&query))
                 .collect();
+            let total = feeds.len();
+            let limit = if p.all { total } else { usize::from(p.limit) };
             let mut rows = Vec::new();
-            for feed in feeds {
+            for feed in feeds.into_iter().skip(p.offset).take(limit) {
                 let mut value = json!(feed);
                 value["unplayed_count"] = json!(store.podcast_unplayed_count(&feed.id)?);
                 value["sort"] = json!(store.podcast_settings(&feed.id)?.sort);
                 rows.push(value);
             }
-            page(&rows, p)
-        }
+            Ok(page_result(&rows, total, p))
+        })?,
         Action::Episodes { id, query, page: p } => {
             let (items, total) = store.podcast_episodes_page(&id, &query, &p)?;
             let items = items
@@ -598,17 +642,9 @@ pub(super) fn manage_with_files(
             json!({"id":id,"subscribed":false})
         }
         Action::Mark { id, state } => {
-            let e = store.podcast_episode(&id)?;
-            store.podcast_progress(
-                &e,
-                if state == "played" {
-                    e.observed_duration_ms.unwrap_or(e.position_ms)
-                } else {
-                    0
-                },
-                e.observed_duration_ms,
-                state == "played",
-            )?;
+            let mut e = store.podcast_episode(&id)?;
+            e.mark(state == "played");
+            store.podcast_save_progress(&id, &e.progress())?;
             json!(store.podcast_episode(&id)?)
         }
         Action::Subtitles {
@@ -629,7 +665,7 @@ pub(super) fn manage_with_files(
                     .directory
                     .clone()
                     .unwrap_or_else(|| config.data_dir.join("podcasts"));
-                json!({"downloads":rows.len(),"bytes":bytes,"completed":rows.iter().filter(|d| d.state=="complete").count(),"available_bytes":fs2::available_space(directory).ok()})
+                json!({"downloads":rows.len(),"bytes":bytes,"completed":rows.iter().filter(|d| d.phase() == DownloadState::Complete).count(),"available_bytes":fs2::available_space(directory).ok()})
             }
             DownloadAction::List => {
                 let mut rows = Vec::new();
@@ -654,31 +690,19 @@ pub(super) fn manage_with_files(
             | DownloadAction::Remove { ref id } => {
                 let d = store.podcast_download_transaction(id, |current| {
                     let mut d = current.ok_or_else(|| error(crate::t!("podcast_not_found")))?;
-                    let remove = matches!(action, DownloadAction::Remove { .. });
-                    if remove {
-                        if d.state == "downloading" {
-                            return Err(error(crate::t!("podcast_download_busy")));
-                        }
-                        let path = if d.path.is_empty() {
-                            download_path(config, id)
-                        } else {
-                            PathBuf::from(&d.path)
-                        };
-                        for path in [path.clone(), path.with_extension("part")] {
-                            if path.exists() {
-                                std::fs::remove_file(path)?;
-                            }
-                        }
-                        d.state = "removed".into();
-                        d.bytes = 0;
-                    } else {
-                        d.state = if matches!(action, DownloadAction::Pause { .. }) {
-                            "paused"
-                        } else {
-                            "cancelled"
-                        }
-                        .into();
+                    if matches!(action, DownloadAction::Remove { .. }) {
+                        super::download::remove(config, store, &mut d)?;
+                        return Ok(d);
                     }
+                    if d.phase() == DownloadState::Complete {
+                        return Ok(d);
+                    }
+                    d.set_phase(if matches!(action, DownloadAction::Pause { .. }) {
+                        DownloadState::Paused
+                    } else {
+                        DownloadState::Cancelled
+                    });
+                    d.retry_at = None;
                     d.generation = d.generation.saturating_add(1);
                     store.podcast_save_download(&d)?;
                     Ok(d)
@@ -703,7 +727,6 @@ pub(super) fn manage_with_files(
             json!(store.podcast_queue_update(action)?)
         }
         Action::Export { file, overwrite } => {
-            use std::io::Write;
             let feeds = store.podcast_feeds()?;
             let mut text = String::from(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><opml version=\"2.0\"><head><title>radio-cli</title></head><body>",
@@ -717,14 +740,9 @@ pub(super) fn manage_with_files(
                 ));
             }
             text.push_str("</body></opml>");
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true);
-            if overwrite {
-                options.create(true).truncate(true);
-            } else {
-                options.create_new(true);
-            }
-            options.open(file)?.write_all(text.as_bytes())?;
+            write_export(&file, overwrite, |f| {
+                std::io::Write::write_all(f, text.as_bytes())
+            })?;
             json!({"exported":feeds.len()})
         }
         Action::Import { file, dry_run } => {
@@ -800,6 +818,179 @@ pub(super) fn manage_with_files(
         }
     })
 }
+fn write_export(
+    path: &std::path::Path,
+    overwrite: bool,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut target = path.to_owned();
+    let mut builder = tempfile::Builder::new();
+    let mut existing = None;
+    if overwrite {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                target = path.canonicalize()?;
+                anyhow::ensure!(
+                    std::fs::metadata(&target)?.is_file(),
+                    "{}",
+                    crate::t!("podcast_file_exists")
+                );
+                existing = Some(std::fs::OpenOptions::new().write(true).open(&target)?);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if existing.is_none() {
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let directory = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let mut temp = builder.tempfile_in(directory)?;
+    let permissions = existing
+        .as_ref()
+        .map(|source| crate::files::prepare_replacement_permissions(source, temp.as_file()))
+        .transpose()?;
+    write(temp.as_file_mut())?;
+    if let Some(permissions) = permissions {
+        temp.as_file().set_permissions(permissions)?;
+    }
+    temp.as_file().sync_all()?;
+    if existing.is_some() {
+        temp.persist(target)?;
+    } else {
+        temp.persist_noclobber(target)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use std::{
+        io::Write,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overwrite_preserves_named_acl_entries_and_removes_inherited_grants() -> Result<()> {
+        use rustix::fs::{XattrFlags, getxattr, removexattr, setxattr};
+        use rustix::io::Errno;
+
+        // Linux POSIX ACL xattr version 2. Only the named user has group-class
+        // read permission; chmod(0640) alone gives that permission to the group.
+        let named_reader = |uid: u32| {
+            let mut bytes = 2u32.to_le_bytes().to_vec();
+            for (tag, permissions, id) in [
+                (1u16, 6u16, u32::MAX), // owner
+                (2, 4, uid),            // named user
+                (4, 0, u32::MAX),       // owning group
+                (16, 4, u32::MAX),      // mask
+                (32, 0, u32::MAX),      // other
+            ] {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(permissions.to_le_bytes());
+                bytes.extend(id.to_le_bytes());
+            }
+            bytes
+        };
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("feeds.opml");
+        std::fs::write(&target, b"old")?;
+        let access = c"system.posix_acl_access";
+        let original = named_reader(65534);
+        match setxattr(&target, access, &original, XattrFlags::empty()) {
+            Err(Errno::NOTSUP) => return Ok(()),
+            result => result?,
+        }
+        setxattr(
+            dir.path(),
+            c"system.posix_acl_default",
+            &named_reader(65533),
+            XattrFlags::empty(),
+        )?;
+        for extended in [true, false] {
+            if !extended {
+                removexattr(&target, access)?;
+            }
+            let mode = std::fs::metadata(&target)?.permissions().mode();
+            write_export(&target, true, |f| f.write_all(b"new"))?;
+            assert_eq!(std::fs::metadata(&target)?.permissions().mode(), mode);
+            let mut bytes = [0; 128];
+            let acl = getxattr(&target, access, &mut bytes[..]);
+            if extended {
+                assert_eq!(mode & 0o777, 0o640);
+                assert_eq!(&bytes[..acl?], original);
+            } else {
+                assert_eq!(acl, Err(Errno::NODATA));
+            }
+            assert_eq!(std::fs::read(&target)?, b"new");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn overwrite_preserves_darwin_access_entries() -> Result<()> {
+        use std::process::Command;
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("feeds.opml");
+        std::fs::write(&target, b"old")?;
+        anyhow::ensure!(
+            Command::new("/bin/chmod")
+                .args(["+a", "everyone allow read"])
+                .arg(&target)
+                .status()?
+                .success()
+        );
+        let entries = || -> Result<Vec<String>> {
+            let listing = Command::new("/bin/ls").arg("-le").arg(&target).output()?;
+            anyhow::ensure!(listing.status.success());
+            Ok(String::from_utf8(listing.stdout)?
+                .lines()
+                .skip(1)
+                .map(str::to_owned)
+                .collect())
+        };
+        let before = entries()?;
+        assert!(!before.is_empty());
+        write_export(&target, true, |f| f.write_all(b"new"))?;
+        assert_eq!(entries()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_export_preserves_the_old_file_and_its_symlink() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("old");
+        let link = dir.path().join("link");
+        std::fs::write(&file, b"old")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o4640))?;
+        symlink(&file, &link)?;
+        assert!(
+            write_export(&link, true, |f| {
+                f.write_all(b"incomplete")?;
+                Err(std::io::Error::other("disk full"))
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&link)?, b"old");
+        write_export(&link, true, |f| f.write_all(b"new"))?;
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&file)?, b"new");
+        assert_eq!(
+            std::fs::metadata(file)?.permissions().mode() & 0o7777,
+            0o4640
+        );
+        Ok(())
+    }
+}
 fn opml(data: &[u8]) -> Result<Vec<String>> {
     use quick_xml::{Reader, events::Event};
     if data.len() > 10 * 1024 * 1024 {
@@ -809,14 +1000,13 @@ fn opml(data: &[u8]) -> Result<Vec<String>> {
     let mut depth = 0;
     let mut root = false;
     let mut urls = vec![];
+    let mut seen = std::collections::HashSet::new();
     loop {
-        match reader
+        let event = reader
             .read_event()
-            .map_err(|_| error(crate::t!("podcast_invalid_feed")))?
-        {
+            .map_err(|_| error(crate::t!("podcast_invalid_feed")))?;
+        match &event {
             Event::Start(e) | Event::Empty(e) => {
-                let empty =
-                    data.get(reader.buffer_position().saturating_sub(2) as usize) == Some(&b'/');
                 if depth == 0 && (root || e.local_name().as_ref() != "opml") {
                     return Err(error(crate::t!("podcast_invalid_feed")));
                 }
@@ -829,13 +1019,13 @@ fn opml(data: &[u8]) -> Result<Vec<String>> {
                                 .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                                 .map_err(|_| error(crate::t!("podcast_invalid_feed")))?;
                             let u = super::feed::url(&value, None)?.to_string();
-                            if !urls.contains(&u) {
+                            if seen.insert(u.clone()) {
                                 urls.push(u);
                             }
                         }
                     }
                 }
-                if !empty {
+                if matches!(event, Event::Start(_)) {
                     depth += 1;
                 }
                 if depth > 64 || urls.len() > 10000 {

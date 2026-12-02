@@ -169,12 +169,16 @@ Transient failures retry automatically up to three times. After retries are
 exhausted, use `radio podcast downloads resume EPISODE_ID` to try again. Paused
 and cancelled tasks also need an explicit resume. Interrupted transfers resume
 when the resource validator and Range response are valid, and restart otherwise.
-Completed files are checked with ffprobe and published from a `.part` file.
+Partial transfers are kept in a private directory. After ffprobe verifies the
+audio, the published file retains the permissions set by the process umask.
 Downloaded media is preferred when its enclosure URL, declared size and
 duration match the current episode. Missing or outdated downloads fall back to
 the public enclosure. Downloads from older versions without a media fingerprint
 also need downloading again before local playback. An explicit download replaces
-an outdated file and restarts an outdated partial transfer. At least 200 MiB free
+an outdated file whose ownership can be verified. If the path belongs to an
+unverified file, the new audio is saved alongside it. Removal also preserves
+unverified audio. Public `<episode>.part` files from older versions are left
+in place and resume starts a fresh transfer. At least 200 MiB free
 space is reserved. Optional per-podcast cleanup runs separately from refreshing
 or unsubscribing; it is disabled by default.
 
@@ -274,7 +278,8 @@ Import validates the complete OPML before fetching each source and reports each
 result. Existing subscriptions are deduplicated. Partial failures do not remove
 successful subscriptions. Cancellation stops subsequent commits and keeps
 subscriptions already imported. Export contains active subscriptions only, without
-progress or downloads. Existing export files require `--overwrite`.
+progress or downloads. Use `--overwrite` to replace an existing file atomically
+and preserve its access permissions.
 
 Optional TOML settings:
 

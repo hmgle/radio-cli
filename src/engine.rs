@@ -129,22 +129,18 @@ impl Session {
             if let Some(id) = key.strip_prefix("podcast_progress:") {
                 self.store
                     .podcast_save_progress(id, &serde_json::from_str(value)?)
-            } else if let Some(id) = key.strip_prefix("podcast_played:") {
-                self.store.podcast_played(id)
             } else {
                 self.store.set_meta(key, value)
             }
         }
     }
 
-    fn remember_play(&self, uuid: &str) -> Result<()> {
+    fn remember_play(&self, play: crate::store::Played) -> Result<()> {
         if let Some(writer) = &self.persistence {
-            writer.played(uuid)?;
-            writer.preference("pref_last_media", "station")
+            writer.played(play)
         } else {
-            self.store.played(uuid)?;
-            self.store.set_meta("pref_last_media", "station")?;
-            self.store.set_meta("pref_last_station", uuid)
+            self.store
+                .save_session(&Default::default(), &[(play, crate::timestamp::now())])
         }
     }
 }
@@ -324,15 +320,12 @@ impl Engine {
                 playback_failed: false,
             },
             playback: PlaybackController {
-                sleep_deadline: None,
-                sleep_end: false,
+                sleep: playback::SleepTimer::Off,
                 show_settings: Default::default(),
                 episode: None,
                 progress: Default::default(),
-                seek_request: None,
+                seek: playback::EpisodeSeek::Idle,
                 loaded: false,
-                resume_pending: false,
-                resume_blocked: false,
                 last_save: Instant::now(),
                 queue_mode: false,
                 auto_next: false,
@@ -538,7 +531,7 @@ impl Engine {
                 } else {
                     self.play_episode(&id, false, None)?;
                     self.playback.episode.as_mut().unwrap().position_ms = target;
-                    self.playback.resume_pending = target > 0;
+                    self.playback.seek = playback::EpisodeSeek::from_position(target);
                     Ok(())
                 }
             }
@@ -609,14 +602,7 @@ impl Engine {
                 }
                 let mut rows = Vec::new();
                 for e in &mut episodes {
-                    e.completed = !unplayed;
-                    e.position_ms = if unplayed {
-                        0
-                    } else {
-                        e.observed_duration_ms
-                            .or(e.duration_ms)
-                            .unwrap_or(e.position_ms)
-                    };
+                    e.mark(!unplayed);
                     self.playback.progress.insert(e.id.clone(), e.clone());
                     if self.status().episode.as_ref().is_some_and(|p| p.id == e.id) {
                         self.session.status.episode = Some(e.clone());
@@ -652,12 +638,7 @@ impl Engine {
                     self.stop_playback()?;
                     self.playback.episode = None;
                 }
-                e.completed = state == "played";
-                e.position_ms = if e.completed {
-                    e.observed_duration_ms.unwrap_or(e.position_ms)
-                } else {
-                    0
-                };
+                e.mark(state == "played");
                 self.playback.progress.insert(id.clone(), e.clone());
                 if self
                     .session
@@ -784,8 +765,7 @@ impl Engine {
             .sleep_tick(&mut self.session, Instant::now())?;
         self.poll_background()?;
         self.playback.tick(&mut self.session, &mut self.recording)?;
-        self.recording
-            .recording_tick(&mut self.session, &mut self.playback)?;
+        self.recording.recording_tick(&mut self.session)?;
         self.subtitle_tick();
         self.artwork_tick();
         Ok(())
@@ -861,9 +841,9 @@ impl Engine {
                 self.session.status.recording_state,
                 RecordingState::Probing | RecordingState::Recording | RecordingState::Finalizing
             )
+            && !self.recording.busy()
             && self.playback.source_kind != playback::SourceKind::Local
             && self.playback.retiring.is_empty()
-            && self.recording.retiring_probes.is_empty()
             && !self.session.status.title.is_empty())
         .then_some(self.session.status.station.as_ref())
         .flatten()
@@ -882,7 +862,7 @@ impl Engine {
     }
 
     pub fn pause(&mut self) -> Result<()> {
-        self.playback.pause(&mut self.session, &mut self.recording)
+        self.playback.pause(&mut self.session)
     }
     pub fn mute(&mut self) -> Result<()> {
         self.playback
@@ -893,8 +873,7 @@ impl Engine {
     }
 
     pub fn volume(&mut self, delta: i32) -> Result<()> {
-        self.playback
-            .volume(&mut self.session, &mut self.recording, delta)
+        self.playback.volume(&mut self.session, delta)
     }
 
     pub fn stop_playback(&mut self) -> Result<()> {
@@ -905,11 +884,9 @@ impl Engine {
     pub fn toggle_recording(&mut self) -> Result<()> {
         let result = self
             .recording
-            .toggle_recording(&mut self.session, &mut self.playback);
+            .toggle_recording(&mut self.session, &self.playback);
         if let Err(error) = &result
-            && self.recording.recorder.is_none()
-            && self.recording.recording_probe.is_none()
-            && self.recording.finalizing.is_none()
+            && !self.recording.busy()
         {
             self.session.status.recording_state = RecordingState::Failed {
                 reason: format!("{error:#}"),
@@ -925,11 +902,9 @@ impl Engine {
     ) -> Result<()> {
         let result =
             self.recording
-                .record_current(&mut self.session, &mut self.playback, duration, dir);
+                .record_current(&mut self.session, &self.playback, duration, dir);
         if let Err(error) = &result
-            && self.recording.recorder.is_none()
-            && self.recording.recording_probe.is_none()
-            && self.recording.finalizing.is_none()
+            && !self.recording.busy()
         {
             self.session.status.recording_state = RecordingState::Failed {
                 reason: format!("{error:#}"),
@@ -944,17 +919,11 @@ impl Engine {
         duration: Option<Duration>,
         dir: Option<&std::path::Path>,
     ) -> Result<()> {
-        let result = self.recording.standalone_record(
-            &mut self.session,
-            &mut self.playback,
-            uuid,
-            duration,
-            dir,
-        );
+        let result = self
+            .recording
+            .standalone_record(&mut self.session, uuid, duration, dir);
         if let Err(error) = &result
-            && self.recording.recorder.is_none()
-            && self.recording.recording_probe.is_none()
-            && self.recording.finalizing.is_none()
+            && !self.recording.busy()
         {
             self.session.status.recording_state = RecordingState::Failed {
                 reason: format!("{error:#}"),
@@ -964,8 +933,7 @@ impl Engine {
     }
 
     pub fn stop_recording(&mut self, reason: Option<&str>) -> Result<()> {
-        self.recording
-            .stop_recording(&mut self.session, &mut self.playback, reason)
+        self.recording.stop_recording(&mut self.session, reason)
     }
 
     pub(crate) fn enable_background_media(&mut self) -> Result<()> {
@@ -1102,7 +1070,7 @@ impl Engine {
         self.playback
             .poll_background(&mut self.session, &mut self.recording)?;
         self.recording
-            .record_poll_background(&mut self.session, &mut self.playback)
+            .record_poll_background(&mut self.session, self.playback.generation)
     }
 }
 
@@ -1588,6 +1556,8 @@ mod tests {
         {
             let dir = tempfile::tempdir().unwrap();
             let mut config = crate::test_support::config(dir.path());
+            // A scheduled feed refresh can hold the session lock across restart.
+            config.settings.podcasts.refresh_hours = 0;
             let mpv = crate::test_support::fake_mpv(dir.path());
             config.settings.mpv = mpv.to_string_lossy().into_owned();
             let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
@@ -1797,6 +1767,10 @@ mod tests {
     #[test]
     fn download_removal_checks_the_active_input_instead_of_the_saved_episode() {
         use crate::podcast::{self, Action, Episode, Feed, Preview};
+        let audio = crate::test_support::fixture("libmp3lame", "mp3");
+        let server = crate::test_support::Server::new(move |_, stream| {
+            crate::test_support::response(stream, 200, "audio/mpeg", &audio);
+        });
         for streaming in [false, true] {
             for background in [false, true] {
                 let dir = tempfile::tempdir().unwrap();
@@ -1815,31 +1789,21 @@ mod tests {
                     },
                     episodes: vec![Episode {
                         guid: Some("episode".into()),
-                        url: "https://example.test/audio".into(),
+                        url: format!("{}/audio", server.url),
                         ..Default::default()
                     }],
                 };
                 let feed = engine.store().podcast_subscribe(&p, &p.feed.url).unwrap();
                 let episode = engine.store().podcast_episodes(&feed.id).unwrap().remove(0);
                 let path = podcast::download_path(engine.config(), &episode.id);
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(&path, b"fixture").unwrap();
-                let download = podcast::Download {
-                    episode_id: episode.id.clone(),
-                    url: episode.url.clone(),
-                    media: Some(episode.media()),
-                    state: "complete".into(),
-                    path: path.to_string_lossy().into_owned(),
-                    bytes: 7,
-                    ..Default::default()
-                };
+                let stop = Arc::default();
                 // An online player must not reserve a download completed later.
                 if !streaming {
-                    engine.store().podcast_save_download(&download).unwrap();
+                    podcast::download(engine.config(), &episode.id, &stop).unwrap();
                 }
                 engine.play_episode(&episode.id, false, None).unwrap();
                 if streaming {
-                    engine.store().podcast_save_download(&download).unwrap();
+                    podcast::download(engine.config(), &episode.id, &stop).unwrap();
                 }
                 assert!(engine.playback_active());
                 let remove = Action::Downloads {
@@ -1948,7 +1912,10 @@ mod tests {
             engine.volume(-1).unwrap();
         }
         engine.save_preference("pref_source", "favorites").unwrap();
-        engine.session.remember_play(&station.stationuuid).unwrap();
+        engine
+            .session
+            .remember_play(crate::store::Played::Station(station.stationuuid.clone()))
+            .unwrap();
         engine.stop_playback().unwrap();
         engine.tick().unwrap();
         assert!(started.elapsed() < Duration::from_millis(250));
@@ -2016,6 +1983,41 @@ mod tests {
         }
         assert!(engine.shutdown().is_err());
         assert!(engine.session.persistence.is_none());
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn retiring_recording_probe_blocks_every_start_without_changing_display_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine =
+            Engine::new(crate::test_support::config(dir.path()), Arc::default()).unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        engine.recording.retiring_probes.push(
+            Background::start("test-retiring", move |_| {
+                wait.recv().unwrap();
+                Ok(serde_json::Value::Null)
+            })
+            .unwrap(),
+        );
+        for result in [
+            engine.record_current(None, None),
+            engine.standalone_record("absent", None, None),
+            engine.toggle_recording(),
+        ] {
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast_ref::<DomainError>()
+                    .unwrap()
+                    .code,
+                ErrorCode::RecordingBusy
+            );
+            assert!(matches!(
+                engine.status().recording_state,
+                RecordingState::Idle
+            ));
+        }
+        done.send(()).unwrap();
         engine.shutdown().unwrap();
     }
 

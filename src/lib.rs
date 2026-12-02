@@ -77,3 +77,6 @@ extern crate self as radio_cli;
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod test_support;
+
+mod files;
+mod timestamp;

@@ -50,6 +50,7 @@ impl Drop for BrowseTask {
 
 pub struct Runtime {
     action: Option<Background<Value>>,
+    retiring_action: Option<Background<Value>>,
     browse: Option<BrowseTask>,
     file_probe: Arc<BrowseFileProbe>,
     events: std::collections::VecDeque<Result<Value>>,
@@ -72,6 +73,7 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             action: None,
+            retiring_action: None,
             browse: None,
             file_probe: Arc::default(),
             events: Default::default(),
@@ -220,7 +222,8 @@ impl Runtime {
         if action.is_query() {
             return self.browse(config, action, lock, None);
         }
-        if self.action.is_some() {
+        self.reap_cancelled_action();
+        if self.action.is_some() || self.retiring_action.is_some() {
             return Err(error(crate::t!("podcast_busy")));
         }
         let config = config.clone();
@@ -232,8 +235,8 @@ impl Runtime {
                 action: DownloadAction::Resume { id },
             } = action
             {
-                Self::enqueue(&store, &id)?;
-                return Ok(serde_json::json!({"id":id,"state":"queued"}));
+                let download = Self::enqueue(&store, &id)?;
+                return Ok(serde_json::json!({"id":id,"state":download.state}));
             }
             manage(&config, &store, action, &stop)
         })?);
@@ -338,12 +341,26 @@ impl Runtime {
     pub(crate) fn cancel(&mut self) -> bool {
         let browse = self.browse.is_some();
         self.cancel_browse();
-        let action = self.action.take().is_some();
+        let action = self.action.is_some();
+        if let Some(job) = self.action.take() {
+            job.cancel();
+            self.retiring_action = Some(job);
+        }
         let subtitles = self.subtitle_job.is_some();
         self.cancel_subtitles();
         action || browse || subtitles
     }
+    fn reap_cancelled_action(&mut self) {
+        if self
+            .retiring_action
+            .as_ref()
+            .is_some_and(|job| job.poll().is_some())
+        {
+            self.retiring_action = None;
+        }
+    }
     pub(crate) fn tick(&mut self, config: &Config, lock: Arc<MediaLock>) -> Result<()> {
+        self.reap_cancelled_action();
         self.retiring_subtitles
             .retain(|(_, job)| job.poll().is_none());
         self.downloads.retain(|_, task| task.poll().is_none());
@@ -381,9 +398,9 @@ impl Runtime {
                         .filter(|f| {
                             f.refreshed_at
                                 .as_deref()
-                                .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                                .and_then(|v| v.parse::<jiff::Timestamp>().ok())
                                 .is_none_or(|at| {
-                                    (chrono::Utc::now() - at.to_utc()).num_seconds()
+                                    (jiff::Timestamp::now() - at).as_secs()
                                         >= if f.error.is_some() {
                                             300i64
                                                 .saturating_mul(1i64 << f.failures.min(8))
@@ -395,15 +412,7 @@ impl Runtime {
                         })
                         .collect()
                 };
-                let mut downloads = store.podcast_downloads()?;
-                for d in &mut downloads {
-                    if d.state == "complete" {
-                        let e = store.podcast_episode(&d.episode_id)?;
-                        d.cleanup_eligible =
-                            e.completed && store.podcast_settings(&e.feed_id)?.auto_cleanup;
-                    }
-                }
-                Ok((downloads, due))
+                Ok((store.scheduled_downloads()?, due))
             })?);
         }
         let Some(result) = self.scan_task.as_ref().and_then(|t| t.poll()) else {
@@ -428,32 +437,13 @@ impl Runtime {
                 self.cleanup = Some(Background::start("radio-podcast-cleanup", move |stop| {
                     let _lock = lock;
                     let store = Store::open(&config.data_dir.join("radio.db"))?;
-                    let queued = store.podcast_queue()?;
                     let mut removed = 0;
                     for id in candidates {
                         if stop.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
                         }
-                        let e = store.podcast_episode(&id)?;
-                        if e.completed
-                            && store.podcast_settings(&e.feed_id)?.auto_cleanup
-                            && !queued.iter().any(|q| q.id == id)
-                        {
-                            let expected = super::download_path(&config, &id);
-                            if store
-                                .podcast_download(&id)?
-                                .is_some_and(|d| std::path::Path::new(&d.path) == expected)
-                            {
-                                manage(
-                                    &config,
-                                    &store,
-                                    Action::Downloads {
-                                        action: DownloadAction::Remove { id },
-                                    },
-                                    &stop,
-                                )?;
-                                removed += 1;
-                            }
+                        if super::download::cleanup(&config, &store, &id)? {
+                            removed += 1;
                         }
                     }
                     Ok(serde_json::json!({"cleaned":removed}))
@@ -464,11 +454,14 @@ impl Runtime {
             if self.downloads.len() >= 2 {
                 break;
             }
-            if matches!(d.state.as_str(), "queued" | "downloading")
-                && d.retry_at
-                    .as_deref()
-                    .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-                    .is_none_or(|at| at <= chrono::Utc::now())
+            if matches!(
+                d.phase(),
+                DownloadState::Queued | DownloadState::Downloading
+            ) && d
+                .retry_at
+                .as_deref()
+                .and_then(|v| v.parse::<jiff::Timestamp>().ok())
+                .is_none_or(|at| at <= jiff::Timestamp::now())
                 && !self.downloads.contains_key(&d.episode_id)
                 && !self
                     .retiring_subtitles
@@ -503,7 +496,7 @@ impl Runtime {
         }
         Ok(())
     }
-    pub(crate) fn enqueue(store: &Store, id: &str) -> Result<()> {
+    pub(crate) fn enqueue(store: &Store, id: &str) -> Result<Download> {
         store.podcast_download_transaction(id, |current| {
             let episode = store.podcast_episode(id)?;
             let mut d = current.unwrap_or_else(|| Download {
@@ -512,14 +505,14 @@ impl Runtime {
             });
             if d.offline_path(&episode).is_none() {
                 d.generation = d.generation.saturating_add(1);
-                d.state = "queued".into();
+                d.set_phase(DownloadState::Queued);
                 d.error = None;
                 d.retries = 0;
                 d.retry_at = None;
-                d.enqueued_at = Some(chrono::Utc::now().to_rfc3339());
+                d.enqueued_at = Some(crate::timestamp::now());
                 store.podcast_save_download(&d)?;
             }
-            Ok(())
+            Ok(d)
         })
     }
 }
@@ -527,6 +520,38 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_mutation_owns_its_slot_until_the_worker_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let lock = Arc::new(MediaLock::acquire(dir.path()).unwrap());
+        let (finish, wait) = std::sync::mpsc::channel();
+        let mut runtime = Runtime {
+            action: Some(
+                Background::start("test-mutation", move |stop| {
+                    wait.recv().unwrap();
+                    assert!(stop.load(Ordering::Relaxed));
+                    Ok(serde_json::Value::Null)
+                })
+                .unwrap(),
+            ),
+            ..Runtime::default()
+        };
+        assert!(runtime.cancel());
+        let mutation = || Action::Queue {
+            action: QueueAction::Clear,
+        };
+        assert!(runtime.action(&config, mutation(), lock.clone()).is_err());
+        assert!(!runtime.tasks().1);
+        finish.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime.action(&config, mutation(), lock.clone()).is_err() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(runtime.retiring_action.is_none());
+    }
 
     #[test]
     fn cancelling_browse_releases_an_active_sqlite_scan() {
@@ -1018,9 +1043,10 @@ mod tests {
             assert_eq!(store.podcast_download(&episode.id).unwrap(), Some(current));
             assert!(!download_path(&config, &episode.id).exists());
             assert!(
-                !download_path(&config, &episode.id)
-                    .with_extension("part")
-                    .exists()
+                store
+                    .meta(&format!("podcast_download_stage:{}", episode.id))
+                    .unwrap()
+                    .is_none()
             );
         }
     }
@@ -1125,6 +1151,11 @@ mod cleanup_tests {
         for (i, episode) in episodes.iter().enumerate() {
             let path = if i == 3 {
                 dir.path().join("external.mp3")
+            } else if i == 0 {
+                let original = download_path(&config, &episode.id);
+                std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+                std::fs::write(&original, b"legacy audio").unwrap();
+                original.with_extension(format!("{}.audio", uuid::Uuid::new_v4()))
             } else {
                 download_path(&config, &episode.id)
             };
@@ -1144,6 +1175,35 @@ mod cleanup_tests {
                 .unwrap();
             paths.push(path);
         }
+        // Legacy downloads have no recorded inode. Keep their audio and index
+        // until the user explicitly removes the index or moves the file.
+        assert!(!super::super::download::cleanup(&config, &store, &episodes[0].id).unwrap());
+        assert_eq!(
+            store
+                .podcast_download(&episodes[0].id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "complete"
+        );
+        assert!(paths[0].is_file());
+        for (episode, path) in episodes.iter().zip(&paths) {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            store
+                .set_meta(
+                    &format!("podcast_download_inode:{}", episode.id),
+                    &super::super::download_ownership::stamp(&file).unwrap(),
+                )
+                .unwrap();
+        }
+        // A pause can commit after the scheduler selected its candidates.
+        let mut paused = store.podcast_download(&episodes[1].id).unwrap().unwrap();
+        paused.state = "paused".into();
+        store.podcast_save_download(&paused).unwrap();
+        assert!(!super::super::download::cleanup(&config, &store, &paused.episode_id).unwrap());
+        assert!(paths[1].is_file());
+        paused.state = "complete".into();
+        store.podcast_save_download(&paused).unwrap();
         store.podcast_queue_set(&[episodes[1].id.clone()]).unwrap();
         let lock = Arc::new(MediaLock::acquire(&config.runtime_dir).unwrap());
         let mut runtime = Runtime::default();
@@ -1164,6 +1224,10 @@ mod cleanup_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!paths[0].exists());
+        assert_eq!(
+            std::fs::read(download_path(&config, &episodes[0].id)).unwrap(),
+            b"legacy audio"
+        );
         for path in &paths[1..] {
             assert!(path.is_file(), "{}", path.display());
         }
