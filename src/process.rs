@@ -132,27 +132,107 @@ pub fn wait_until(child: &mut Child, timeout: Duration, stop: &AtomicBool) -> Re
 }
 
 pub fn output(command: &mut Command, timeout: Duration, stop: &Arc<AtomicBool>) -> Result<Vec<u8>> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::{net::UnixStream, process::CommandExt};
+
+    // Separate read endpoints let us drain output without ever waiting for
+    // EOF from an orphaned descendant that inherited a write endpoint.
+    let (mut stdout, out) = UnixStream::pair()?;
+    let (mut stderr, err) = UnixStream::pair()?;
+    stdout.set_nonblocking(true)?;
+    stderr.set_nonblocking(true)?;
     command
+        .process_group(0)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // Move the configured command to the persistent spawning thread.
+        .stdout(Stdio::from(OwnedFd::from(out)))
+        .stderr(Stdio::from(OwnedFd::from(err)));
     let configured = std::mem::replace(command, Command::new("unused"));
     let program = configured.get_program().to_string_lossy().into_owned();
     let mut child = spawn_owned(configured)
         .context(DomainError::new(ErrorCode::MissingDependency).with("program", program))?;
-    let stdout = drain(child.stdout.take().unwrap(), 256 * 1024);
-    let stderr = drain(child.stderr.take().unwrap(), 16 * 1024);
-    let status = wait_until(&mut child, timeout, stop);
-    let data = stdout.join().unwrap_or_default();
-    let error = stderr.join().unwrap_or_default();
-    if !status?.success() {
+    let deadline = Instant::now() + timeout;
+    let mut data = Vec::new();
+    let mut error = Vec::new();
+    let result = (|| -> Result<ExitStatus> {
+        loop {
+            let (out_eof, out_read) = read_available(&mut stdout, &mut data, 256 * 1024)?;
+            let (err_eof, err_read) = read_available(&mut stderr, &mut error, 16 * 1024)?;
+            if out_eof
+                && err_eof
+                && let Some(status) = child.try_wait()?
+            {
+                return Ok(status);
+            }
+            if stop.load(Ordering::Relaxed) {
+                bail!(DomainError::new(ErrorCode::Cancelled));
+            }
+            if Instant::now() >= deadline {
+                bail!(DomainError::new(ErrorCode::ProcessTimeout));
+            }
+            if !out_read && !err_read {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    })();
+    if result.is_err() {
+        // We have not reaped the group leader, so its ID cannot be reused.
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        let _ = child.wait();
+    }
+    let status = result?;
+    if !status.success() {
         bail!(DomainError::new(ErrorCode::ProcessFailed).with(
             "reason",
             crate::clean_text(&String::from_utf8_lossy(&error))
         ));
     }
     Ok(data)
+}
+
+fn read_available(
+    reader: &mut impl Read,
+    result: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<(bool, bool)> {
+    let mut buf = [0; 8192];
+    match reader.read(&mut buf) {
+        Ok(0) => Ok((true, false)),
+        Ok(n) => {
+            result.extend_from_slice(&buf[..n.min(cap.saturating_sub(result.len()))]);
+            Ok((false, true))
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok((false, false))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Desktop applications launched by the opener may outlive the radio process.
+pub(crate) fn open_directory(
+    mut command: Command,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<()> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = spawn_owned(command)
+        .context(DomainError::new(ErrorCode::MissingDependency).with("program", program))?;
+    let status = wait_until(&mut child, timeout, stop)?;
+    if !status.success() {
+        bail!(DomainError::new(ErrorCode::ProcessFailed).with("reason", status.to_string()));
+    }
+    Ok(())
 }
 
 /// A cancellable task whose blocking I/O never holds up the media owner.
@@ -197,6 +277,25 @@ impl<T> Drop for Background<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_output_is_bounded_for_probes_and_detached_for_openers() {
+        let stop = Arc::default();
+        let timeout = Duration::from_millis(150);
+        let command = || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 2 & exit 0"]);
+            cmd
+        };
+        let start = Instant::now();
+        let err = output(&mut command(), timeout, &stop).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<DomainError>().unwrap().code,
+            ErrorCode::ProcessTimeout
+        );
+        open_directory(command(), timeout, &stop).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
 
     #[test]
     fn stopping_a_running_child_reports_cancellation() {

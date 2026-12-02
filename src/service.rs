@@ -142,12 +142,9 @@ pub fn open_recordings(
     } else {
         "xdg-open"
     };
-    crate::process::output(
-        std::process::Command::new(opener).arg(dir),
-        std::time::Duration::from_secs(5),
-        stop,
-    )?;
-    Ok(())
+    let mut command = std::process::Command::new(opener);
+    command.arg(dir);
+    crate::process::open_directory(command, std::time::Duration::from_secs(5), stop)
 }
 
 /// Delete files first and the index last. Missing files make retries idempotent;
