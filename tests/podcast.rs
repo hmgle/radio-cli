@@ -812,7 +812,11 @@ fn download_restarts_stale_partial_media_even_when_the_url_is_unchanged() {
         download.media,
         Some(store.podcast_episode(&episode.id).unwrap().media())
     );
-    assert_eq!(std::fs::read(path).unwrap(), expected);
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+    assert_eq!(
+        std::fs::read(path.with_extension("part")).unwrap(),
+        expected[..expected.len() / 2]
+    );
 }
 
 #[test]
@@ -908,7 +912,7 @@ fn pausing_a_download_during_verification_prevents_publication() {
         assert!(task.join().unwrap().is_err());
     });
     assert!(!target.exists());
-    assert!(target.with_extension("part").is_file());
+    assert!(staged_path(&config, &store, &episode).is_file());
     assert_eq!(
         store.podcast_download(&episode.id).unwrap().unwrap().state,
         "paused"
@@ -927,9 +931,12 @@ fn removing_a_download_that_failed_before_verification_keeps_an_existing_file() 
     let path = podcast::download_path(&config, &episode.id);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, b"existing audio").unwrap();
+    let foreign_part = path.with_extension("part");
+    std::fs::write(&foreign_part, b"unrelated partial").unwrap();
     let stop = Arc::default();
     let error = podcast::download(&config, &episode.id, &stop).unwrap_err();
     assert!(error.to_string().contains("404"), "{error}");
+    assert_eq!(std::fs::read(&foreign_part).unwrap(), b"unrelated partial");
     for _ in 0..2 {
         let result = podcast::manage(
             &config,
@@ -944,6 +951,7 @@ fn removing_a_download_that_failed_before_verification_keeps_an_existing_file() 
         .unwrap();
         assert_eq!(result["state"], "removed");
         assert_eq!(std::fs::read(&path).unwrap(), b"existing audio");
+        assert_eq!(std::fs::read(&foreign_part).unwrap(), b"unrelated partial");
     }
 }
 
@@ -1274,6 +1282,67 @@ fn m4a_resume_seek_pause_and_queue_completion_use_episode_progress() {
     engine.shutdown().unwrap();
 }
 
+// A short HTTP body leaves actual app-created staging data with validators,
+// so these tests exercise a retry across connections without assuming its name.
+fn seed_partial_download(
+    config: &radio_cli::config::Config,
+    store: &Store,
+    episode: &Episode,
+    data: &[u8],
+    etag: &str,
+) -> std::path::PathBuf {
+    let body = data.to_vec();
+    let tag = etag.to_owned();
+    let short = support::Server::new(move |_, stream| {
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nETag: {tag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len() + 1
+        )
+        .unwrap();
+        stream.write_all(&body).unwrap();
+    });
+    let mut endpoint = episode.clone();
+    endpoint.url = short.url.clone();
+    let conn = rusqlite::Connection::open(config.data_dir.join("radio.db")).unwrap();
+    let set_episode = |e: &Episode| {
+        conn.execute(
+            "UPDATE podcast_episodes SET json=?2 WHERE id=?1",
+            rusqlite::params![e.id, serde_json::to_string(e).unwrap()],
+        )
+        .unwrap();
+    };
+    set_episode(&endpoint);
+    assert!(podcast::download(config, &episode.id, &Arc::default()).is_err());
+    set_episode(episode);
+    let mut d = store.podcast_download(&episode.id).unwrap().unwrap();
+    assert_eq!(d.etag.as_deref(), Some(etag));
+    d.url = episode.url.clone();
+    d.media = Some(episode.media());
+    d.state = "paused".into();
+    d.bytes = data.len() as u64;
+    store.podcast_save_download(&d).unwrap();
+    staged_path(config, store, episode)
+}
+
+fn staged_path(
+    config: &radio_cli::config::Config,
+    store: &Store,
+    episode: &Episode,
+) -> std::path::PathBuf {
+    let value = store
+        .meta(&format!("podcast_download_stage:{}", episode.id))
+        .unwrap()
+        .unwrap();
+    let record: serde_json::Value = serde_json::from_str(&value).unwrap();
+    podcast::download_path(config, &episode.id)
+        .with_file_name(format!(
+            ".radio-download-{}",
+            record["token"].as_str().unwrap()
+        ))
+        .join("audio.part")
+}
+
 fn seed_restarting_download(
     config: &radio_cli::config::Config,
     store: &Store,
@@ -1284,8 +1353,7 @@ fn seed_restarting_download(
     let feed = store.podcast_subscribe(&p, &p.feed.url).unwrap();
     let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
     let path = podcast::download_path(config, &episode.id);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path.with_extension("part"), old).unwrap();
+    seed_partial_download(config, store, &episode, old, "\"old\"");
     let download = podcast::Download {
         episode_id: episode.id.clone(),
         state: "paused".into(),
@@ -1352,7 +1420,7 @@ fn rejected_download_resume_keeps_old_validators_when_truncation_fails() {
     });
     let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
     let (episode, path, download) = seed_restarting_download(&config, &store, &server.url, &old);
-    let part = path.with_extension("part");
+    let part = staged_path(&config, &store, &episode);
     *part_slot.lock().unwrap() = part.clone();
     let stop = Arc::new(AtomicBool::new(false));
     assert!(podcast::download(&config, &episode.id, &stop).is_err());
@@ -1402,7 +1470,7 @@ fn download_restart_recovers_if_metadata_publication_rolls_back() {
     let stop = Arc::new(AtomicBool::new(false));
     assert!(podcast::download(&config, &episode.id, &stop).is_err());
     assert_eq!(
-        std::fs::metadata(path.with_extension("part"))
+        std::fs::metadata(staged_path(&config, &store, &episode))
             .unwrap()
             .len(),
         0
@@ -1468,7 +1536,7 @@ fn download_restart_recovers_after_sigkill_following_validator_publication() {
         if download.etag.as_deref() == Some("\"new\"") {
             assert_eq!(download.bytes, 0);
             assert_eq!(
-                std::fs::metadata(path.with_extension("part"))
+                std::fs::metadata(staged_path(&config, &store, &episode))
                     .unwrap()
                     .len(),
                 0
@@ -1533,8 +1601,7 @@ fn download_rejects_a_valid_partial_range_until_the_full_resource_is_present() {
     let f = s.podcast_subscribe(&p, &p.feed.url).unwrap();
     let e = s.podcast_episodes(&f.id).unwrap().remove(0);
     let path = podcast::download_path(&c, &e.id);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path.with_extension("part"), &initial).unwrap();
+    let part = seed_partial_download(&c, &s, &e, &initial, "\"resource\"");
     s.podcast_save_download(&podcast::Download {
         episode_id: e.id.clone(),
         state: "paused".into(),
@@ -1550,7 +1617,7 @@ fn download_rejects_a_valid_partial_range_until_the_full_resource_is_present() {
     assert!(!path.exists());
     assert_eq!(s.podcast_download(&e.id).unwrap().unwrap().state, "failed");
     assert_eq!(
-        std::fs::read(path.with_extension("part")).unwrap(),
+        std::fs::read(&part).unwrap(),
         expected[..expected.len() / 2]
     );
     assert_eq!(
@@ -1558,6 +1625,38 @@ fn download_rejects_a_valid_partial_range_until_the_full_resource_is_present() {
         "complete"
     );
     assert_eq!(std::fs::read(path).unwrap(), expected);
+}
+
+#[test]
+fn remove_discards_the_recorded_partial_and_keeps_the_public_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = support::config(dir.path());
+    let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let (episode, path, _) =
+        seed_restarting_download(&config, &store, "http://127.0.0.1:1", b"owned partial");
+    let stage = staged_path(&config, &store, &episode);
+    let public = path.with_extension("part");
+    std::fs::write(&public, b"foreign partial").unwrap();
+    assert_eq!(std::fs::read(&stage).unwrap(), b"owned partial");
+    podcast::manage(
+        &config,
+        &store,
+        Action::Downloads {
+            action: podcast::DownloadAction::Remove {
+                id: episode.id.clone(),
+            },
+        },
+        &Arc::default(),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(public).unwrap(), b"foreign partial");
+    assert!(!stage.parent().unwrap().exists());
+    assert!(
+        store
+            .meta(&format!("podcast_download_stage:{}", episode.id))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -1604,8 +1703,7 @@ fn download_range_resume_validates_the_resource() {
     let f = s.podcast_subscribe(&p, &p.feed.url).unwrap();
     let e = s.podcast_episodes(&f.id).unwrap().remove(0);
     let path = podcast::download_path(&c, &e.id);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path.with_extension("part"), &partial).unwrap();
+    seed_partial_download(&c, &s, &e, &partial, "\"resource\"");
     s.podcast_save_download(&podcast::Download {
         episode_id: e.id.clone(),
         state: "paused".into(),

@@ -155,6 +155,15 @@ fn has_marker(path: &Path, token: Uuid) -> io::Result<bool> {
     marker_matches(token, |value| rustix::fs::lgetxattr(path, MARKER, value))
 }
 
+pub(super) fn matches_file(file: &fs::File, recorded: &str) -> io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some((identity, token)) = marked_identity(recorded) {
+        return marked_file(file, identity, token);
+    }
+    let meta = file.metadata()?;
+    Ok(meta.is_file() && recorded == format!("{}:{}", meta.dev(), meta.ino()))
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn marked_file(file: &fs::File, identity: &str, token: Uuid) -> io::Result<bool> {
     let meta = file.metadata()?;

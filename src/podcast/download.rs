@@ -1,12 +1,13 @@
 use super::{
     download_ownership::{self, Ownership},
+    download_stage::Stage,
     *,
 };
 use crate::{config::Config, store::Store};
 use anyhow::{Context, Result};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -69,10 +70,7 @@ fn remove_download(
     if automatic && matches!(ownership, Ownership::Unverified | Ownership::Legacy) {
         return Ok(false);
     }
-    let default = path.with_file_name(format!("{}.audio", download.episode_id));
-    if managed_destination(&default, &path) {
-        remove_if_present(&default.with_extension("part"))?;
-    }
+    Stage::clear(store, &download.episode_id, &path)?;
     store
         .conn
         .execute("DELETE FROM meta WHERE key=?1", [&identity_key])?;
@@ -81,13 +79,6 @@ fn remove_download(
     download.generation = download.generation.saturating_add(1);
     store.podcast_save_download(download)?;
     Ok(true)
-}
-
-fn remove_if_present(path: &Path) -> std::io::Result<()> {
-    match fs::remove_file(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
 }
 
 pub(super) fn cleanup(config: &Config, store: &Store, id: &str) -> Result<bool> {
@@ -220,8 +211,6 @@ fn run(
     stamp_file: fn(&fs::File) -> std::io::Result<String>,
 ) -> Result<Download> {
     let default = download_path(config, id);
-    // Resume the same staging file even when the final name has to change.
-    let part = default.with_extension("part");
     let exists = previous.is_some();
     let mut d = previous.unwrap_or_else(|| Download {
         episode_id: id.into(),
@@ -252,6 +241,9 @@ fn run(
                 // which can differ from the newly configured download directory.
                 if !row.path.is_empty() {
                     download_removal::recover(&previous_path, recorded.as_deref())?;
+                    if previous_path.parent() != final_path.parent() {
+                        Stage::clear(store, id, &previous_path)?;
+                    }
                 }
                 store.podcast_download_update(&d)?;
             }
@@ -280,36 +272,21 @@ fn run(
                 d.bytes,
                 stop,
             )?;
-        let linked_part = if recovered_content {
-            // Both names may exist if a hard-link publication was interrupted.
-            let target = fs::symlink_metadata(&final_path)?;
-            fs::symlink_metadata(&part).is_ok_and(|staged| {
-                staged.is_file() && (staged.dev(), staged.ino()) == (target.dev(), target.ino())
-            })
-        } else {
-            ownership == Ownership::Verified
-                && download_ownership::inspect(&part, verified.as_deref())? == Ownership::Verified
-        };
-        if linked_part {
-            // A hard-link publication was interrupted before removing the part.
-            crate::files::publish_noclobber(&part, &final_path)?;
-        }
-        if recovered_content {
-            d.set_phase(DownloadState::Complete);
-            return store.podcast_download_update(&d);
-        }
         let mut occupied = ownership != Ownership::Missing;
         if final_path.is_file()
             && previous_path == final_path
             && d.bytes > 0
             && fs::metadata(&final_path)?.len() == d.bytes
-            && !part.exists()
             && (ownership == Ownership::Verified
+                || recovered_content
                 || (ownership == Ownership::Legacy && previously_complete && d.matches_media(&e)))
         {
             if d.matches_media(&e) {
                 d.set_phase(DownloadState::Complete);
-                return store.podcast_download_update(&d);
+                return store.podcast_download_transaction(id, |_| {
+                    store.podcast_download_update(&d)?;
+                    Stage::clear(store, id, &final_path)
+                });
             }
             // Remove our obsolete completed file before recording a new media
             // snapshot, so a crash cannot relabel the old file as the new one.
@@ -329,17 +306,13 @@ fn run(
             d.path = final_path.to_string_lossy().into_owned();
             store.podcast_download_update(&d)?;
         }
-        // A failed hard-link publication can leave the partial pointing at a
-        // public file we could not authenticate. Start a separate staging inode.
-        let existing = match fs::symlink_metadata(&part) {
-            Ok(meta) if meta.is_file() && meta.nlink() > 1 => {
-                fs::remove_file(&part)?;
-                0
+        let (mut stage, existing) = store.podcast_download_transaction(id, |current| {
+            if current.is_none_or(|row| row.generation != d.generation) {
+                return Err(DomainError::new(ErrorCode::Cancelled).into());
             }
-            Ok(meta) => meta.len(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(e.into()),
-        };
+            Stage::reserve(store, id, &final_path)
+        })?;
+        let part = stage.path(&final_path);
         let offset = if d.matches_media(&e)
             && (d.etag.as_ref().is_some_and(|v| !v.starts_with("W/")) || d.modified.is_some())
         {
@@ -352,11 +325,6 @@ fn run(
             < (200u64 * 1024 * 1024).saturating_add(e.bytes.unwrap_or(0).saturating_sub(offset))
         {
             return Err(DomainError::new(ErrorCode::InsufficientSpace).into());
-        }
-        if existing > 0 && !d.matches_media(&e) {
-            // Clear old bytes before publishing the new fingerprint. Otherwise
-            // a crash before truncation could resume them as the new media.
-            fs::remove_file(&part)?;
         }
         let client = super::feed::client(config)?;
         let mut req = client
@@ -452,18 +420,15 @@ fn run(
             if current.is_none_or(|current| current.generation != d.generation) {
                 return Err(DomainError::new(ErrorCode::Cancelled).into());
             }
-            let file = OpenOptions::new()
-                .create(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .read(true)
-                .write(true)
-                .append(append)
-                .truncate(false)
-                .open(&part)
+            let file = stage
+                .open(
+                    store,
+                    id,
+                    &final_path,
+                    if append { offset } else { 0 },
+                    stamp_file,
+                )
                 .with_context(|| format!("initialize download file {}", part.display()))?;
-            if file.metadata()?.nlink() > 1 {
-                return Err(error(crate::t!("podcast_file_exists")));
-            }
             if !append {
                 file.set_len(0)?;
                 // Make truncation durable before associating this path with
@@ -561,23 +526,16 @@ fn run(
         if !String::from_utf8_lossy(&output).contains("audio") {
             return Err(error(crate::t!("podcast_invalid_download")));
         }
-        // Bind the stamp to the descriptor we wrote, before making the verified
-        // record durable. Keeping it open prevents inode reuse during publication.
-        let stamp = store.podcast_download_transaction(id, |_| {
+        let identity = if download_ownership::marked_identity(stage.identity()).is_some() {
+            stage.identity().to_owned()
+        } else {
+            download_ownership::content_receipt(&file, stop)?
+        };
+        store.podcast_download_transaction(id, |_| {
+            stage.check_current(store, id)?;
             store.podcast_download_update(&d)?;
-            let stamp = stamp_file(&file)?;
-            store.set_meta(&identity_key, &stamp)?;
-            Ok(stamp)
+            store.set_meta(&identity_key, &identity)
         })?;
-        if download_ownership::marked_identity(&stamp).is_none() {
-            // Include all resumed bytes. Hash outside the database write lock,
-            // then check the generation before committing the pre-publication receipt.
-            let receipt = download_ownership::content_receipt(&file, stop)?;
-            store.podcast_download_transaction(id, |_| {
-                store.podcast_download_update(&d)?;
-                store.set_meta(&identity_key, &receipt)
-            })?;
-        }
         store.podcast_download_transaction(id, |current| {
             if !current.is_some_and(|row| {
                 row.generation == d.generation && row.phase() == DownloadState::Downloading
@@ -585,6 +543,7 @@ fn run(
             {
                 return Err(DomainError::new(ErrorCode::Cancelled).into());
             }
+            stage.check_current(store, id)?;
             let written = file.metadata()?;
             let staged = fs::symlink_metadata(&part)?;
             if (written.dev(), written.ino()) != (staged.dev(), staged.ino()) {
@@ -601,7 +560,8 @@ fn run(
                 }
             })?;
             d.set_phase(DownloadState::Complete);
-            store.podcast_download_update(&d)
+            store.podcast_download_update(&d)?;
+            Stage::clear(store, id, &final_path)
         })?;
         Ok(())
     })();
@@ -700,8 +660,10 @@ mod tests {
             assert!(err.to_string().contains("injected completion failure"));
             assert_eq!(fs::read(&path)?, audio);
             assert_eq!(requests.load(Ordering::Relaxed), before + 1);
+            let stage = Stage::load(&store, &episode.id)?.unwrap();
+            let part = stage.path(&path);
             if linked {
-                fs::hard_link(&path, path.with_extension("part"))?;
+                fs::hard_link(&path, &part)?;
             }
             if changed {
                 fs::write(&path, vec![0x53; audio.len()])?;
@@ -714,7 +676,7 @@ mod tests {
             let resumed = foreground(&config, &reopened, &episode.id, &stop)?;
             assert_eq!(resumed.phase(), DownloadState::Complete);
             assert_eq!(fs::read(&resumed.path)?, audio);
-            assert!(!path.with_extension("part").exists());
+            assert!(!part.exists());
             if changed {
                 assert_ne!(Path::new(&resumed.path), path);
                 assert_eq!(fs::read(&path)?, vec![0x53; audio.len()]);

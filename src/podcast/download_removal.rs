@@ -13,28 +13,13 @@ mod supported {
     use anyhow::{Context, Result};
     use rustix::fs::{self as at, AtFlags, CWD, Mode, OFlags, RenameFlags};
     use rustix::io::Errno;
-    use std::{
-        fs, io,
-        os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    };
+    use std::{fs, io, os::unix::fs::DirBuilderExt};
     use uuid::Uuid;
 
     const ENTRY: &str = "audio";
 
     fn directory(path: &Path, token: Uuid) -> std::path::PathBuf {
         path.with_file_name(format!(".radio-remove-{token}"))
-    }
-
-    fn open_private(path: &Path) -> io::Result<fs::File> {
-        let dir = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(path)?;
-        let meta = dir.metadata()?;
-        if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        }
-        Ok(dir)
     }
 
     // The per-episode write transaction serializes access to this directory.
@@ -74,7 +59,7 @@ mod supported {
             return Ok(());
         };
         let holding = directory(path, token);
-        let dir = match open_private(&holding) {
+        let dir = match crate::files::open_private_directory(&holding) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
@@ -90,7 +75,7 @@ mod supported {
         };
         let holding = directory(path, token);
         fs::DirBuilder::new().mode(0o700).create(&holding)?;
-        let dir = open_private(&holding)?;
+        let dir = crate::files::open_private_directory(&holding)?;
         let moved = at::renameat_with(CWD, path, &dir, ENTRY, RenameFlags::NOREPLACE);
         let result = match moved {
             Ok(()) => finish(&dir, path, identity, token)?,

@@ -10,6 +10,7 @@ mod download;
 mod download_files;
 mod download_ownership;
 mod download_removal;
+mod download_stage;
 mod feed;
 mod storage;
 pub mod transcript;

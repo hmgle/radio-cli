@@ -1,6 +1,22 @@
 use anyhow::Result;
 use std::{fs, path::Path};
 
+pub(crate) fn open_private_directory(path: &Path) -> std::io::Result<fs::File> {
+    use std::{
+        io,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)?;
+    let meta = dir.metadata()?;
+    if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    Ok(dir)
+}
+
 // Linux can publish without requiring hard-link support from the filesystem.
 pub(crate) fn publish_noclobber(partial: &Path, final_path: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]

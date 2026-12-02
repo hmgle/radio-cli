@@ -1043,9 +1043,10 @@ mod tests {
             assert_eq!(store.podcast_download(&episode.id).unwrap(), Some(current));
             assert!(!download_path(&config, &episode.id).exists());
             assert!(
-                !download_path(&config, &episode.id)
-                    .with_extension("part")
-                    .exists()
+                store
+                    .meta(&format!("podcast_download_stage:{}", episode.id))
+                    .unwrap()
+                    .is_none()
             );
         }
     }
