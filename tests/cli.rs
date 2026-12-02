@@ -1334,25 +1334,52 @@ fn zsh_completes_root_and_nested_subcommands_on_tab() {
         .unwrap();
     assert!(generated.status.success());
     fs::write(dir.path().join("_radio"), generated.stdout).unwrap();
+    fs::write(
+        dir.path().join(".zshrc"),
+        r#"
+        fpath=("$ZDOTDIR" $fpath)
+        autoload -Uz compinit
+        compinit -D -u || exit 1
+        bindkey -e
+        bindkey "^I" expand-or-complete
+        radio() { print -r -- "$*" >> "$ZDOTDIR/results" }
+        touch "$ZDOTDIR/ready"
+    "#,
+    )
+    .unwrap();
     let script = r#"
         zmodload zsh/zpty || exit 1
-        zpty -b shell zsh -f -i || exit 1
+        zpty -b shell zsh -d -i || exit 1
         trap 'zpty -d shell' EXIT
-        zpty -w shell 'fpath=("$PWD" $fpath); autoload -Uz compinit; compinit -D -u; bindkey -e; bindkey "^I" expand-or-complete; radio() { print -r -- "$*" >> results; }; touch ready'
-        for i in {1..250}; do [[ -e ready ]] && break; sleep 0.02; done
+        for i in {1..1500}; do
+            [[ -e ready ]] && break
+            zpty -r shell text && print -rn -- "$text"
+            sleep 0.02
+        done
         [[ -e ready ]] || exit 2
         zpty -w shell $'radio pl\t'
         zpty -w shell $'radio podcast ep\t'
-        for i in {1..250}; do [[ -f results && $(wc -l <results) -eq 2 ]] && exit 0; sleep 0.02; done
-        while zpty -r shell text; do print -r -- "$text"; done
+        for i in {1..1500}; do
+            [[ -f results && $(wc -l <results) -eq 2 ]] && exit 0
+            zpty -r shell text && print -rn -- "$text"
+            sleep 0.02
+        done
         exit 3
     "#;
     let result = Command::new("zsh")
         .args(["-fc", script])
+        .env("ZDOTDIR", dir.path())
+        .env("TERM", "xterm-256color")
         .current_dir(dir.path())
-        .status()
+        .output()
         .unwrap();
-    assert!(result.success(), "{result}");
+    assert!(
+        result.status.success(),
+        "{}: {} {}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
     let lines = fs::read_to_string(dir.path().join("results")).unwrap();
     assert_eq!(
         lines.lines().map(str::trim_end).collect::<Vec<_>>(),
