@@ -50,6 +50,7 @@ impl Drop for BrowseTask {
 
 pub struct Runtime {
     action: Option<Background<Value>>,
+    retiring_action: Option<Background<Value>>,
     browse: Option<BrowseTask>,
     file_probe: Arc<BrowseFileProbe>,
     events: std::collections::VecDeque<Result<Value>>,
@@ -72,6 +73,7 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             action: None,
+            retiring_action: None,
             browse: None,
             file_probe: Arc::default(),
             events: Default::default(),
@@ -220,7 +222,8 @@ impl Runtime {
         if action.is_query() {
             return self.browse(config, action, lock, None);
         }
-        if self.action.is_some() {
+        self.reap_cancelled_action();
+        if self.action.is_some() || self.retiring_action.is_some() {
             return Err(error(crate::t!("podcast_busy")));
         }
         let config = config.clone();
@@ -338,12 +341,26 @@ impl Runtime {
     pub(crate) fn cancel(&mut self) -> bool {
         let browse = self.browse.is_some();
         self.cancel_browse();
-        let action = self.action.take().is_some();
+        let action = self.action.is_some();
+        if let Some(job) = self.action.take() {
+            job.cancel();
+            self.retiring_action = Some(job);
+        }
         let subtitles = self.subtitle_job.is_some();
         self.cancel_subtitles();
         action || browse || subtitles
     }
+    fn reap_cancelled_action(&mut self) {
+        if self
+            .retiring_action
+            .as_ref()
+            .is_some_and(|job| job.poll().is_some())
+        {
+            self.retiring_action = None;
+        }
+    }
     pub(crate) fn tick(&mut self, config: &Config, lock: Arc<MediaLock>) -> Result<()> {
+        self.reap_cancelled_action();
         self.retiring_subtitles
             .retain(|(_, job)| job.poll().is_none());
         self.downloads.retain(|_, task| task.poll().is_none());
@@ -508,6 +525,38 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_mutation_owns_its_slot_until_the_worker_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let lock = Arc::new(MediaLock::acquire(dir.path()).unwrap());
+        let (finish, wait) = std::sync::mpsc::channel();
+        let mut runtime = Runtime {
+            action: Some(
+                Background::start("test-mutation", move |stop| {
+                    wait.recv().unwrap();
+                    assert!(stop.load(Ordering::Relaxed));
+                    Ok(serde_json::Value::Null)
+                })
+                .unwrap(),
+            ),
+            ..Runtime::default()
+        };
+        assert!(runtime.cancel());
+        let mutation = || Action::Queue {
+            action: QueueAction::Clear,
+        };
+        assert!(runtime.action(&config, mutation(), lock.clone()).is_err());
+        assert!(!runtime.tasks().1);
+        finish.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime.action(&config, mutation(), lock.clone()).is_err() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(runtime.retiring_action.is_none());
+    }
 
     #[test]
     fn cancelling_browse_releases_an_active_sqlite_scan() {
