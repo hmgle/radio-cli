@@ -918,6 +918,52 @@ fn download_publication_preserves_a_competing_file_and_recovers_a_failed_commit(
 }
 
 #[test]
+fn removal_preserves_a_foreign_file_with_the_recorded_inode_and_size() {
+    use std::os::unix::fs::MetadataExt;
+    let audio = support::fixture("libmp3lame", "mp3");
+    let replacement = vec![0x51; audio.len()];
+    let server =
+        support::Server::new(move |_, stream| support::response(stream, 200, "audio/mpeg", &audio));
+    let dir = tempfile::tempdir().unwrap();
+    let config = support::config(dir.path());
+    let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let feed = store
+        .podcast_subscribe(&preview(&server.url), &server.url)
+        .unwrap();
+    let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
+    let stop = Arc::default();
+    let download = podcast::download(&config, &episode.id, &stop).unwrap();
+    std::fs::remove_file(&download.path).unwrap();
+    std::fs::write(&download.path, &replacement).unwrap();
+    // Some allocators reuse the number immediately. Reproduce the same
+    // persisted device/inode on filesystems that allocate a different number.
+    let meta = std::fs::metadata(&download.path).unwrap();
+    let key = format!("podcast_download_inode:{}", episode.id);
+    let saved = store.meta(&key).unwrap().unwrap();
+    let mut fields = saved.splitn(3, ':');
+    let (dev, ino) = (fields.next().unwrap(), fields.next().unwrap());
+    if dev != meta.dev().to_string() || ino != meta.ino().to_string() {
+        let mut reused = format!("{}:{}", meta.dev(), meta.ino());
+        if let Some(marker) = fields.next() {
+            reused.push(':');
+            reused.push_str(marker);
+        }
+        store.set_meta(&key, &reused).unwrap();
+    }
+    let removed = podcast::manage(
+        &config,
+        &store,
+        Action::Downloads {
+            action: podcast::DownloadAction::Remove { id: episode.id },
+        },
+        &stop,
+    )
+    .unwrap();
+    assert_eq!(removed["state"], "removed");
+    assert_eq!(std::fs::read(download.path).unwrap(), replacement);
+}
+
+#[test]
 fn download_publishes_verified_media_and_reuses_completed_file() {
     let audio = support::fixture("libmp3lame", "mp3");
     let bytes = audio.len();

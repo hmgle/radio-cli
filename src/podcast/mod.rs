@@ -8,6 +8,7 @@ pub use library::LibraryQuery;
 pub(crate) mod direct;
 mod download;
 mod download_files;
+mod download_ownership;
 mod feed;
 mod storage;
 pub mod transcript;

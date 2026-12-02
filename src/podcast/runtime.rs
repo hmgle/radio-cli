@@ -1181,13 +1181,12 @@ mod cleanup_tests {
             "complete"
         );
         assert!(paths[0].is_file());
-        use std::os::unix::fs::MetadataExt;
         for (episode, path) in episodes.iter().zip(&paths) {
-            let metadata = std::fs::metadata(path).unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
             store
                 .set_meta(
                     &format!("podcast_download_inode:{}", episode.id),
-                    &format!("{}:{}", metadata.dev(), metadata.ino()),
+                    &super::super::download_ownership::stamp(&file).unwrap(),
                 )
                 .unwrap();
         }

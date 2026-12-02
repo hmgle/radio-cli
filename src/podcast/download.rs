@@ -1,6 +1,10 @@
-use super::*;
+use super::{
+    download_ownership::{self, Ownership},
+    *,
+};
 use crate::{config::Config, store::Store};
 use anyhow::{Context, Result};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
@@ -43,18 +47,15 @@ fn remove_download(
     };
     let identity_key = format!("podcast_download_inode:{}", download.episode_id);
     let verified = store.meta(&identity_key)?;
-    let owned = match file_identity(&path) {
-        Ok(actual) if verified.as_ref() == Some(&actual) => true,
-        Ok(_) if automatic => return Ok(false),
-        Ok(_) => false,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-        Err(err) => return Err(err.into()),
-    };
+    let ownership = download_ownership::inspect(&path, verified.as_deref())?;
+    if automatic && ownership == Ownership::Unverified {
+        return Ok(false);
+    }
     let part = path.with_extension("part");
     if part != path {
         remove_if_present(&part)?;
     }
-    if owned {
+    if ownership == Ownership::Verified {
         remove_if_present(&path)?;
     }
     store
@@ -174,12 +175,6 @@ pub(super) fn scheduled(
         .ok_or_else(|| DomainError::new(ErrorCode::Cancelled))?;
     run(config, &store, &expected.episode_id, stop, Some(claimed))
 }
-fn file_identity(path: &Path) -> std::io::Result<String> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = fs::symlink_metadata(path)?;
-    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
-}
-
 fn run(
     config: &Config,
     store: &Store,
@@ -218,11 +213,9 @@ fn run(
         })?;
         let identity_key = format!("podcast_download_inode:{id}");
         let verified = store.meta(&identity_key)?;
-        if let Some(expected) = &verified
-            && part.exists()
-            && final_path.exists()
-            && file_identity(&part)? == *expected
-            && file_identity(&final_path)? == *expected
+        let ownership = download_ownership::inspect(&final_path, verified.as_deref())?;
+        if ownership == Ownership::Verified
+            && download_ownership::inspect(&part, verified.as_deref())? == Ownership::Verified
         {
             // A hard-link publication was interrupted before removing the part.
             crate::files::publish_noclobber(&part, &final_path)?;
@@ -232,12 +225,12 @@ fn run(
             && d.bytes > 0
             && fs::metadata(&final_path)?.len() == d.bytes
             && !part.exists()
-            && match &verified {
-                Some(expected) => file_identity(&final_path)? == *expected,
-                // An older completed file can still be reused for playback.
-                // Its recorded size alone cannot authorize an unlink.
-                None => previously_complete && d.matches_media(&e),
-            }
+            && (ownership == Ownership::Verified
+                || (previously_complete
+                    && verified
+                        .as_deref()
+                        .is_none_or(|id| id.matches(':').count() < 2)
+                    && d.matches_media(&e)))
         {
             if d.matches_media(&e) {
                 d.set_phase(DownloadState::Complete);
@@ -362,6 +355,7 @@ fn run(
             }
             let file = OpenOptions::new()
                 .create(true)
+                .custom_flags(libc::O_NOFOLLOW)
                 .write(true)
                 .append(append)
                 .truncate(!append)
@@ -438,7 +432,6 @@ fn run(
             d.bytes += n as u64;
         }
         file.sync_all()?;
-        drop(file);
         if expected.is_some_and(|n| n != d.bytes - start)
             || total_length.is_some_and(|n| n != d.bytes)
             || d.bytes == 0
@@ -464,11 +457,11 @@ fn run(
         if !String::from_utf8_lossy(&output).contains("audio") {
             return Err(error(crate::t!("podcast_invalid_download")));
         }
-        // Commit the verified bytes and inode before crossing the filesystem
-        // boundary, so a restart can recognize the published file.
+        // Bind the stamp to the descriptor we wrote, before making the verified
+        // record durable. Keeping it open prevents inode reuse during publication.
         store.podcast_download_transaction(id, |_| {
             store.podcast_download_update(&d)?;
-            store.set_meta(&identity_key, &file_identity(&part)?)
+            store.set_meta(&identity_key, &download_ownership::stamp(&file)?)
         })?;
         store.podcast_download_transaction(id, |current| {
             if !current.is_some_and(|row| {
@@ -476,6 +469,11 @@ fn run(
             }) || stop.load(Ordering::Relaxed)
             {
                 return Err(DomainError::new(ErrorCode::Cancelled).into());
+            }
+            let written = file.metadata()?;
+            let staged = fs::symlink_metadata(&part)?;
+            if (written.dev(), written.ino()) != (staged.dev(), staged.ino()) {
+                return Err(error(crate::t!("podcast_invalid_download")));
             }
             crate::files::publish_noclobber(&part, &final_path).map_err(|err| {
                 if err
