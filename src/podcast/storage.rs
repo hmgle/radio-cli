@@ -526,9 +526,20 @@ impl Store {
         )?;
         read_episode_rows(&mut stmt, [])
     }
+    fn queue_ids(&self) -> Result<Vec<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT episode_id FROM podcast_queue ORDER BY position,rowid")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
     pub fn podcast_queue_set(&self, ids: &[String]) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        self.podcast_queue_write(ids)?;
+        let mut seen = std::collections::HashSet::new();
+        let unique: Vec<_> = ids.iter().filter(|id| seen.insert(*id)).cloned().collect();
+        if unique != self.queue_ids()? {
+            self.podcast_queue_write(&unique)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -553,12 +564,8 @@ impl Store {
             return self.podcast_queue_snapshot();
         }
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let mut ids = self
-            .conn
-            .prepare("SELECT episode_id FROM podcast_queue ORDER BY position,rowid")?
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut changed = true;
+        let original = self.queue_ids()?;
+        let mut ids = original.clone();
         match action {
             QueueAction::Add { id } => {
                 self.podcast_episode(&id)?;
@@ -596,7 +603,6 @@ impl Store {
                 } else {
                     (current + 1).min(ids.len() - 1)
                 };
-                changed = current != target;
                 ids.swap(current, target);
             }
             QueueAction::Play { .. } | QueueAction::Start { .. } => {
@@ -604,7 +610,7 @@ impl Store {
             }
             QueueAction::List => unreachable!(),
         }
-        if changed {
+        if ids != original {
             self.podcast_queue_write(&ids)?;
         }
         let items = self.podcast_queue()?;
@@ -1185,6 +1191,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(value[0]["id"], episodes[0].id);
+    }
+
+    #[test]
+    fn equivalent_edits_keep_the_queue_revision_and_rows() -> Result<()> {
+        let (_dir, config, episodes) = queue_fixture();
+        let store = Store::open(&config.data_dir.join("radio.db"))?;
+        store.podcast_queue_update(QueueAction::Clear)?;
+        assert_eq!(store.podcast_queue_revision()?, 0);
+        let id = episodes[0].id.clone();
+        store.podcast_queue_set(std::slice::from_ref(&id))?;
+        let before = store.conn.total_changes();
+        store.podcast_queue_set(&[id.clone(), id.clone()])?;
+        for action in [
+            QueueAction::Add { id: id.clone() },
+            QueueAction::Next {
+                id: id.clone(),
+                after: None,
+            },
+            QueueAction::Move { id, position: 1 },
+            QueueAction::Remove {
+                id: episodes[1].id.clone(),
+            },
+        ] {
+            store.podcast_queue_update(action)?;
+        }
+        assert_eq!(store.conn.total_changes(), before);
+        Ok(())
     }
 
     #[test]
