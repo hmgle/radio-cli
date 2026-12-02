@@ -179,6 +179,8 @@ pub fn output(command: &mut Command, timeout: Duration, stop: &Arc<AtomicBool>) 
         unsafe {
             libc::kill(-(child.id() as i32), libc::SIGKILL);
         }
+        // A wrapper may have moved itself out of the original process group.
+        let _ = child.kill();
         let _ = child.wait();
     }
     let status = result?;
