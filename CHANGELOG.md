@@ -9,6 +9,8 @@
   Interrupted downloads use private staging directories. New audio respects
   the process umask. A retry can recover a verified publication after a
   database write fails, including on filesystems without extended attributes.
+- Deliver mpv’s final audio-device error when its IPC connection closes,
+  so a device failure does not trigger a stream retry.
 - Honor pause and cancel during foreground download retries. Preserve queue
   edits during playback and apply the same progress rules to single and
   batch episode updates. Save incremental caption progress after each window.

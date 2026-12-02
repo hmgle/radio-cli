@@ -516,20 +516,28 @@ impl Player {
     pub fn poll(&mut self) -> Result<Vec<Event>> {
         let mut out = vec![];
         let mut buf = [0u8; 8192];
-        let mut closed = false;
+        // Sample the child first. A process that exits during a timed read
+        // may have just queued its final event for the next poll.
+        let exited = self.child.try_wait()?.is_some();
+        let mut disconnected = None;
         loop {
             match self.stream.read(&mut buf) {
                 Ok(0) => {
-                    closed = true;
+                    disconnected = Some(ErrorCode::PlayerClosed);
                     break;
                 }
                 Ok(n) => self.buffer.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                    disconnected = Some(ErrorCode::PlayerClosed);
+                    break;
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
+                    disconnected = exited.then_some(ErrorCode::PlayerExited);
                     break;
                 }
                 Err(e) => return Err(e.into()),
@@ -609,11 +617,10 @@ impl Player {
         }
         // Deliver buffered end-file errors even when mpv closes IPC or exits
         // immediately afterward; otherwise their structured reason is lost.
-        if out.is_empty() && closed {
-            bail!(DomainError::new(ErrorCode::PlayerClosed));
-        }
-        if out.is_empty() && self.child.try_wait()?.is_some() {
-            bail!(DomainError::new(ErrorCode::PlayerExited));
+        if out.is_empty()
+            && let Some(code) = disconnected
+        {
+            bail!(DomainError::new(code));
         }
         Ok(out)
     }
@@ -667,6 +674,38 @@ mod tests {
         icy_title_bytes, metadata_title, parse_audio_devices, parse_ipc_message, playback_command,
     };
     use serde_json::json;
+
+    #[test]
+    fn an_exited_player_delivers_its_final_event_after_a_full_read_buffer() {
+        use std::{io::Write, os::unix::net::UnixStream, process::Command};
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut child = Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        let mut player = super::Player {
+            child,
+            stream,
+            socket: Default::default(),
+            buffer: vec![],
+            request: 0,
+            audio_device: Some("test/fail".into()),
+            asiafm_metadata_patch: false,
+        };
+        // Unknown messages fill the first read. The device error is last.
+        peer.write_all(&[b' '; 8191]).unwrap();
+        peer.write_all(b"\n").unwrap();
+        assert!(player.poll().unwrap().is_empty());
+        writeln!(
+            peer,
+            "{}",
+            json!({"event":"end-file","file_error":"audio output initialization failed"})
+        )
+        .unwrap();
+        drop(peer);
+        let events = player.poll().unwrap();
+        assert!(
+            matches!(events.as_slice(), [super::Event::Failed(error)] if error.code == crate::error::ErrorCode::AudioDeviceFailed)
+        );
+    }
 
     #[test]
     fn device_names_preserve_backend_syntax_and_optional_arguments() {
