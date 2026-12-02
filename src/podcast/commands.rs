@@ -663,7 +663,6 @@ pub(super) fn manage_with_files(
             json!(store.podcast_queue_update(action)?)
         }
         Action::Export { file, overwrite } => {
-            use std::io::Write;
             let feeds = store.podcast_feeds()?;
             let mut text = String::from(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><opml version=\"2.0\"><head><title>radio-cli</title></head><body>",
@@ -677,14 +676,9 @@ pub(super) fn manage_with_files(
                 ));
             }
             text.push_str("</body></opml>");
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true);
-            if overwrite {
-                options.create(true).truncate(true);
-            } else {
-                options.create_new(true);
-            }
-            options.open(file)?.write_all(text.as_bytes())?;
+            write_export(&file, overwrite, |f| {
+                std::io::Write::write_all(f, text.as_bytes())
+            })?;
             json!({"exported":feeds.len()})
         }
         Action::Import { file, dry_run } => {
@@ -759,6 +753,85 @@ pub(super) fn manage_with_files(
             return Err(error(crate::t!("podcast_playback_only")));
         }
     })
+}
+fn write_export(
+    path: &std::path::Path,
+    overwrite: bool,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut target = path.to_owned();
+    let mut builder = tempfile::Builder::new();
+    let mut permissions = None;
+    if overwrite {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                target = path.canonicalize()?;
+                anyhow::ensure!(
+                    std::fs::metadata(&target)?.is_file(),
+                    "{}",
+                    crate::t!("podcast_file_exists")
+                );
+                let existing = std::fs::OpenOptions::new().write(true).open(&target)?;
+                permissions = Some(existing.metadata()?.permissions());
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if permissions.is_none() {
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let directory = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let mut temp = builder.tempfile_in(directory)?;
+    write(temp.as_file_mut())?;
+    if let Some(mode) = permissions {
+        temp.as_file().set_permissions(mode)?;
+    }
+    temp.as_file().sync_all()?;
+    if overwrite {
+        temp.persist(target)?;
+    } else {
+        temp.persist_noclobber(target)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use std::{
+        io::Write,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    #[test]
+    fn interrupted_export_preserves_the_old_file_and_its_symlink() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("old");
+        let link = dir.path().join("link");
+        std::fs::write(&file, b"old")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640))?;
+        symlink(&file, &link)?;
+        assert!(
+            write_export(&link, true, |f| {
+                f.write_all(b"incomplete")?;
+                Err(std::io::Error::other("disk full"))
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&link)?, b"old");
+        write_export(&link, true, |f| f.write_all(b"new"))?;
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&file)?, b"new");
+        assert_eq!(std::fs::metadata(file)?.permissions().mode() & 0o777, 0o640);
+        Ok(())
+    }
 }
 fn opml(data: &[u8]) -> Result<Vec<String>> {
     use quick_xml::{Reader, events::Event};
