@@ -119,7 +119,14 @@ pub(super) fn cleanup(config: &Config, store: &Store, id: &str) -> Result<bool> 
 pub fn download(config: &Config, id: &str, stop: &Arc<AtomicBool>) -> Result<Download> {
     let store = Store::open(&config.data_dir.join("radio.db"))?;
     let previous = store.podcast_download(id)?;
-    run(config, &store, id, stop, previous)
+    run(
+        config,
+        &store,
+        id,
+        stop,
+        previous,
+        download_ownership::stamp,
+    )
 }
 pub(super) fn foreground(
     config: &Config,
@@ -145,7 +152,14 @@ pub(super) fn foreground(
             })?;
             return Err(DomainError::new(ErrorCode::Cancelled).into());
         }
-        let result = run(config, store, id, stop, Some(current));
+        let result = run(
+            config,
+            store,
+            id,
+            stop,
+            Some(current),
+            download_ownership::stamp,
+        );
         if result.is_ok() {
             return result;
         }
@@ -188,7 +202,14 @@ pub(super) fn scheduled(
     let claimed = store
         .podcast_claim_download(expected)?
         .ok_or_else(|| DomainError::new(ErrorCode::Cancelled))?;
-    run(config, &store, &expected.episode_id, stop, Some(claimed))
+    run(
+        config,
+        &store,
+        &expected.episode_id,
+        stop,
+        Some(claimed),
+        download_ownership::stamp,
+    )
 }
 fn run(
     config: &Config,
@@ -196,6 +217,7 @@ fn run(
     id: &str,
     stop: &Arc<AtomicBool>,
     previous: Option<Download>,
+    stamp_file: fn(&fs::File) -> std::io::Result<String>,
 ) -> Result<Download> {
     let default = download_path(config, id);
     // Resume the same staging file even when the final name has to change.
@@ -242,11 +264,32 @@ fn run(
             Ok(recorded)
         })?;
         let ownership = download_ownership::inspect(&final_path, verified.as_deref())?;
-        if ownership == Ownership::Verified
-            && download_ownership::inspect(&part, verified.as_deref())? == Ownership::Verified
-        {
+        let recovered_content = previous_path == final_path
+            && d.matches_media(&e)
+            && ownership == Ownership::Unverified
+            && download_ownership::matches_receipt(
+                &final_path,
+                verified.as_deref(),
+                d.bytes,
+                stop,
+            )?;
+        let linked_part = if recovered_content {
+            // Both names may exist if a hard-link publication was interrupted.
+            let target = fs::symlink_metadata(&final_path)?;
+            fs::symlink_metadata(&part).is_ok_and(|staged| {
+                staged.is_file() && (staged.dev(), staged.ino()) == (target.dev(), target.ino())
+            })
+        } else {
+            ownership == Ownership::Verified
+                && download_ownership::inspect(&part, verified.as_deref())? == Ownership::Verified
+        };
+        if linked_part {
             // A hard-link publication was interrupted before removing the part.
             crate::files::publish_noclobber(&part, &final_path)?;
+        }
+        if recovered_content {
+            d.set_phase(DownloadState::Complete);
+            return store.podcast_download_update(&d);
         }
         let mut occupied = ownership != Ownership::Missing;
         if final_path.is_file()
@@ -279,7 +322,17 @@ fn run(
             d.path = final_path.to_string_lossy().into_owned();
             store.podcast_download_update(&d)?;
         }
-        let existing = fs::metadata(&part).map_or(0, |m| m.len());
+        // A failed hard-link publication can leave the partial pointing at a
+        // public file we could not authenticate. Start a separate staging inode.
+        let existing = match fs::symlink_metadata(&part) {
+            Ok(meta) if meta.is_file() && meta.nlink() > 1 => {
+                fs::remove_file(&part)?;
+                0
+            }
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
         let offset = if d.matches_media(&e)
             && (d.etag.as_ref().is_some_and(|v| !v.starts_with("W/")) || d.modified.is_some())
         {
@@ -395,12 +448,17 @@ fn run(
             let file = OpenOptions::new()
                 .create(true)
                 .custom_flags(libc::O_NOFOLLOW)
+                .read(true)
                 .write(true)
                 .append(append)
-                .truncate(!append)
+                .truncate(false)
                 .open(&part)
                 .with_context(|| format!("initialize download file {}", part.display()))?;
+            if file.metadata()?.nlink() > 1 {
+                return Err(error(crate::t!("podcast_file_exists")));
+            }
             if !append {
+                file.set_len(0)?;
                 // Make truncation durable before associating this path with
                 // the response validators, including in the error handler.
                 file.sync_all()?;
@@ -498,10 +556,21 @@ fn run(
         }
         // Bind the stamp to the descriptor we wrote, before making the verified
         // record durable. Keeping it open prevents inode reuse during publication.
-        store.podcast_download_transaction(id, |_| {
+        let stamp = store.podcast_download_transaction(id, |_| {
             store.podcast_download_update(&d)?;
-            store.set_meta(&identity_key, &download_ownership::stamp(&file)?)
+            let stamp = stamp_file(&file)?;
+            store.set_meta(&identity_key, &stamp)?;
+            Ok(stamp)
         })?;
+        if download_ownership::marked_identity(&stamp).is_none() {
+            // Include all resumed bytes. Hash outside the database write lock,
+            // then check the generation before committing the pre-publication receipt.
+            let receipt = download_ownership::content_receipt(&file, stop)?;
+            store.podcast_download_transaction(id, |_| {
+                store.podcast_download_update(&d)?;
+                store.set_meta(&identity_key, &receipt)
+            })?;
+        }
         store.podcast_download_transaction(id, |current| {
             if !current.is_some_and(|row| {
                 row.generation == d.generation && row.phase() == DownloadState::Downloading
@@ -574,4 +643,90 @@ pub(crate) fn set_cli_progress(enabled: bool) {
 }
 fn expected_download_progress() -> bool {
     CLI_PROGRESS.get()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{Server, config, fixture, response};
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn unmarked_publication_recovers_after_the_completion_write_fails() -> Result<()> {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let audio = fixture("libmp3lame", "mp3");
+        let body = audio.clone();
+        let server = Server::new(move |_, stream| {
+            count.fetch_add(1, Ordering::Relaxed);
+            response(stream, 200, "audio/mpeg", &body);
+        });
+        for (linked, changed) in [(false, false), (true, false), (true, true)] {
+            let before = requests.load(Ordering::Relaxed);
+            let root = tempfile::tempdir()?;
+            let mut config = config(root.path());
+            let db = config.data_dir.join("radio.db");
+            let store = Store::open(&db)?;
+            let preview = Preview {
+                feed: Feed {
+                    url: format!("{}/feed", server.url),
+                    ..Default::default()
+                },
+                episodes: vec![Episode {
+                    guid: Some("episode".into()),
+                    url: format!("{}/audio", server.url),
+                    ..Default::default()
+                }],
+            };
+            let feed = store.podcast_subscribe(&preview, &preview.feed.url)?;
+            let episode = store.podcast_episodes(&feed.id)?.remove(0);
+            let path = download_path(&config, &episode.id);
+            let stop = Arc::default();
+            store.conn.execute_batch("CREATE TRIGGER fail_complete BEFORE UPDATE ON podcast_downloads
+                WHEN json_extract(NEW.json,'$.state')='complete' BEGIN SELECT RAISE(ABORT,'injected completion failure'); END;")?;
+            // Same stamp result as EOPNOTSUPP, including on test filesystems with xattrs.
+            let err = run(&config, &store, &episode.id, &stop, None, |file| {
+                let m = file.metadata()?;
+                Ok(format!("{}:{}", m.dev(), m.ino()))
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("injected completion failure"));
+            assert_eq!(fs::read(&path)?, audio);
+            assert_eq!(requests.load(Ordering::Relaxed), before + 1);
+            if linked {
+                fs::hard_link(&path, path.with_extension("part"))?;
+            }
+            if changed {
+                fs::write(&path, vec![0x53; audio.len()])?;
+            } else {
+                config.settings.ffprobe = "/missing-probe".into();
+            }
+            store.conn.execute_batch("DROP TRIGGER fail_complete")?;
+            drop(store);
+            let reopened = Store::open(&db)?;
+            let resumed = foreground(&config, &reopened, &episode.id, &stop)?;
+            assert_eq!(resumed.phase(), DownloadState::Complete);
+            assert_eq!(fs::read(&resumed.path)?, audio);
+            assert!(!path.with_extension("part").exists());
+            if changed {
+                assert_ne!(Path::new(&resumed.path), path);
+                assert_eq!(fs::read(&path)?, vec![0x53; audio.len()]);
+                assert_eq!(requests.load(Ordering::Relaxed), before + 2);
+            } else {
+                assert_eq!(Path::new(&resumed.path), path);
+                assert_eq!(requests.load(Ordering::Relaxed), before + 1);
+                let removed = manage(
+                    &config,
+                    &reopened,
+                    Action::Downloads {
+                        action: DownloadAction::Remove { id: episode.id },
+                    },
+                    &stop,
+                )?;
+                assert_eq!(removed["state"], "removed");
+                assert_eq!(fs::read(path)?, audio);
+            }
+        }
+        Ok(())
+    }
 }

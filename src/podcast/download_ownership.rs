@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 use uuid::Uuid;
 
@@ -31,8 +32,7 @@ pub(super) fn stamp(file: &fs::File) -> io::Result<String> {
             Err(error) => return Err(error.into()),
         }
     }
-    // A filesystem without user attributes still supports downloads. Keep the
-    // legacy identity for read-only reuse; it cannot authorize deletion.
+    // The caller adds a content digest before publication on this filesystem.
     Ok(identity)
 }
 
@@ -55,6 +55,94 @@ pub(super) fn inspect(path: &Path, recorded: Option<&str>) -> io::Result<Ownersh
         return Ok(Ownership::Verified);
     }
     Ok(Ownership::Unverified)
+}
+
+// Unmarked media can prove its contents for read-only publication recovery.
+// A matching digest never authorizes moving or deleting the file.
+pub(super) fn content_receipt(file: &fs::File, stop: &AtomicBool) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::FileExt;
+    let meta = file.metadata()?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut offset = 0;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(crate::error::DomainError::new(crate::error::ErrorCode::Cancelled).into());
+        }
+        let n = file.read_at(&mut buffer, offset)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+        offset += n as u64;
+    }
+    anyhow::ensure!(
+        offset == meta.len(),
+        "{}",
+        crate::t!("podcast_invalid_download")
+    );
+    Ok(format!(
+        "{}:{}:sha256:{:x}",
+        meta.dev(),
+        meta.ino(),
+        hash.finalize()
+    ))
+}
+
+pub(super) fn matches_receipt(
+    path: &Path,
+    recorded: Option<&str>,
+    bytes: u64,
+    stop: &AtomicBool,
+) -> anyhow::Result<bool> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some((identity, _)) = recorded.and_then(|s| s.split_once(":sha256:")) else {
+        return Ok(false);
+    };
+    let file = match fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) || e.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.len() != bytes
+        || identity != format!("{}:{}", meta.dev(), meta.ino())
+        || Some(content_receipt(&file, stop)?.as_str()) != recorded
+    {
+        return Ok(false);
+    }
+    // Hashing can take a while. The public name must still identify the
+    // contents we read, including when another writer edited the same inode.
+    let named = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    Ok((
+        meta.dev(),
+        meta.ino(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        meta.len(),
+    ) == (
+        named.dev(),
+        named.ino(),
+        named.ctime(),
+        named.ctime_nsec(),
+        named.len(),
+    ))
 }
 
 pub(super) fn marked_identity(recorded: &str) -> Option<(&str, Uuid)> {
