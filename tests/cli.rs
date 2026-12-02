@@ -874,6 +874,15 @@ fn owned_children_exit_after_frontend_sigkill() {
 
 #[test]
 fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
+    fn drain(master: &mut fs::File, output: &mut String) {
+        let mut buffer = [0; 8192];
+        while let Ok(n) = master.read(&mut buffer) {
+            if n == 0 {
+                break;
+            }
+            output.push_str(&String::from_utf8_lossy(&buffer[..n]));
+        }
+    }
     for mode in ["q", "ctrl-c", "sigterm"] {
         let dir = tempfile::tempdir().unwrap();
         let config = support::config(dir.path());
@@ -946,18 +955,15 @@ fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
             .stderr(slave.try_clone().unwrap())
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut output = String::new();
-        let mut buffer = [0; 8192];
         let rendered = if mode == "sigterm" {
             "radio"
         } else {
             "SecondEpisode"
         };
         while !output.contains(rendered) && Instant::now() < deadline {
-            if let Ok(n) = master.read(&mut buffer) {
-                output.push_str(&String::from_utf8_lossy(&buffer[..n]));
-            }
+            drain(&mut master, &mut output);
             thread::sleep(Duration::from_millis(20));
         }
         assert!(output.contains(rendered), "TUI did not render: {output}");
@@ -967,6 +973,7 @@ fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
                 .contains("/audio.mp3")
             {
                 assert!(Instant::now() < deadline, "TUI did not start episode audio");
+                drain(&mut master, &mut output);
                 thread::sleep(Duration::from_millis(20));
             }
         }
@@ -980,6 +987,7 @@ fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
                     Instant::now() < deadline,
                     "Enter did not play the selected feed episode"
                 );
+                drain(&mut master, &mut output);
                 thread::sleep(Duration::from_millis(20));
             }
             for sequence in output.split("\x1b[").skip(1) {
@@ -994,6 +1002,7 @@ fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
                 .is_none_or(|log| !log.contains("\"pause\",false"))
             {
                 assert!(Instant::now() < deadline, "second episode did not start");
+                drain(&mut master, &mut output);
                 thread::sleep(Duration::from_millis(20));
             }
             master.write_all(b":podcast seek 0:07\r\x1b[1;3C").unwrap();
@@ -1008,6 +1017,7 @@ fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
                     Instant::now() < deadline,
                     "missing direct episode seek: {log}"
                 );
+                drain(&mut master, &mut output);
                 thread::sleep(Duration::from_millis(20));
             }
         }
@@ -1038,7 +1048,7 @@ fn tui_restores_terminal_on_quit_ctrl_c_and_sigterm() {
                 child.wait().unwrap();
                 panic!("TUI did not exit: {mode}");
             }
-            let _ = master.read(&mut buffer);
+            drain(&mut master, &mut output);
             thread::sleep(Duration::from_millis(20));
         }
         unsafe {
