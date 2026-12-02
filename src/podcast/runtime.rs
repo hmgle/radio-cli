@@ -1150,6 +1150,11 @@ mod cleanup_tests {
         for (i, episode) in episodes.iter().enumerate() {
             let path = if i == 3 {
                 dir.path().join("external.mp3")
+            } else if i == 0 {
+                let original = download_path(&config, &episode.id);
+                std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+                std::fs::write(&original, b"legacy audio").unwrap();
+                original.with_extension(format!("{}.audio", uuid::Uuid::new_v4()))
             } else {
                 download_path(&config, &episode.id)
             };
@@ -1218,6 +1223,10 @@ mod cleanup_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!paths[0].exists());
+        assert_eq!(
+            std::fs::read(download_path(&config, &episodes[0].id)).unwrap(),
+            b"legacy audio"
+        );
         for path in &paths[1..] {
             assert!(path.is_file(), "{}", path.display());
         }

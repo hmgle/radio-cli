@@ -7,6 +7,8 @@ const MARKER: &std::ffi::CStr = c"user.radio-cli.download-id";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Ownership {
     Missing,
+    // A pre-marker record can be reused for reads if its media still matches.
+    Legacy,
     Unverified,
     Verified,
 }
@@ -24,6 +26,8 @@ pub(super) fn stamp(file: &fs::File) -> io::Result<String> {
                 return Ok(format!("{identity}:{marker}"));
             }
             Err(rustix::io::Errno::NOTSUP) => (),
+            #[cfg(target_os = "macos")]
+            Err(rustix::io::Errno::OPNOTSUPP) => (),
             Err(error) => return Err(error.into()),
         }
     }
@@ -37,10 +41,16 @@ pub(super) fn inspect(path: &Path, recorded: Option<&str>) -> io::Result<Ownersh
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Ownership::Missing),
         result => result?,
     };
-    if meta.is_file()
-        && let Some((identity, token)) = recorded.and_then(|s| s.rsplit_once(':'))
+    if !meta.is_file() {
+        return Ok(Ownership::Unverified);
+    }
+    let identity = format!("{}:{}", meta.dev(), meta.ino());
+    if recorded.is_none() || recorded == Some(&identity) {
+        return Ok(Ownership::Legacy);
+    }
+    if let Some((expected, token)) = recorded.and_then(|s| s.rsplit_once(':'))
+        && expected == identity
         && let Ok(token) = Uuid::parse_str(token)
-        && identity == format!("{}:{}", meta.dev(), meta.ino())
         && has_marker(path, token)?
     {
         return Ok(Ownership::Verified);
@@ -59,7 +69,9 @@ fn has_marker(path: &Path, token: Uuid) -> io::Result<bool> {
     let mut value = [0; 16];
     match lgetxattr(path, MARKER, &mut value[..]) {
         Ok(n) => Ok(&value[..n] == token.as_bytes()),
-        Err(ABSENT | Errno::NOTSUP | Errno::NOENT | Errno::RANGE) => Ok(false),
+        Err(ABSENT | Errno::NOTSUP | Errno::NOENT | Errno::RANGE | Errno::ACCESS) => Ok(false),
+        #[cfg(target_os = "macos")]
+        Err(Errno::OPNOTSUPP) => Ok(false),
         Err(error) => Err(error.into()),
     }
 }

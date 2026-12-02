@@ -590,7 +590,7 @@ fn stale_downloads_are_skipped_for_playback_and_replaced_on_download() {
         .unwrap();
     assert!(output.status.success());
     let new_audio = output.stdout;
-    for changed in ["url", "bytes", "duration", "legacy", "missing"] {
+    for changed in ["url", "bytes", "duration", "missing_media", "missing"] {
         let serve_new = Arc::new(AtomicBool::new(false));
         let flag = serve_new.clone();
         let old = old_audio.clone();
@@ -632,7 +632,7 @@ fn stale_downloads_are_skipped_for_playback_and_replaced_on_download() {
             "url" => p.episodes[0].url = format!("{}/new.mp3", server.url),
             "bytes" => p.episodes[0].bytes = Some(new_audio.len() as u64),
             "duration" => p.episodes[0].duration_ms = Some(8000),
-            "legacy" => {
+            "missing_media" => {
                 let mut value = serde_json::to_value(&old_download).unwrap();
                 value.as_object_mut().unwrap().remove("media");
                 engine
@@ -681,6 +681,96 @@ fn stale_downloads_are_skipped_for_playback_and_replaced_on_download() {
         engine.play_episode(&episode.id, false, None).unwrap();
         assert_eq!(engine.status().source_url, new_download.path, "{changed}");
         engine.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn stale_main_download_upgrades_to_a_separate_managed_file() {
+    let audio = support::fixture("libmp3lame", "mp3");
+    let expected = audio.clone();
+    let server = support::Server::new(move |_, s| support::response(s, 200, "audio/mpeg", &audio));
+    for scenario in ["download", "resume", "interrupted"] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = support::config(dir.path());
+        let db = config.data_dir.join("radio.db");
+        let store = Store::open(&db).unwrap();
+        let mut p = preview(&server.url);
+        p.episodes[0].duration_ms = Some(1000);
+        p.episodes[0].bytes = Some(8403);
+        let feed = store.podcast_subscribe(&p, &p.feed.url).unwrap();
+        let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
+        // Captured from a real 40fc5a9 download. Bind its paths and IDs to
+        // this run, and insert its raw JSON without any newer ownership data.
+        let mut row: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/podcast-download-40fc5a9.json")).unwrap();
+        let path = podcast::download_path(&config, &episode.id);
+        row["episode_id"] = serde_json::json!(episode.id);
+        row["path"] = serde_json::json!(path);
+        row["url"] = serde_json::json!(episode.url);
+        row["media"]["url"] = row["url"].clone();
+        let original = include_bytes!("fixtures/podcast-download-40fc5a9.mp3").as_slice();
+        assert_eq!(row["bytes"].as_u64().unwrap(), original.len() as u64);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, original).unwrap();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "INSERT INTO podcast_downloads(episode_id,json) VALUES(?1,?2)",
+                rusqlite::params![episode.id, row.to_string()],
+            )
+            .unwrap();
+        p.episodes[0].duration_ms = Some(2000);
+        store.podcast_refresh_merge(&feed, Some(p)).unwrap();
+        let stop = Arc::default();
+        let remove = || {
+            podcast::manage(
+                &config,
+                &store,
+                Action::Downloads {
+                    action: podcast::DownloadAction::Remove {
+                        id: episode.id.clone(),
+                    },
+                },
+                &stop,
+            )
+            .unwrap()
+        };
+        let action = if scenario == "resume" {
+            remove();
+            Action::Downloads {
+                action: podcast::DownloadAction::Resume {
+                    id: episode.id.clone(),
+                },
+            }
+        } else {
+            Action::Download {
+                id: episode.id.clone(),
+            }
+        };
+        let mut recovery_config = config.clone();
+        if scenario == "interrupted" {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch("CREATE TRIGGER fail_completion BEFORE UPDATE ON podcast_downloads
+                WHEN json_extract(NEW.json,'$.state')='complete' BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+            assert!(podcast::manage(&config, &store, action.clone(), &stop).is_err());
+            let published = store.podcast_download(&episode.id).unwrap().unwrap().path;
+            assert_ne!(std::path::Path::new(&published), path);
+            assert_eq!(std::fs::read(&published).unwrap(), expected);
+            conn.execute_batch("DROP TRIGGER fail_completion").unwrap();
+            recovery_config.settings.ffprobe = "/missing-probe".into();
+        }
+        let updated = podcast::manage(&recovery_config, &store, action, &stop).unwrap();
+        let fresh = std::path::Path::new(updated["path"].as_str().unwrap());
+        assert_ne!(fresh, path);
+        assert_eq!(std::fs::read(fresh).unwrap(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(
+            podcast::download(&config, &episode.id, &stop).unwrap().path,
+            fresh.to_str().unwrap()
+        );
+        assert_eq!(remove()["state"], "removed");
+        assert!(!fresh.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 }
 

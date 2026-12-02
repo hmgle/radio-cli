@@ -25,6 +25,20 @@ pub fn download_path(config: &Config, id: &str) -> PathBuf {
         .join(format!("{id}.audio"))
 }
 
+// A collision uses <episode>.<uuid>.audio in the configured download directory.
+fn managed_destination(default: &Path, path: &Path) -> bool {
+    if path == default {
+        return true;
+    }
+    let stem = path.with_extension("");
+    path.extension() == default.extension()
+        && stem
+            .extension()
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| uuid::Uuid::try_parse(v).is_ok())
+        && stem.with_extension("audio") == default
+}
+
 pub(super) fn remove(config: &Config, store: &Store, download: &mut Download) -> Result<()> {
     remove_download(config, store, download, false).map(|_| ())
 }
@@ -48,12 +62,12 @@ fn remove_download(
     let identity_key = format!("podcast_download_inode:{}", download.episode_id);
     let verified = store.meta(&identity_key)?;
     let ownership = download_ownership::inspect(&path, verified.as_deref())?;
-    if automatic && ownership == Ownership::Unverified {
+    if automatic && matches!(ownership, Ownership::Unverified | Ownership::Legacy) {
         return Ok(false);
     }
-    let part = path.with_extension("part");
-    if part != path {
-        remove_if_present(&part)?;
+    let default = path.with_file_name(format!("{}.audio", download.episode_id));
+    if managed_destination(&default, &path) {
+        remove_if_present(&default.with_extension("part"))?;
     }
     if ownership == Ownership::Verified {
         remove_if_present(&path)?;
@@ -81,7 +95,7 @@ pub(super) fn cleanup(config: &Config, store: &Store, id: &str) -> Result<bool> 
             return Ok(false);
         };
         if download.phase() != DownloadState::Complete
-            || Path::new(&download.path) != download_path(config, id)
+            || !managed_destination(&download_path(config, id), Path::new(&download.path))
         {
             return Ok(false);
         }
@@ -182,15 +196,21 @@ fn run(
     stop: &Arc<AtomicBool>,
     previous: Option<Download>,
 ) -> Result<Download> {
-    let final_path = download_path(config, id);
-    let part = final_path.with_extension("part");
+    let default = download_path(config, id);
+    // Resume the same staging file even when the final name has to change.
+    let part = default.with_extension("part");
     let exists = previous.is_some();
     let mut d = previous.unwrap_or_else(|| Download {
         episode_id: id.into(),
         ..Default::default()
     });
     let previously_complete = d.phase() == DownloadState::Complete;
-    let previous_path = d.path.clone();
+    let previous_path = PathBuf::from(&d.path);
+    let mut final_path = if managed_destination(&default, &previous_path) {
+        previous_path.clone()
+    } else {
+        default.clone()
+    };
     d.set_phase(DownloadState::Downloading);
     d.error = None;
     d.retry_at = None;
@@ -221,16 +241,12 @@ fn run(
             crate::files::publish_noclobber(&part, &final_path)?;
         }
         if final_path.is_file()
-            && previous_path == d.path
+            && previous_path == final_path
             && d.bytes > 0
             && fs::metadata(&final_path)?.len() == d.bytes
             && !part.exists()
             && (ownership == Ownership::Verified
-                || (previously_complete
-                    && verified
-                        .as_deref()
-                        .is_none_or(|id| id.matches(':').count() < 2)
-                    && d.matches_media(&e)))
+                || (ownership == Ownership::Legacy && previously_complete && d.matches_media(&e)))
         {
             if d.matches_media(&e) {
                 d.set_phase(DownloadState::Complete);
@@ -239,6 +255,13 @@ fn run(
             // Remove our obsolete completed file before recording a new media
             // snapshot, so a crash cannot relabel the old file as the new one.
             fs::remove_file(&final_path)?;
+        } else if ownership != Ownership::Missing {
+            // An occupied legacy or foreign path cannot be safely replaced.
+            // Save the new destination before attaching any new media or bytes
+            // to the row, so retries and post-publication recovery use it too.
+            final_path = default.with_extension(format!("{}.audio", uuid::Uuid::new_v4()));
+            d.path = final_path.to_string_lossy().into_owned();
+            store.podcast_download_update(&d)?;
         }
         let existing = fs::metadata(&part).map_or(0, |m| m.len());
         let offset = if d.matches_media(&e)
