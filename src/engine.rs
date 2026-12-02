@@ -841,9 +841,9 @@ impl Engine {
                 self.session.status.recording_state,
                 RecordingState::Probing | RecordingState::Recording | RecordingState::Finalizing
             )
+            && !self.recording.busy()
             && self.playback.source_kind != playback::SourceKind::Local
             && self.playback.retiring.is_empty()
-            && self.recording.retiring_probes.is_empty()
             && !self.session.status.title.is_empty())
         .then_some(self.session.status.station.as_ref())
         .flatten()
@@ -886,9 +886,7 @@ impl Engine {
             .recording
             .toggle_recording(&mut self.session, &self.playback);
         if let Err(error) = &result
-            && self.recording.recorder.is_none()
-            && self.recording.recording_probe.is_none()
-            && self.recording.finalizing.is_none()
+            && !self.recording.busy()
         {
             self.session.status.recording_state = RecordingState::Failed {
                 reason: format!("{error:#}"),
@@ -906,9 +904,7 @@ impl Engine {
             self.recording
                 .record_current(&mut self.session, &self.playback, duration, dir);
         if let Err(error) = &result
-            && self.recording.recorder.is_none()
-            && self.recording.recording_probe.is_none()
-            && self.recording.finalizing.is_none()
+            && !self.recording.busy()
         {
             self.session.status.recording_state = RecordingState::Failed {
                 reason: format!("{error:#}"),
@@ -927,9 +923,7 @@ impl Engine {
             .recording
             .standalone_record(&mut self.session, uuid, duration, dir);
         if let Err(error) = &result
-            && self.recording.recorder.is_none()
-            && self.recording.recording_probe.is_none()
-            && self.recording.finalizing.is_none()
+            && !self.recording.busy()
         {
             self.session.status.recording_state = RecordingState::Failed {
                 reason: format!("{error:#}"),
@@ -1993,6 +1987,41 @@ mod tests {
         }
         assert!(engine.shutdown().is_err());
         assert!(engine.session.persistence.is_none());
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn retiring_recording_probe_blocks_every_start_without_changing_display_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine =
+            Engine::new(crate::test_support::config(dir.path()), Arc::default()).unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        engine.recording.retiring_probes.push(
+            Background::start("test-retiring", move |_| {
+                wait.recv().unwrap();
+                Ok(serde_json::Value::Null)
+            })
+            .unwrap(),
+        );
+        for result in [
+            engine.record_current(None, None),
+            engine.standalone_record("absent", None, None),
+            engine.toggle_recording(),
+        ] {
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast_ref::<DomainError>()
+                    .unwrap()
+                    .code,
+                ErrorCode::RecordingBusy
+            );
+            assert!(matches!(
+                engine.status().recording_state,
+                RecordingState::Idle
+            ));
+        }
+        done.send(()).unwrap();
         engine.shutdown().unwrap();
     }
 
