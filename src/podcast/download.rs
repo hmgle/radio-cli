@@ -143,6 +143,12 @@ pub(super) fn scheduled(
         .ok_or_else(|| DomainError::new(ErrorCode::Cancelled))?;
     run(config, &store, &expected.episode_id, stop, Some(claimed))
 }
+fn file_identity(path: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path)?;
+    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+}
+
 fn run(
     config: &Config,
     store: &Store,
@@ -178,15 +184,29 @@ fn run(
                 final_path.parent().unwrap().display()
             )
         })?;
+        let identity_key = format!("podcast_download_inode:{id}");
+        let verified = store.meta(&identity_key)?;
+        if let Some(expected) = &verified
+            && part.exists()
+            && final_path.exists()
+            && file_identity(&part)? == *expected
+            && file_identity(&final_path)? == *expected
+        {
+            // A hard-link publication was interrupted before removing the part.
+            crate::files::publish_noclobber(&part, &final_path)?;
+        }
         if final_path.is_file()
             && previous_path == d.path
             && d.bytes > 0
             && fs::metadata(&final_path)?.len() == d.bytes
             && !part.exists()
+            && verified
+                .as_ref()
+                .is_none_or(|expected| file_identity(&final_path).as_ref().ok() == Some(expected))
         {
             if d.matches_media(&e) {
                 d.state = "complete".into();
-                return Ok(());
+                return store.podcast_download_update(&d);
             }
             // Remove our obsolete completed file before recording a new media
             // snapshot, so a crash cannot relabel the old file as the new one.
@@ -406,18 +426,32 @@ fn run(
         if !String::from_utf8_lossy(&output).contains("audio") {
             return Err(error(crate::t!("podcast_invalid_download")));
         }
-        if final_path.exists() {
-            return Err(error(crate::t!("podcast_file_exists")));
-        }
-        if let Some(current) = store.podcast_download(id)?
-            && matches!(current.state.as_str(), "paused" | "cancelled")
-        {
-            d.state = current.state;
-            return Err(DomainError::new(ErrorCode::Cancelled).into());
-        }
-        store.podcast_download_update(&d)?;
-        fs::rename(&part, &final_path)?;
-        d.state = "complete".into();
+        // Commit the verified bytes and inode before crossing the filesystem
+        // boundary, so a restart can recognize the published file.
+        store.podcast_download_transaction(id, |_| {
+            store.podcast_download_update(&d)?;
+            store.set_meta(&identity_key, &file_identity(&part)?)
+        })?;
+        store.podcast_download_transaction(id, |current| {
+            if !current
+                .is_some_and(|row| row.generation == d.generation && row.state == "downloading")
+                || stop.load(Ordering::Relaxed)
+            {
+                return Err(DomainError::new(ErrorCode::Cancelled).into());
+            }
+            crate::files::publish_noclobber(&part, &final_path).map_err(|err| {
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+                {
+                    error(crate::t!("podcast_file_exists"))
+                } else {
+                    err
+                }
+            })?;
+            d.state = "complete".into();
+            store.podcast_download_update(&d)
+        })?;
         Ok(())
     })();
     if expected_download_progress() {
@@ -428,6 +462,9 @@ fn run(
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "?".into())
         );
+    }
+    if result.is_ok() {
+        return Ok(d);
     }
     if let Err(e) = &result {
         if !matches!(d.state.as_str(), "paused" | "cancelled") {

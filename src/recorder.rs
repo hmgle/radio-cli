@@ -164,59 +164,6 @@ pub fn sidecar(record: &Recording) -> Result<()> {
     Ok(())
 }
 
-// Linux can publish without requiring hard-link support from the filesystem.
-fn publish(partial: &Path, final_path: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    let publication = {
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        let from = CString::new(partial.as_os_str().as_bytes())?;
-        let to = CString::new(final_path.as_os_str().as_bytes())?;
-        let result = unsafe {
-            // musl does not expose a renameat2 wrapper on every toolchain.
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                from.as_ptr(),
-                libc::AT_FDCWD,
-                to.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    };
-    #[cfg(not(target_os = "linux"))]
-    let publication = fs::hard_link(partial, final_path);
-
-    if let Err(error) = publication {
-        if error.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(error.into());
-        }
-        use std::os::unix::fs::MetadataExt;
-        let source = fs::symlink_metadata(partial)?;
-        let target = fs::symlink_metadata(final_path)?;
-        // A crash between linking and unlinking leaves two names for the same
-        // file. Resume only that case; equal contents or a symlink are not proof
-        // that the existing destination belongs to this recording.
-        if partial == final_path
-            || !source.is_file()
-            || !target.is_file()
-            || source.dev() != target.dev()
-            || source.ino() != target.ino()
-        {
-            return Err(error.into());
-        }
-        fs::remove_file(partial)?;
-        return Ok(());
-    }
-    #[cfg(not(target_os = "linux"))]
-    fs::remove_file(partial)?;
-    Ok(())
-}
-
 fn complete_finalization(store: &Store, record: &mut Recording) -> Result<()> {
     let partial = PathBuf::from(&record.path);
     let final_path = PathBuf::from(
@@ -226,7 +173,7 @@ fn complete_finalization(store: &Store, record: &mut Recording) -> Result<()> {
             .context(DomainError::new(ErrorCode::FinalPathMissing))?,
     );
     if partial.exists() {
-        publish(&partial, &final_path).with_context(|| {
+        crate::files::publish_noclobber(&partial, &final_path).with_context(|| {
             DomainError::new(ErrorCode::RecordingPublish)
                 .with("id", &record.id)
                 .with("path", partial.display())
@@ -827,7 +774,7 @@ mod tests {
                 fs::hard_link(&r.path, r.final_path.as_ref().unwrap()).unwrap();
             }
             if phase >= 2 {
-                publish(
+                crate::files::publish_noclobber(
                     Path::new(&r.path),
                     Path::new(r.final_path.as_ref().unwrap()),
                 )

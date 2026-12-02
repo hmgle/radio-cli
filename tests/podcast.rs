@@ -768,6 +768,54 @@ fn download_keeps_its_original_media_snapshot_when_refreshed_in_flight() {
 }
 
 #[test]
+fn download_publication_preserves_a_competing_file_and_recovers_a_failed_commit() {
+    use std::os::unix::fs::PermissionsExt;
+    let audio = support::fixture("libmp3lame", "mp3");
+    let bytes = audio.clone();
+    let server =
+        support::Server::new(move |_, stream| support::response(stream, 200, "audio/mpeg", &bytes));
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = support::config(dir.path());
+    let db = config.data_dir.join("radio.db");
+    let store = Store::open(&db).unwrap();
+    let feed = store
+        .podcast_subscribe(&preview(&server.url), &server.url)
+        .unwrap();
+    let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
+    let target = podcast::download_path(&config, &episode.id);
+    let probe = dir.path().join("probe");
+    let real_probe = config.settings.ffprobe.clone();
+    std::fs::write(
+        &probe,
+        format!(
+            "#!/bin/sh\nprintf foreign > '{}'\necho audio\n",
+            target.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    config.settings.ffprobe = probe.to_string_lossy().into_owned();
+    let stop = Arc::default();
+    assert!(podcast::download(&config, &episode.id, &stop).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+    std::fs::remove_file(&target).unwrap();
+    config.settings.ffprobe = real_probe;
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail_complete BEFORE UPDATE ON podcast_downloads
+        WHEN json_extract(NEW.json,'$.state')='complete' BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    assert!(podcast::download(&config, &episode.id, &stop).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), audio);
+    conn.execute_batch("DROP TRIGGER fail_complete").unwrap();
+    config.settings.ffprobe = "/does-not-exist".into();
+    assert_eq!(
+        podcast::download(&config, &episode.id, &stop)
+            .unwrap()
+            .state,
+        "complete"
+    );
+}
+
+#[test]
 fn download_publishes_verified_media_and_reuses_completed_file() {
     let audio = support::fixture("libmp3lame", "mp3");
     let bytes = audio.len();
