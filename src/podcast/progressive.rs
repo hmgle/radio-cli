@@ -20,6 +20,7 @@ use std::{
 
 const WINDOW: u64 = 15_000;
 const CONTEXT: u64 = 1_000;
+const CACHE_LIMIT: usize = 10 * 1024 * 1024;
 
 pub(crate) struct Captions {
     pub episode: Episode,
@@ -131,9 +132,37 @@ fn read(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
     if !path.exists() {
         return Ok(None);
     }
-    let mut partial: Partial = serde_json::from_slice(&transcript::read(&path)?)?;
-    if partial.version != 1 || partial.media != episode.media() {
+    let data = transcript::read(&path)?;
+    let mut values = serde_json::Deserializer::from_slice(&data).into_iter::<Partial>();
+    let mut partial = values
+        .next()
+        .transpose()?
+        .ok_or_else(|| error(crate::t!("podcast_subtitle_invalid")))?;
+    if !matches!(partial.version, 1 | 2) || partial.media != episode.media() {
         return Ok(None);
+    }
+    let tail = &data[values.byte_offset()..];
+    if partial.version == 1 {
+        ensure!(
+            tail.iter().all(u8::is_ascii_whitespace),
+            error(crate::t!("podcast_subtitle_invalid"))
+        );
+    } else {
+        // Only newline-terminated records have committed. A crash can tear the
+        // final append; the next recognition session compacts this prefix.
+        for line in tail.split_inclusive(|b| *b == b'\n') {
+            if !line.ends_with(b"\n") || line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let (index, end, cues): (u64, Option<u64>, Vec<Segment>) =
+                serde_json::from_slice(line)?;
+            ensure!(
+                partial.windows.insert(index),
+                error(crate::t!("podcast_subtitle_invalid"))
+            );
+            partial.end_ms = end;
+            partial.segments.extend(cues);
+        }
     }
     ensure!(
         partial.windows.len() <= 100_000 && partial.windows.iter().all(|i| *i <= u64::MAX / WINDOW),
@@ -150,9 +179,10 @@ fn save(config: &Config, episode: &Episode, partial: &Partial) -> Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
-        let data = serde_json::to_vec(partial)?;
+        let mut data = serde_json::to_vec(partial)?;
+        data.push(b'\n');
         ensure!(
-            data.len() <= 10 * 1024 * 1024,
+            data.len() <= CACHE_LIMIT,
             error(crate::t!("podcast_subtitle_invalid"))
         );
         let mut file = fs::OpenOptions::new()
@@ -166,6 +196,28 @@ fn save(config: &Config, episode: &Episode, partial: &Partial) -> Result<()> {
     })();
     let _ = fs::remove_file(tmp);
     result
+}
+
+fn save_window(
+    config: &Config,
+    episode: &Episode,
+    partial: &mut Partial,
+    index: u64,
+    cues: Vec<Segment>,
+) -> Result<()> {
+    let mut record = serde_json::to_vec(&(index, partial.end_ms, &cues))?;
+    record.push(b'\n');
+    merge(&mut partial.segments, cues);
+    partial.windows.insert(index);
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(path(config, episode))?;
+    if file.metadata()?.len() + record.len() as u64 > CACHE_LIMIT as u64 {
+        return save(config, episode, partial);
+    }
+    file.write_all(&record)?;
+    file.sync_data()?;
+    Ok(())
 }
 
 pub(crate) fn generate(
@@ -196,6 +248,8 @@ pub(crate) fn generate(
         super::feed::url(&episode.url, None)?.to_string()
     };
     let mut recognizer = ChunkRecognizer::start(config, stop)?;
+    partial.version = 2;
+    save(config, episode, &partial)?;
     while let Some(index) = partial.next(captions.position.load(Ordering::Relaxed)) {
         transcript::check(stop)?;
         ensure!(
@@ -242,9 +296,7 @@ pub(crate) fn generate(
             store.podcast_episode(&episode.id)?.media() == episode.media(),
             error(crate::t!("podcast_subtitle_changed"))
         );
-        merge(&mut partial.segments, received);
-        partial.windows.insert(index);
-        save(config, episode, &partial)?;
+        save_window(config, episode, &mut partial, index, received)?;
         progress.store(origin + WINDOW, Ordering::Relaxed);
     }
     transcript::save(
@@ -362,6 +414,44 @@ mod tests {
         partial.windows.extend(0..240);
         assert_eq!(partial.next(3_601_000), None);
     }
+    #[test]
+    fn window_journal_recovers_completed_records_after_a_torn_append() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = crate::test_support::config(dir.path());
+        let episode = Episode {
+            id: "journal".into(),
+            ..Default::default()
+        };
+        let mut partial = Partial {
+            version: 2,
+            media: episode.media(),
+            ..Default::default()
+        };
+        save(&config, &episode, &partial)?;
+        let file = path(&config, &episode);
+        let base = fs::read(&file)?;
+        save_window(
+            &config,
+            &episode,
+            &mut partial,
+            2,
+            vec![cue(30_000, "later")],
+        )?;
+        save_window(&config, &episode, &mut partial, 0, vec![cue(0, "first")])?;
+        assert!(fs::read(&file)?.starts_with(&base));
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&file)?
+            .write_all(b"[1,null,[")?;
+        let mut recovered = read(&config, &episode)?.unwrap();
+        assert_eq!(recovered.next(0), Some(1));
+        assert_eq!(recovered.segments[0].text, "first");
+        save(&config, &episode, &recovered)?;
+        save_window(&config, &episode, &mut recovered, 1, vec![])?;
+        assert_eq!(read(&config, &episode)?.unwrap().windows.len(), 3);
+        Ok(())
+    }
+
     #[test]
     fn partial_cache_preserves_silent_coverage_and_rejects_changed_media() {
         let dir = tempfile::tempdir().unwrap();
