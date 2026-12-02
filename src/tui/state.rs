@@ -534,9 +534,16 @@ enum PageIntent {
     LoadCurrent,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpenedFeedView {
+    Hidden,
+    Waiting,
+    Showing,
+}
+
 pub(super) struct App {
-    pub awaiting_opened_feed: bool,
-    pub showing_opened_feed: bool,
+    pub opened_feed_view: OpenedFeedView,
+    podcast_sequence: u64,
     playback_origin: Option<(PlaybackOrigin, Focus)>,
     pub podcast_feed: Option<String>,
     pub podcast_selected: std::collections::BTreeSet<String>,
@@ -625,8 +632,8 @@ impl Default for App {
         let mut list = ListState::default();
         list.select(Some(0));
         Self {
-            awaiting_opened_feed: false,
-            showing_opened_feed: false,
+            opened_feed_view: OpenedFeedView::Hidden,
+            podcast_sequence: 0,
             playback_origin: None,
             map: Default::default(),
             last_click: None,
@@ -837,7 +844,7 @@ impl App {
         }
     }
     pub fn podcast_items<'a>(&self, view: &'a View) -> Vec<&'a super::podcast::Item> {
-        let rows = if self.showing_opened_feed {
+        let rows = if self.showing_opened_feed() {
             view.opened_feed
                 .as_ref()
                 .map_or(&[][..], |feed| feed.items.as_slice())
@@ -867,7 +874,7 @@ impl App {
         }
     }
     fn list_ready(&self, view: &View) -> bool {
-        if self.showing_opened_feed {
+        if self.showing_opened_feed() {
             return true;
         }
         if self.source.is_podcast() {
@@ -915,9 +922,20 @@ impl App {
             view.page_ready(&self.filter)
         }
     }
+    fn next_podcast_request(&mut self) -> u64 {
+        self.podcast_sequence = self.podcast_sequence.wrapping_add(1);
+        self.podcast_sequence
+    }
+    fn cancel_feed_wait(&mut self) {
+        if self.opened_feed_view == OpenedFeedView::Waiting {
+            self.opened_feed_view = OpenedFeedView::Hidden;
+        }
+    }
+    pub(super) fn showing_opened_feed(&self) -> bool {
+        self.opened_feed_view == OpenedFeedView::Showing
+    }
     fn show_opened_episode(&mut self, index: usize) {
-        self.awaiting_opened_feed = false;
-        self.showing_opened_feed = true;
+        self.opened_feed_view = OpenedFeedView::Showing;
         self.source = Source::Podcasts;
         self.focus = Focus::List;
         self.filter = Filter {
@@ -935,7 +953,7 @@ impl App {
     }
 
     pub fn reconcile(&mut self, view: &View) {
-        if self.awaiting_opened_feed
+        if self.opened_feed_view == OpenedFeedView::Waiting
             && let Some(index) = view.opened_index
         {
             self.show_opened_episode(index);
@@ -948,7 +966,7 @@ impl App {
             self.pending_jump = None;
             match result {
                 Ok((feed, offset)) => {
-                    self.showing_opened_feed = false;
+                    self.opened_feed_view = OpenedFeedView::Hidden;
                     self.source = Source::Podcasts;
                     self.podcast_collection = None;
                     self.podcast_directory = None;
@@ -986,7 +1004,7 @@ impl App {
             }
         }
 
-        if self.showing_opened_feed {
+        if self.showing_opened_feed() {
             let len = self.length(view);
             self.list
                 .select((len > 0).then(|| self.list.selected().unwrap_or(0).min(len - 1)));
@@ -1208,7 +1226,7 @@ impl App {
         let mut directory = None;
         let command = match command {
             Command::Podcast(action) if super::podcast::is_browse(&action) => {
-                let request = self.podcast_request.unwrap_or(0).wrapping_add(1);
+                let request = self.next_podcast_request();
                 podcast_request = Some(request);
                 directory = Some(super::podcast::is_transient(&action).then(|| action.clone()));
                 Command::PodcastRequest { action, request }
@@ -1225,14 +1243,14 @@ impl App {
         match sender.try_send(command) {
             Ok(()) => {
                 if browsing {
-                    self.awaiting_opened_feed = false;
+                    self.cancel_feed_wait();
                     match intent {
                         PageIntent::Navigate => self.cancel_jump(),
                         PageIntent::LoadCurrent => self.pending_jump = None,
                     }
                 }
                 if let Some(request) = podcast_request {
-                    self.showing_opened_feed = false;
+                    self.opened_feed_view = OpenedFeedView::Hidden;
                     self.podcast_request = Some(request);
                 }
                 if let Some(directory) = directory {
@@ -1247,7 +1265,7 @@ impl App {
         }
     }
     pub fn flush_search(&mut self, sender: &CommandSender) {
-        if self.showing_opened_feed {
+        if self.showing_opened_feed() {
             self.search_due = None;
             return;
         }
@@ -1687,7 +1705,7 @@ impl App {
             .source
             .is_podcast()
             .then_some(())
-            .filter(|_| !self.showing_opened_feed && self.list_ready(view))
+            .filter(|_| !self.showing_opened_feed() && self.list_ready(view))
             .and(view.podcast_page.as_ref())
             .filter(|action| super::podcast::is_transient(action))
             .map(|action| super::podcast::Snapshot {
@@ -1697,7 +1715,7 @@ impl App {
                 title: view.podcast_feed_title.clone(),
             });
         PlaybackOrigin {
-            opened_feed: self.showing_opened_feed,
+            opened_feed: self.showing_opened_feed(),
             source: self.source,
             feed: self.podcast_feed.clone(),
             filter: self.filter.clone(),
@@ -1737,7 +1755,7 @@ impl App {
     fn restore_origin(&mut self, origin: PlaybackOrigin, sender: &CommandSender) -> bool {
         if let Some(snapshot) = origin.snapshot {
             let action = snapshot.action.clone();
-            let request = self.podcast_request.unwrap_or(0).wrapping_add(1);
+            let request = self.next_podcast_request();
             if !self.send(sender, Command::RestorePodcast { snapshot, request }) {
                 return false;
             }
@@ -1748,7 +1766,11 @@ impl App {
             self.podcast_directory = None;
             self.search_due = (!origin.opened_feed).then(Instant::now);
         }
-        self.showing_opened_feed = origin.opened_feed;
+        self.opened_feed_view = if origin.opened_feed {
+            OpenedFeedView::Showing
+        } else {
+            OpenedFeedView::Hidden
+        };
         if origin.opened_feed {
             self.podcast_request = None;
         }
@@ -1884,7 +1906,7 @@ impl App {
     }
 
     fn begin_filter_edit(&mut self) {
-        self.awaiting_opened_feed = false;
+        self.cancel_feed_wait();
         if self.pending_jump.is_some()
             || self.jump_selection.is_some()
             || self.playback_origin.is_some()
@@ -1919,11 +1941,10 @@ impl App {
         sender: &CommandSender,
     ) {
         self.remember_podcast();
-        if self.showing_opened_feed {
+        if self.showing_opened_feed() {
             self.filter.query.clear();
         }
-        self.showing_opened_feed = false;
-        self.awaiting_opened_feed = false;
+        self.opened_feed_view = OpenedFeedView::Hidden;
         self.cancel_jump();
         self.positions[self.source.index()] = Some(SourcePosition {
             filter: self.filter.clone(),
@@ -2178,7 +2199,8 @@ impl App {
         if !self.list_ready(view) {
             return;
         }
-        if self.showing_opened_feed || self.source.is_podcast() && self.podcast_directory.is_some()
+        if self.showing_opened_feed()
+            || self.source.is_podcast() && self.podcast_directory.is_some()
         {
             self.move_selection(if forward { 10 } else { -10 }, view);
             return;
@@ -2369,7 +2391,7 @@ impl App {
                         self.focus = Focus::List;
                         self.flush_search(sender);
                     }
-                    Parsed::Worker(Command::Refresh) if self.showing_opened_feed => {
+                    Parsed::Worker(Command::Refresh) if self.showing_opened_feed() => {
                         self.message = crate::t!("podcast_opened_refresh").into();
                     }
                     Parsed::Worker(mut command) => {
@@ -2544,15 +2566,14 @@ impl App {
             self.jump_request = request;
             self.pending_jump = Some(PendingJump::Episode { request, id });
             self.jump_selection = None;
-            self.awaiting_opened_feed = false;
+            self.cancel_feed_wait();
             self.search_due = None;
             self.message = crate::t!("jump_loading").into();
         }
     }
     fn show_station_page(&mut self) {
         self.source = Source::Stations;
-        self.awaiting_opened_feed = false;
-        self.showing_opened_feed = false;
+        self.opened_feed_view = OpenedFeedView::Hidden;
         self.podcast_request = None;
         self.podcast_feed = None;
         self.podcast_collection = None;
@@ -2564,7 +2585,7 @@ impl App {
 
     fn jump_to_playing(&mut self, view: &View, sender: &CommandSender) {
         if let Some(index) = view.opened_index {
-            if !self.showing_opened_feed && self.playback_origin.is_none() {
+            if !self.showing_opened_feed() && self.playback_origin.is_none() {
                 self.playback_origin = Some((self.browsing_origin(view), self.focus));
             }
             self.show_opened_episode(index);
@@ -2989,7 +3010,7 @@ impl App {
             }
             return;
         }
-        if self.showing_opened_feed && key.code == KeyCode::Esc {
+        if self.showing_opened_feed() && key.code == KeyCode::Esc {
             self.switch_source(Source::Podcasts, None, sender);
             return;
         }
@@ -3080,7 +3101,7 @@ impl App {
                 return;
             }
             if key.code == KeyCode::F(5) {
-                if self.showing_opened_feed {
+                if self.showing_opened_feed() {
                     self.message = crate::t!("podcast_opened_refresh").into();
                 } else {
                     self.flush_search(sender);

@@ -788,7 +788,7 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
         let opened_feed = view
             .opened_feed
             .as_deref()
-            .filter(|_| app.showing_opened_feed);
+            .filter(|_| app.showing_opened_feed());
         let source_label = if let Some(feed) = opened_feed {
             &feed.title
         } else if app.source.is_podcast() && !view.podcast_feed_title.is_empty() {

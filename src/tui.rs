@@ -98,7 +98,9 @@ pub(crate) fn run_with_url(
         if app.search_due.is_some() {
             app.flush_search(&sender);
         }
-        app.awaiting_opened_feed = !no_probe;
+        if !no_probe {
+            app.opened_feed_view = state::OpenedFeedView::Waiting;
+        }
         engine.start_url_playback(url, no_probe)?;
     }
     let view = Arc::new(Mutex::new(View::new(engine.status().clone())));
