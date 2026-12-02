@@ -252,8 +252,15 @@ fn notes(value: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n\n")
 }
+// Feed producers use non-canonical clock fields. Keep their permissive
+// duration and chapter parsing independent of the interactive command grammar.
 fn duration(value: &str) -> Option<u64> {
-    super::parse_time(value.trim()).ok()
+    let mut seconds = 0f64;
+    for part in value.trim().split(':') {
+        seconds = seconds * 60. + part.parse::<f64>().ok()?;
+    }
+    (seconds.is_finite() && (0.0..=i64::MAX as f64 / 1000.).contains(&seconds))
+        .then_some((seconds * 1000.) as u64)
 }
 fn published(value: &str) -> Option<String> {
     let strict = |s: &str| {
@@ -431,8 +438,7 @@ pub(super) fn parse_reader(
                         ep.chapters_url = attr_url("url");
                     } else if name == "chapter"
                         && matches!(ns, ResolveResult::Bound(ns) if ns.as_ref() == "http://podlove.org/simple-chapters")
-                        && let Some(position_ms) =
-                            attrs.get("start").and_then(|v| super::parse_time(v).ok())
+                        && let Some(position_ms) = attrs.get("start").and_then(|v| duration(v))
                     {
                         ep.chapters.push(Chapter {
                             title: crate::clean_text(

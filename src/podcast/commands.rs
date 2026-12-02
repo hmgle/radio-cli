@@ -294,17 +294,61 @@ pub fn valid_speed(rate: f64) -> Result<f64> {
     Ok(rate)
 }
 pub fn parse_time(value: &str) -> Result<u64> {
-    let mut seconds = 0f64;
-    for part in value.split(':') {
-        seconds = seconds * 60.
-            + part
-                .parse::<f64>()
-                .map_err(|_| error(crate::t!("podcast_invalid_time")))?;
+    fn millis(value: &str) -> Option<u64> {
+        let (clock, fraction) = value
+            .split_once('.')
+            .map_or((value, None), |(c, f)| (c, Some(f)));
+        let mut seconds = 0u64;
+        for (index, field) in clock.split(':').enumerate() {
+            if index >= 3 || field.is_empty() || !field.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let part = field.parse::<u64>().ok()?;
+            if index > 0 && part >= 60 {
+                return None;
+            }
+            seconds = seconds.checked_mul(60)?.checked_add(part)?;
+        }
+        let mut result = seconds.checked_mul(1000)?;
+        if let Some(fraction) = fraction {
+            if fraction.is_empty() || !fraction.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            for (digit, weight) in fraction.bytes().zip([100, 10, 1]) {
+                result = result.checked_add(u64::from(digit - b'0') * weight)?;
+            }
+        }
+        (result <= i64::MAX as u64).then_some(result)
     }
-    if !seconds.is_finite() || seconds < 0. || seconds > i64::MAX as f64 / 1000. {
-        return Err(error(crate::t!("podcast_invalid_time")));
+    millis(value).ok_or_else(|| error(crate::t!("podcast_invalid_time")))
+}
+
+#[cfg(test)]
+mod time_tests {
+    #[test]
+    fn validates_user_clock_fields_before_combining_them() {
+        for (v, ms) in [
+            ("65", 65000),
+            ("01:02.3456", 62345),
+            ("2:03:04", 7384000),
+            ("9223372036854775.807", i64::MAX as u64),
+        ] {
+            assert_eq!(super::parse_time(v).unwrap(), ms);
+        }
+        for v in [
+            "1:-1",
+            "1:2:3:4",
+            "1:60",
+            "+2",
+            "1e3",
+            "1.5:20",
+            "1::20",
+            "NaN",
+            "9223372036854775.808",
+        ] {
+            assert!(super::parse_time(v).is_err(), "{v}");
+        }
     }
-    Ok((seconds * 1000.) as u64)
 }
 pub(super) fn page_result<T: Serialize>(items: &[T], total: usize, p: crate::cli::Page) -> Value {
     json!({"items":items,"total":total,"offset":p.offset,"limit":if p.all {None}else{Some(p.limit)},"has_more":p.offset.saturating_add(items.len())<total})
