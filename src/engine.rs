@@ -129,22 +129,18 @@ impl Session {
             if let Some(id) = key.strip_prefix("podcast_progress:") {
                 self.store
                     .podcast_save_progress(id, &serde_json::from_str(value)?)
-            } else if let Some(id) = key.strip_prefix("podcast_played:") {
-                self.store.podcast_played(id)
             } else {
                 self.store.set_meta(key, value)
             }
         }
     }
 
-    fn remember_play(&self, uuid: &str) -> Result<()> {
+    fn remember_play(&self, play: crate::store::Played) -> Result<()> {
         if let Some(writer) = &self.persistence {
-            writer.played(uuid)?;
-            writer.preference("pref_last_media", "station")
+            writer.played(play)
         } else {
-            self.store.played(uuid)?;
-            self.store.set_meta("pref_last_media", "station")?;
-            self.store.set_meta("pref_last_station", uuid)
+            self.store
+                .save_session(&Default::default(), &[(play, crate::timestamp::now())])
         }
     }
 }
@@ -1928,7 +1924,10 @@ mod tests {
             engine.volume(-1).unwrap();
         }
         engine.save_preference("pref_source", "favorites").unwrap();
-        engine.session.remember_play(&station.stationuuid).unwrap();
+        engine
+            .session
+            .remember_play(crate::store::Played::Station(station.stationuuid.clone()))
+            .unwrap();
         engine.stop_playback().unwrap();
         engine.tick().unwrap();
         assert!(started.elapsed() < Duration::from_millis(250));

@@ -759,13 +759,9 @@ impl PlaybackController {
                                     && !self.session_started
                                     && !self.resume_pending
                                 {
-                                    let id = episode.id.clone();
-                                    session.save_preference(
-                                        &format!("podcast_played:{id}"),
-                                        &crate::timestamp::now(),
-                                    )?;
-                                    session.save_preference("pref_last_media", "episode")?;
-                                    session.save_preference("pref_last_episode", &id)?;
+                                    session.remember_play(crate::store::Played::Episode(
+                                        episode.id.clone(),
+                                    ))?;
                                     self.session_started = true;
                                 }
                                 self.reconnect_attempts = 0;
@@ -786,7 +782,11 @@ impl PlaybackController {
                                         )
                                     {
                                         if self.source_kind != SourceKind::Ephemeral {
-                                            session.remember_play(&s.stationuuid)?;
+                                            session.remember_play(
+                                                crate::store::Played::Station(
+                                                    s.stationuuid.clone(),
+                                                ),
+                                            )?;
                                         }
                                         self.session_started = true;
                                         if self.source_kind == SourceKind::Catalog

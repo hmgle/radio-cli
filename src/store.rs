@@ -15,6 +15,11 @@ const RECORDING_ORDER: &str =
     "CASE WHEN json_valid(json) THEN json_extract(json,'$.started_at') END DESC,id DESC";
 const SCHEMA_VERSION: u32 = 11;
 
+pub(crate) enum Played {
+    Station(String),
+    Episode(String),
+}
+
 pub struct Store {
     pub(crate) conn: Connection,
 }
@@ -312,35 +317,36 @@ impl Store {
     }
 
     pub(crate) fn save_session(
-        &mut self,
+        &self,
         preferences: &std::collections::BTreeMap<String, String>,
-        plays: &[(String, String)],
+        plays: &[(Played, String)],
     ) -> Result<()> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (uuid, at) in plays {
-            tx.execute(
-                "INSERT INTO history(uuid,played_at) VALUES (?1,?2)",
-                params![uuid, at],
-            )?;
-            let threshold = tx.last_insert_rowid().saturating_sub(1000);
-            tx.execute("DELETE FROM history WHERE id<=?1", [threshold])?;
-            Self::write_meta(&tx, "pref_last_station", uuid)?;
-            Self::write_meta(&tx, "pref_last_media", "station")?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        for (play, at) in plays {
+            match play {
+                Played::Station(uuid) => {
+                    tx.execute(
+                        "INSERT INTO history(uuid,played_at) VALUES (?1,?2)",
+                        params![uuid, at],
+                    )?;
+                    let threshold = tx.last_insert_rowid().saturating_sub(1000);
+                    tx.execute("DELETE FROM history WHERE id<=?1", [threshold])?;
+                    Self::write_meta(&tx, "pref_last_station", uuid)?;
+                    Self::write_meta(&tx, "pref_last_media", "station")?;
+                }
+                Played::Episode(id) => {
+                    tx.execute(
+                        "INSERT INTO podcast_history(episode_id,played_at) VALUES (?1,?2)",
+                        params![id, at],
+                    )?;
+                    Self::write_meta(&tx, "pref_last_episode", id)?;
+                    Self::write_meta(&tx, "pref_last_media", "episode")?;
+                }
+            }
         }
         for (key, value) in preferences {
             if let Some(id) = key.strip_prefix("podcast_progress:") {
                 Self::write_podcast_progress(&tx, id, &serde_json::from_str(value)?)?;
-                continue;
-            }
-            if let Some(id) = key.strip_prefix("podcast_played:") {
-                tx.execute(
-                    "INSERT INTO podcast_history(episode_id,played_at) VALUES (?1,?2)",
-                    params![id, value],
-                )?;
-                Self::write_meta(&tx, "pref_last_episode", id)?;
-                Self::write_meta(&tx, "pref_last_media", "episode")?;
                 continue;
             }
             Self::write_meta(&tx, key, value)?;

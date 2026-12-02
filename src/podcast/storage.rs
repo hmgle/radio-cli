@@ -449,12 +449,13 @@ impl Store {
         Ok(())
     }
     pub fn podcast_played(&self, id: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO podcast_history(episode_id,played_at) VALUES (?1,?2)",
-            params![id, crate::timestamp::now()],
-        )?;
-        self.set_meta("pref_last_episode", id)?;
-        self.set_meta("pref_last_media", "episode")
+        self.save_session(
+            &Default::default(),
+            &[(
+                crate::store::Played::Episode(id.into()),
+                crate::timestamp::now(),
+            )],
+        )
     }
     pub fn podcast_download(&self, id: &str) -> Result<Option<Download>> {
         let json: Option<String> = self
@@ -1193,6 +1194,39 @@ mod tests {
         assert_eq!(value[0]["id"], episodes[0].id);
     }
 
+    #[test]
+    fn repeated_episode_starts_in_one_batch_remain_separate_events() -> Result<()> {
+        use crate::store::Played;
+        let (_dir, config, episodes) = queue_fixture();
+        let store = Store::open(&config.data_dir.join("radio.db"))?;
+        let events: Vec<_> = [0, 1, 0]
+            .map(|i| {
+                (
+                    Played::Episode(episodes[i].id.clone()),
+                    crate::timestamp::now(),
+                )
+            })
+            .into();
+        store.save_session(&Default::default(), &events)?;
+        let ids = store
+            .conn
+            .prepare("SELECT episode_id FROM podcast_history ORDER BY id")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            ids,
+            [
+                episodes[0].id.clone(),
+                episodes[1].id.clone(),
+                episodes[0].id.clone()
+            ]
+        );
+        assert_eq!(
+            store.meta("pref_last_episode")?,
+            Some(episodes[0].id.clone())
+        );
+        Ok(())
+    }
     #[test]
     fn equivalent_edits_keep_the_queue_revision_and_rows() -> Result<()> {
         let (_dir, config, episodes) = queue_fixture();
