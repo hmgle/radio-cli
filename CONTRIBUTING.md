@@ -116,6 +116,11 @@ the job. Trusted publishing uses OIDC without a `NODE_AUTH_TOKEN` secret.
   `export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"` before testing.
 - Run `uv run --no-project --python 3.12 python tests/speech_worker.py` for
   deterministic speech-buffer tests; no models or speech packages are needed.
+- Deterministic property-based tests (`bug_history_properties`, crate-internal
+  `prop_tests`) and finite-state protocol models (`formal_models`) run as part
+  of `cargo test`; set `RADIO_PROP_SEED=<u64>` to replay a specific seed.
+- Run `uv run --with z3-solver python3 scripts/verify_invariants.py` to check
+  the Z3 SMT invariant proofs.
 - The ignored `real_models_transcribe_a_local_http_fixture` test requires
   `RADIO_TEST_SPEECH_DATA` pointing at an isolated data directory with all
   three model presets installed, and `RADIO_TEST_SPEECH_WAV` pointing at local
@@ -130,6 +135,7 @@ Run the local catalog measurements with:
 ```sh
 cargo test --release --test storage catalog_benchmark -- --ignored --nocapture
 cargo test --release --test catalog_perf -- --ignored --nocapture
+cargo test --release --test perf_benchmarks -- --ignored --nocapture --test-threads=1
 # Linux only: resource sampling uses /proc.
 uv run scripts/measure_resources.py --binary target/release/radio
 ```

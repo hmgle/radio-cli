@@ -1,6 +1,6 @@
 [package]
 name = "radio-cli"
-version = "0.14.0"
+version = "0.14.1"
 edition = "2024"
 description = "A lightweight terminal radio and podcast player"
 license = "MIT"

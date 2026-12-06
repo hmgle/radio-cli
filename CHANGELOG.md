@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.14.1 — 2026-12-06
+
+- Accelerate large-catalog queries and TUI rendering: add idempotent SQLite
+  indexes for votes sorting, custom stations, country-sorted browsing,
+  unfinished recordings and continue-listening episodes; use O(1) rowid
+  rejection sampling for `random`, bounded top-K index probes for broad early
+  pages, SARGable UTF-8 range scans for facet prefix completions, single-JOIN
+  podcast library queries, skip-unchanged feed refreshes, and ASCII/scanline
+  fast paths for text cleaning, URL wrapping and map rasterization.
+- Fix edge-case panics and overflow bugs: multibyte UTF-8 whitespace before
+  `Tab` completion, narrow-terminal grapheme merging in details rendering,
+  `usize` page-number overflow on large offsets, `u64` progressive subtitle
+  window overflow, and `wrap_words` gap width overflow.
+- Tighten input validation, sanitization and redaction: reject control
+  characters in URLs, anchor directory host checks to exact or dot-delimited
+  suffixes, scope nested-URL credential redaction accurately, sanitize TUI
+  source labels, strip XML 1.0 control characters on OPML export, and require
+  ASCII digits in transcript timestamps.
+- Fix TUI and playback edge cases: support `Ctrl-f`/`Ctrl-y` scrolling and
+  reconcile filtered selection in podcast views, restore previous state when
+  `:search`, station creation or podcast loads fail, guard `Jump` when idle,
+  accept `+` duration prefixes in sleep timers, stop repeated SQLite writes
+  for already-completed episodes, block subtitle toggles while downloading,
+  ensure strictly increasing sub-millisecond speech timestamps, and match
+  multi-epoch subtitle history accurately.
+- Deduplicate shared file, storage, engine, podcast, speech and TUI helpers
+  and reduce cross-module dependency cycles.
+- Add deterministic property-based test suites covering historical bug domains,
+  Z3 invariant proofs, finite-state protocol models and opt-in release
+  benchmarks.
+- Update `pin-project-lite` from the yanked 0.2.17 release to 0.2.19.
+
+### Compatibility
+
+- The database schema remains v11 and source builds require Rust 1.89 or newer.
+- Opening an existing v11 database adds the new lookup and sorting indexes
+  automatically without changing the schema version; 0.14.0 remains able to
+  open the database.
+
 ## 0.14.0 — 2026-12-02
 
 - Open a podcast feed or Xiaoyuzhou episode link with `radio URL` in the TUI,
