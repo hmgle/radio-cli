@@ -6,11 +6,6 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::AtomicBool};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct Chapter {
-    pub title: String,
-    pub position_ms: u64,
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bookmark {
     pub id: String,
@@ -18,28 +13,7 @@ pub struct Bookmark {
     pub position_ms: u64,
     pub note: String,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ShowSettings {
-    pub speed: Option<f64>,
-    pub sort: Option<String>,
-    pub skip_back: Option<u32>,
-    pub skip_forward: Option<u32>,
-    pub skip_intro: u32,
-    pub skip_outro: u32,
-    pub completion_seconds: u32,
-    pub auto_download: bool,
-    pub auto_cleanup: bool,
-}
 impl Store {
-    pub fn podcast_settings(&self, id: &str) -> Result<ShowSettings> {
-        let id = self.podcast_feed_id(id)?;
-        Ok(self
-            .meta(&format!("podcast_settings:{id}"))?
-            .map(|s| serde_json::from_str(&s))
-            .transpose()?
-            .unwrap_or_default())
-    }
     pub fn podcast_set_setting(&self, id: &str, key: &str, value: &str) -> Result<ShowSettings> {
         let id = self.podcast_feed_id(id)?;
         let tx = rusqlite::Transaction::new_unchecked(

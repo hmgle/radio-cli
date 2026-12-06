@@ -117,24 +117,16 @@ impl State {
         }
         // Move by cells, whose widths can differ by one microdegree, instead
         // of accumulating a truncated distance that can leave the cursor behind.
-        let cell = self.bounds.cell(
+        self.cursor = self.cell_center(
             col.clamp(0, columns - 1) as usize,
             row.clamp(0, rows - 1) as usize,
-            self.size.0,
-            self.size.1,
-        );
-        self.cursor = (
-            (cell.x + cell.width / 2) % WORLD_WIDTH,
-            cell.y + cell.height / 2,
         );
     }
     pub fn point(&self, col: u16, row: u16) -> (i64, i64) {
-        let cell = self.bounds.cell(
-            (col - self.area.x) as usize,
-            (row - self.area.y) as usize,
-            self.size.0,
-            self.size.1,
-        );
+        self.cell_center((col - self.area.x) as usize, (row - self.area.y) as usize)
+    }
+    fn cell_center(&self, col: usize, row: usize) -> (i64, i64) {
+        let cell = self.bounds.cell(col, row, self.size.0, self.size.1);
         (
             (cell.x + cell.width / 2) % WORLD_WIDTH,
             cell.y + cell.height / 2,

@@ -1,6 +1,6 @@
 //! Local collections share a stable, filtered query before pagination.
 use super::download_files::DownloadFiles;
-use crate::{cli::Page, store::Store};
+use crate::{model::Page, store::Store};
 use anyhow::Result;
 use clap::Args;
 use serde_json::{Value, json};
@@ -57,7 +57,8 @@ impl Store {
             .map(|id| self.podcast_feed_id(id))
             .transpose()?;
         super::storage::register_download_availability(&self.conn, files.clone())?;
-        let result = files.read_page(self, |store| {
+        let result = files.read_page_with(|| {
+            self.read_snapshot(|store| {
             // Build concrete per-view FROM + WHERE clauses so SQLite drives from
             // small collection tables and uses podcast_episode_dates / podcast_continue.
             let mut clauses = Vec::new();
@@ -178,7 +179,7 @@ impl Store {
                     .as_deref()
                     .map(serde_json::from_str)
                     .transpose()?;
-                rows.push(super::commands::episode_details(
+                rows.push(super::episode_details(
                     &episode,
                     &row.get::<_, String>(4)?,
                     &row.get::<_, String>(5)?,
@@ -188,11 +189,12 @@ impl Store {
                     |path| files.observed_file(path),
                 ));
             }
-            let mut value = super::commands::page_result(&rows, total, q.page.clone());
+            let mut value = super::page_result(&rows, total, q.page.clone());
             if let Some(feed) = &q.feed {
                 value["feed_title"] = json!(store.podcast_feed(feed)?.title);
             }
             Ok(value)
+            })
         });
         let removed = self.conn.remove_function("podcast_download_available", 2);
         let value = result?;

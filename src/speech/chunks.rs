@@ -1,14 +1,17 @@
 //! A warm recognizer for bounded windows, with timestamps supplied by the caller.
-use super::{Segment, live::worker_command_mode, models};
+use super::{
+    Segment,
+    live::{Event, prepare_runtime, spawn_event_reader, worker_command_mode},
+    models,
+};
 use crate::{
     config::Config,
     error::{DomainError, ErrorCode},
 };
 use anyhow::{Result, bail, ensure};
-use serde::Deserialize;
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::Write,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
@@ -16,23 +19,9 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
-
-#[derive(Deserialize)]
-struct Event {
-    v: u8,
-    epoch: u64,
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    start_ms: u64,
-    #[serde(default)]
-    end_ms: u64,
-    #[serde(default)]
-    text: String,
-}
 
 pub(crate) struct ChunkRecognizer {
     child: Child,
@@ -58,42 +47,14 @@ impl Drop for ChunkRecognizer {
 
 impl ChunkRecognizer {
     pub fn start(config: &Config, stop: &Arc<AtomicBool>) -> Result<Self> {
-        let lock = models::lock(config, false)?;
-        models::runtime_check(config, stop)?;
-        models::VerificationCache::default().verify(
-            config,
-            &config.settings.subtitles.model,
-            stop,
-        )?;
+        let lock = prepare_runtime(config, stop, None)?;
         Self::spawn(worker_command_mode(config, 0, true, true), lock, stop)
     }
 
     fn spawn(command: Command, lock: models::ResourceLock, stop: &AtomicBool) -> Result<Self> {
         let mut child = crate::process::spawn_owned(command)?;
         let stderr = crate::process::drain(child.stderr.take().unwrap(), 16384);
-        let stdout = child.stdout.take().unwrap();
-        let (sender, events) = mpsc::sync_channel(64);
-        let reader = thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                let mut line = vec![];
-                match reader.by_ref().take(65537).read_until(b'\n', &mut line) {
-                    Ok(0) => break,
-                    Ok(n) if n <= 65536 => {
-                        if sender
-                            .send(serde_json::from_slice(&line).map_err(|e| e.to_string()))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    _ => {
-                        let _ = sender.send(Err("invalid speech protocol line".into()));
-                        break;
-                    }
-                }
-            }
-        });
+        let (events, reader) = spawn_event_reader(child.stdout.take().unwrap());
         let mut session = Self {
             child,
             events: Some(events),
@@ -271,6 +232,7 @@ pub(crate) fn decode_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
     #[test]
     fn remote_window_finishes_while_the_rest_of_the_episode_is_unavailable() {
         use crate::test_support::Server;

@@ -61,7 +61,7 @@ struct PodcastPoll {
     snapshot: Option<Arc<BrowseSnapshot>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct View {
     pub opened_feed: Option<Arc<super::podcast::OpenedFeed>>,
     pub opened_index: Option<usize>,
@@ -125,6 +125,11 @@ pub(super) struct View {
     pub total: usize,
     pub recordings_total: usize,
 }
+enum PageRows {
+    Stations(Vec<Station>),
+    Recordings(Vec<Recording>),
+}
+
 impl View {
     pub fn clear_map(&mut self) {
         if let Some(queries) = &self.queries {
@@ -145,66 +150,53 @@ impl View {
 
     pub fn new(status: Status) -> Self {
         Self {
-            subtitles: crate::speech::Snapshot::default(),
-            artwork_station: None,
-            track_artwork: None,
-            published: None,
-            queries: None,
-            map_image: None,
-            map_request: None,
-            map_error: None,
-            geo_revision: 0,
-            store_revision: None,
-            refresh_requested: false,
-            catalog_request: 0,
-            rows_request: None,
-            page_retry_at: None,
-            page_retry_attempt: 0,
-            page_failure: None,
             immediate_revision: 1,
-            podcast_items: Arc::new(vec![]),
-            opened_feed: None,
-            opened_index: None,
-            podcast_total: 0,
-            podcast_browse: false,
-            podcast_feed_title: String::new(),
-            podcast_page: None,
-            podcast_request: None,
-            podcast_pending: None,
-            podcast_task: String::new(),
-            podcast_poll: None,
-            recordings_revision: 0,
-            logs_revision: 0,
-            operation_error_id: 0,
-            operation_error: String::new(),
-            facets: Default::default(),
-            facets_loading: false,
-            facets_request: None,
-            facets_error: None,
-            backups_errors: Default::default(),
-            backups: Default::default(),
-            page: None,
-            total: 0,
-            recordings_total: 0,
-            rows: Default::default(),
-            recordings: Default::default(),
             status,
             catalog_note: crate::t!("catalog_loading").into(),
-            task: String::new(),
-            task_active: false,
-            logs: Default::default(),
-            located: None,
-            located_episode: None,
-            inspected: None,
-            inspected_request: 0,
-            inspected_error: None,
             revision: 1,
-            rows_revision: 0,
             filter: Filter {
                 limit: 100,
                 ..Filter::default()
             },
+            ..Self::default()
         }
+    }
+    fn bump(&mut self) {
+        self.revision += 1;
+        self.immediate_revision += 1;
+    }
+    fn apply_page(
+        &mut self,
+        requested: Filter,
+        effective: Filter,
+        rows: PageRows,
+        total: usize,
+        generation: u64,
+        note: String,
+    ) {
+        match rows {
+            PageRows::Recordings(recordings) => {
+                self.recordings = Arc::new(recordings);
+                self.recordings_total = total;
+                self.recordings_revision += 1;
+            }
+            PageRows::Stations(stations) => {
+                self.rows = Arc::new(stations);
+                self.total = total;
+                self.backups = Default::default();
+                self.backups_errors = Default::default();
+                self.rows_revision += 1;
+            }
+        }
+        self.filter = effective;
+        self.page = Some(PageState {
+            generation,
+            requested,
+            phase: PagePhase::Ready,
+        });
+        self.catalog_note = note;
+        self.page_succeeded();
+        self.bump();
     }
     fn request_refresh(&mut self) {
         self.refresh_requested = true;
@@ -286,8 +278,7 @@ impl View {
             self.log(&crate::t!("list_query_failed", "detail" => error));
         }
         self.page_failure = Some((filter.clone(), error));
-        self.revision += 1;
-        self.immediate_revision += 1;
+        self.bump();
     }
     fn page_succeeded(&mut self) {
         self.rows_request = Some(self.catalog_request);
@@ -319,8 +310,7 @@ impl View {
                 self.fail_operation(&snapshot.message);
             }
             self.subtitles = snapshot.clone();
-            self.revision += 1;
-            self.immediate_revision += 1;
+            self.bump();
         }
     }
     fn publish_podcast(&mut self, result: Result<serde_json::Value>) {
@@ -398,9 +388,8 @@ impl View {
         while self.logs.len() > 200 {
             Arc::make_mut(&mut self.logs).pop_front();
         }
-        self.revision += 1;
         self.logs_revision += 1;
-        self.immediate_revision += 1;
+        self.bump();
     }
 }
 
@@ -456,30 +445,51 @@ impl Drop for CatalogJob {
     }
 }
 
+fn sync_expired(time: jiff::Timestamp, days: u16) -> bool {
+    days > 0 && (jiff::Timestamp::now() - time).as_secs() / 86_400 >= i64::from(days)
+}
+
 pub(super) fn auto_sync_due(store: &Store, days: u16) -> Result<bool> {
     if days == 0 {
         return Ok(false);
     }
     Ok(store.meta("last_sync")?.is_some_and(|time| {
-        time.parse::<jiff::Timestamp>().map_or(true, |time| {
-            (jiff::Timestamp::now() - time).as_secs() / 86_400 >= i64::from(days)
-        })
+        time.parse::<jiff::Timestamp>()
+            .map_or(true, |t| sync_expired(t, days))
     }))
 }
 
 fn catalog_note(store: &Store, days: u16) -> Result<String> {
     Ok(match store.meta("last_sync")? {
         Some(time) => match time.parse::<jiff::Timestamp>() {
-            Ok(time)
-                if days == 0
-                    || (jiff::Timestamp::now() - time).as_secs() / 86_400 < i64::from(days) =>
-            {
-                crate::t!("catalog_synced", "time" => time)
-            }
+            Ok(time) if !sync_expired(time, days) => crate::t!("catalog_synced", "time" => time),
             _ => crate::t!("catalog_stale").into(),
         },
         None => crate::t!("catalog_partial").into(),
     })
+}
+
+fn locate_episode_page(store: &Store, id: &str, limit: usize) -> Result<(String, usize)> {
+    let e = store.podcast_episode(id)?;
+    let position = store
+        .podcast_episode_position(&e.feed_id, &e.id)?
+        .ok_or_else(|| crate::podcast::error(crate::t!("podcast_not_found")))?;
+    let limit = limit.clamp(1, 1000);
+    Ok((e.feed_id, position / limit * limit))
+}
+
+fn locate_station_filter(store: &Store, uuid: &str, limit: usize) -> Result<Filter> {
+    let mut target = Filter {
+        // The rank and subsequent page must use the same stable order;
+        // do not inherit a random sort from the current search.
+        limit: limit.clamp(1, 1000),
+        ..Filter::default()
+    };
+    let position = store
+        .station_position(uuid, &target)?
+        .ok_or_else(|| anyhow::anyhow!(crate::t!("jump_unavailable")))?;
+    target.offset = position / target.limit * target.limit;
+    Ok(target)
 }
 
 pub(super) fn refresh(engine: &Engine, filter: &Filter, view: &Arc<Mutex<View>>) -> Result<()> {
@@ -514,43 +524,29 @@ fn refresh_page(engine: &Engine, filter: &Filter, view: &Arc<Mutex<View>>) -> Re
                 requested: filter,
                 phase,
             });
-            data.revision += 1;
-            data.immediate_revision += 1;
+            data.bump();
             return Ok(());
         }
     }
-    if filter.recordings {
-        let recordings = engine
-            .store()
-            .recordings_page(filter.limit, filter.offset)?;
-        let total = engine.store().recordings_count()?;
-        let mut data = view.lock().unwrap();
-        data.recordings = Arc::new(recordings);
-        data.recordings_total = total;
-        data.recordings_revision += 1;
+    let (rows, total) = if filter.recordings {
+        (
+            PageRows::Recordings(
+                engine
+                    .store()
+                    .recordings_page(filter.limit, filter.offset)?,
+            ),
+            engine.store().recordings_count()?,
+        )
     } else {
-        let rows = engine.store().search(filter)?;
-        let total = engine.store().search_count(filter)?;
-        let mut data = view.lock().unwrap();
-        data.rows = Arc::new(rows);
-        data.backups = Default::default();
-        data.backups_errors = Default::default();
-        data.total = total;
-        data.rows_revision += 1;
-    }
+        (
+            PageRows::Stations(engine.store().search(filter)?),
+            engine.store().search_count(filter)?,
+        )
+    };
     let mut data = view.lock().unwrap();
     data.store_revision = Some(store_revision);
     data.refresh_requested = false;
-    data.page_succeeded();
-    data.catalog_note = note;
-    data.filter = filter.clone();
-    data.page = Some(PageState {
-        generation: 0,
-        requested: filter.clone(),
-        phase: PagePhase::Ready,
-    });
-    data.revision += 1;
-    data.immediate_revision += 1;
+    data.apply_page(filter.clone(), filter.clone(), rows, total, 0, note);
     Ok(())
 }
 
@@ -584,8 +580,7 @@ pub(super) fn refresh_if_needed(
         let geo_revision = engine.store().geo_revision()?;
         if data.geo_revision != geo_revision {
             data.geo_revision = geo_revision;
-            data.revision += 1;
-            data.immediate_revision += 1;
+            data.bump();
         }
     }
     let needed = data.refresh_requested
@@ -634,8 +629,7 @@ fn load_backups(store: &Store, uuid: &str, view: &Arc<Mutex<View>>) {
             Arc::make_mut(&mut data.backups_errors).insert(uuid.to_owned(), message);
         }
     }
-    data.revision += 1;
-    data.immediate_revision += 1;
+    data.bump();
 }
 
 pub(super) fn execute(
@@ -738,16 +732,7 @@ pub(super) fn execute(
                 sender.locate_episode(id, request, limit);
                 return Ok(());
             }
-            let result = (|| -> Result<_> {
-                let e = engine.store().podcast_episode(&id)?;
-                let position = engine
-                    .store()
-                    .podcast_episode_position(&e.feed_id, &id)?
-                    .ok_or_else(|| crate::podcast::error(crate::t!("podcast_not_found")))?;
-                let limit = limit.clamp(1, 1000);
-                Ok((e.feed_id, position / limit * limit))
-            })()
-            .map_err(|e| e.to_string());
+            let result = locate_episode_page(engine.store(), &id, limit).map_err(|e| e.to_string());
             let mut data = view.lock().unwrap();
             data.located_episode = Some((request, result));
             data.revision += 1;
@@ -761,27 +746,13 @@ pub(super) fn execute(
                 sender.locate(uuid, request, limit);
                 return Ok(());
             }
-            let result = (|| -> Result<_> {
-                let mut target = Filter {
-                    // The rank and subsequent page must use the same stable order;
-                    // do not inherit a random sort from the current search.
-                    limit: limit.clamp(1, 1000),
-                    ..Filter::default()
-                };
-                let position = engine
-                    .store()
-                    .station_position(&uuid, &target)?
-                    .ok_or_else(|| anyhow::anyhow!(crate::t!("jump_unavailable")))?;
-                target.offset = position / target.limit * target.limit;
-                Ok(target)
-            })();
+            let result = locate_station_filter(engine.store(), &uuid, limit);
             let mut data = view.lock().unwrap();
             data.located = Some(LocatedStation {
                 request,
                 filter: result.map_err(|error| format!("{error:#}")),
             });
-            data.revision += 1;
-            data.immediate_revision += 1;
+            data.bump();
         }
         Command::Facets { selected, prefix } => {
             if selected >= 3 {
@@ -857,19 +828,16 @@ pub(super) fn execute(
             duration,
             dir,
         } => {
-            if let Some(uuid) = uuid {
-                if engine
+            if let Some(uuid) = uuid
+                && engine
                     .status()
                     .station
                     .as_ref()
                     .is_none_or(|s| s.stationuuid != uuid)
-                {
-                    bail!(crate::t!("tui_record_current_only"));
-                }
-                engine.record_current(duration, dir.as_deref())?;
-            } else {
-                engine.record_current(duration, dir.as_deref())?;
+            {
+                bail!(crate::t!("tui_record_current_only"));
             }
+            engine.record_current(duration, dir.as_deref())?;
         }
         Command::Station(command) => {
             use crate::service::StationChange;

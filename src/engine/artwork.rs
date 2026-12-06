@@ -922,7 +922,7 @@ mod tests {
         engine.artwork_tick();
         assert!(engine.session.artwork.task.is_none());
         engine.session.config.settings.artwork = ArtworkMode::Track;
-        engine.playback.source_kind = super::super::playback::SourceKind::Local;
+        engine.playback.source_kind = super::super::status::SourceKind::Local;
         engine.artwork_tick();
         assert!(engine.session.artwork.task.is_none());
     }

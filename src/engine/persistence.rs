@@ -198,11 +198,7 @@ fn run(path: &std::path::Path, shared: &Shared, retry_budget: Duration) -> Resul
         drop(pending);
         let attempted_at = Instant::now();
         if let Err(error) = store.save_session(&preferences, &plays) {
-            let busy = error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
-                matches!(e, rusqlite::Error::SqliteFailure(code, _)
-                    if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
-            });
-            if busy {
+            if Store::is_busy(&error) {
                 let mut pending = shared.pending();
                 // New updates must not extend continuous lock contention.
                 // Shutdown gets its own cleanup budget, even if the runtime

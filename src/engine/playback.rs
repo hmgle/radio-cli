@@ -1,25 +1,19 @@
+use super::status::{PlaybackTarget, SourceKind};
 use super::*;
 use crate::podcast::direct::Playlist;
 use std::sync::atomic::Ordering;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SourceKind {
-    Catalog,
-    Ephemeral,
-    DirectPodcast,
-    Local,
-    Episode,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum SleepTimer {
+    #[default]
     Off,
     EndOfEpisode,
     Deadline(Instant),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum EpisodeSeek {
+    #[default]
     Idle,
     AwaitingResume,
     ResumeBlocked,
@@ -106,7 +100,56 @@ pub(super) struct PlaybackController {
 
 type ResolvedUrl = (String, Option<Playlist>);
 
+impl Default for PlaybackController {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            resolving_url: None,
+            direct_episode: None,
+            sleep: SleepTimer::Off,
+            show_settings: Default::default(),
+            episode: None,
+            progress: Default::default(),
+            seek: EpisodeSeek::Idle,
+            loaded: false,
+            last_save: now,
+            queue_mode: false,
+            auto_next: false,
+            queue_completions: Default::default(),
+            generation: 0,
+            refresh_task: None,
+            click_task: None,
+            player: None,
+            player_start: None,
+            retiring: vec![],
+            url: String::new(),
+            candidates: VecDeque::new(),
+            tried: vec![],
+            refreshed: false,
+            confirmed: false,
+            session_started: false,
+            source_kind: SourceKind::Catalog,
+            local_recording_id: None,
+            reconnect_attempts: 0,
+            reconnect_due: None,
+            reconnect_window: VecDeque::new(),
+            started: now,
+            random_filter: None,
+            random_tried: vec![],
+            failure: None,
+        }
+    }
+}
+
 impl PlaybackController {
+    pub(super) fn target(&self) -> PlaybackTarget<'_> {
+        PlaybackTarget {
+            generation: self.generation,
+            url: &self.url,
+            source_kind: self.source_kind,
+        }
+    }
+
     pub(super) fn set_sleep(&mut self, session: &mut Session, value: &str) -> Result<()> {
         if value == "off" {
             self.sleep = SleepTimer::Off;

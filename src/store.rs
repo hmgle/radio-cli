@@ -78,6 +78,19 @@ pub struct Store {
 }
 
 impl Store {
+    pub(crate) fn is_busy(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+            matches!(
+                e,
+                rusqlite::Error::SqliteFailure(code, _)
+                    if matches!(
+                        code.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    )
+            )
+        })
+    }
+
     pub(crate) fn open_writer(path: &Path) -> Result<Self> {
         // The session owner has already migrated the database. A short lock
         // budget lets background writers retry and observe shutdown promptly.
@@ -187,7 +200,7 @@ impl Store {
                     let station: Station = serde_json::from_str(&json)?;
                     update.execute(params![
                         uuid,
-                        crate::service::normalized_url(station.primary_url()).ok()
+                        crate::config::normalized_url(station.primary_url()).ok()
                     ])?;
                 }
             }
@@ -389,7 +402,7 @@ impl Store {
             s.custom,
             s.active,
             serde_json::to_string(s)?,
-            crate::service::normalized_url(s.primary_url()).ok(),
+            crate::config::normalized_url(s.primary_url()).ok(),
             coordinates.map(|p| p.0),
             coordinates.map(|p| p.1)
         ])?;
@@ -1462,7 +1475,7 @@ impl Store {
         station: &Station,
         backups: Option<&[String]>,
     ) -> Result<()> {
-        let key = crate::service::normalized_url(station.primary_url())?;
+        let key = crate::config::normalized_url(station.primary_url())?;
         if let Some(uuid) = tx.query_row(
             "SELECT uuid FROM stations WHERE active=1 AND normalized_url=?1 AND uuid<>?2 LIMIT 1",
             params![key, station.stationuuid], |r| r.get::<_, String>(0),

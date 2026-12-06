@@ -1,3 +1,19 @@
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SourceKind {
+    #[default]
+    Catalog,
+    Ephemeral,
+    DirectPodcast,
+    Local,
+    Episode,
+}
+
+pub(super) struct PlaybackTarget<'a> {
+    pub generation: u64,
+    pub url: &'a str,
+    pub source_kind: SourceKind,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum PlaybackState {
     #[default]

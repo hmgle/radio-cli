@@ -4,6 +4,11 @@ use super::styles::{Role, style};
 use crate::engine::{PlaybackState, RecordingState, Status};
 use ratatui::style::Style;
 
+/// Sanitize and fit text into at most `width` terminal display cells.
+pub(super) fn fit(text: &str, width: usize) -> String {
+    super::text::fit(&crate::clean_text(text), width)
+}
+
 /// Display diagnostics without URL secrets or terminal controls. Keep line
 /// breaks for expanded errors. Stored errors and playback URLs stay intact.
 pub(super) fn diagnostic(text: &str) -> String {
@@ -67,7 +72,7 @@ pub(super) fn playback_label(state: &PlaybackState, reason_width: usize) -> Stri
             crate::t!("state_playback_reconnecting_attempt", "attempt" => attempt)
         }
         PlaybackState::Failed { reason } if reason_width > 0 => {
-            crate::t!("playback_failed", "reason" => super::render::fit(&diagnostic(reason), reason_width).trim_end())
+            crate::t!("playback_failed", "reason" => fit(&diagnostic(reason), reason_width).trim_end())
         }
         state => state.label().into(),
     }
@@ -106,7 +111,7 @@ pub(super) fn recording_header(status: &Status, name_width: usize) -> String {
             if file.is_empty() {
                 format!("{label} · {timer}")
             } else {
-                let file = super::render::fit(file, name_width);
+                let file = fit(file, name_width);
                 format!("{label} · {timer} · {}", file.trim_end())
             }
         }

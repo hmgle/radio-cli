@@ -158,10 +158,7 @@ pub fn format_for_codec(codec: &str) -> Result<(&'static str, &'static str)> {
 
 pub fn sidecar(record: &Recording) -> Result<()> {
     let path = PathBuf::from(format!("{}.json", record.path));
-    let temp = PathBuf::from(format!("{}.tmp", path.display()));
-    fs::write(&temp, serde_json::to_vec_pretty(record)?)?;
-    fs::rename(temp, path)?;
-    Ok(())
+    crate::files::write_atomic(&path, &serde_json::to_vec_pretty(record)?, None)
 }
 
 fn complete_finalization(store: &Store, record: &mut Recording) -> Result<()> {

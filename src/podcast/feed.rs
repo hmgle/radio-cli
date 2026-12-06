@@ -1042,7 +1042,7 @@ mod tests {
                 .podcast_episodes_page(
                     &feed.id,
                     "",
-                    &crate::cli::Page {
+                    &crate::model::Page {
                         offset: 0,
                         limit: 1,
                         all: false,

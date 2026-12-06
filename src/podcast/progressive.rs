@@ -179,26 +179,14 @@ pub(super) fn load_partial(config: &Config, episode: &Episode) -> Result<Option<
 }
 fn save(config: &Config, episode: &Episode, partial: &Partial) -> Result<()> {
     let path = path(config, episode);
+    let mut data = serde_json::to_vec(partial)?;
+    data.push(b'\n');
+    ensure!(
+        data.len() <= CACHE_LIMIT,
+        error(crate::t!("podcast_subtitle_invalid"))
+    );
     fs::create_dir_all(path.parent().unwrap())?;
-    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut data = serde_json::to_vec(partial)?;
-        data.push(b'\n');
-        ensure!(
-            data.len() <= CACHE_LIMIT,
-            error(crate::t!("podcast_subtitle_invalid"))
-        );
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
-    })();
-    let _ = fs::remove_file(tmp);
-    result
+    crate::files::write_atomic(&path, &data, None)
 }
 
 fn save_window(

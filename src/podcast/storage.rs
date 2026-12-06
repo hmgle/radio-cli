@@ -29,6 +29,18 @@ fn read_episode_rows(
     Ok(episodes)
 }
 
+fn resolve_unique_id(ids: Vec<String>) -> Result<String> {
+    match ids.as_slice() {
+        [id] => Ok(id.clone()),
+        [] => Err(error(crate::t!("podcast_not_found"))),
+        _ => Err(error(&format!(
+            "{}: {}",
+            crate::t!("podcast_ambiguous"),
+            ids.join(", ")
+        ))),
+    }
+}
+
 pub(super) fn episode_from_row(row: &rusqlite::Row<'_>) -> Result<Episode> {
     let mut episode: Episode = serde_json::from_str(&row.get::<_, String>(0)?)?;
     if let Some(position) = row.get::<_, Option<u64>>(1)? {
@@ -155,6 +167,14 @@ pub(crate) fn migrate_episode_order(conn: &rusqlite::Connection) -> Result<()> {
 }
 
 impl Store {
+    pub fn podcast_settings(&self, id: &str) -> Result<ShowSettings> {
+        let id = self.podcast_feed_id(id)?;
+        Ok(self
+            .meta(&format!("podcast_settings:{id}"))?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or_default())
+    }
     pub fn podcast_revision(&self) -> Result<u64> {
         Ok(self
             .conn
@@ -179,15 +199,7 @@ impl Store {
         let ids = stmt
             .query_map([value], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        match ids.as_slice() {
-            [id] => Ok(id.clone()),
-            [] => Err(error(crate::t!("podcast_not_found"))),
-            _ => Err(error(&format!(
-                "{}: {}",
-                crate::t!("podcast_ambiguous"),
-                ids.join(", ")
-            ))),
-        }
+        resolve_unique_id(ids)
     }
     pub(super) fn podcast_subscribed_urls(
         &self,
@@ -208,7 +220,7 @@ impl Store {
     pub(super) fn podcast_feeds_page_details(
         &self,
         query: &str,
-        page: &crate::cli::Page,
+        page: &crate::model::Page,
     ) -> Result<(Vec<serde_json::Value>, usize)> {
         let query = query.to_lowercase();
         let mut stmt = self.conn.prepare_cached(
@@ -261,7 +273,7 @@ impl Store {
         &self,
         id: &str,
         query: &str,
-        page: &crate::cli::Page,
+        page: &crate::model::Page,
         is_file: impl Fn(&str) -> bool,
     ) -> Result<(String, Vec<serde_json::Value>, usize)> {
         let resolved = self.podcast_feed_id(id)?;
@@ -304,7 +316,7 @@ impl Store {
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()?;
-            items.push(super::commands::episode_details(
+            items.push(episode_details(
                 &episode,
                 &feed.title,
                 &feed.author,
@@ -343,7 +355,7 @@ impl Store {
             let saved: bool = row.get(6)?;
             let queued: bool = row.get(7)?;
             let download: Download = serde_json::from_str(&row.get::<_, String>(8)?)?;
-            let mut value = super::commands::episode_details(
+            let mut value = episode_details(
                 &episode,
                 &feed_title,
                 &feed_author,
@@ -390,7 +402,7 @@ impl Store {
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()?;
-            out.push(super::commands::episode_details(
+            out.push(episode_details(
                 &episode,
                 &feed_title,
                 &feed_author,
@@ -419,15 +431,7 @@ impl Store {
         let ids = stmt
             .query_map(params![feed, title], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        match ids.as_slice() {
-            [id] => Ok(id.clone()),
-            [] => Err(error(crate::t!("podcast_not_found"))),
-            _ => Err(error(&format!(
-                "{}: {}",
-                crate::t!("podcast_ambiguous"),
-                ids.join(", ")
-            ))),
-        }
+        resolve_unique_id(ids)
     }
     pub fn podcast_feed(&self, id: &str) -> Result<Feed> {
         let id = self.podcast_feed_id(id)?;
@@ -634,7 +638,7 @@ impl Store {
         &self,
         id: &str,
         query: &str,
-        page: &crate::cli::Page,
+        page: &crate::model::Page,
     ) -> Result<(Vec<Episode>, usize)> {
         let feed = self.podcast_feed(id)?;
         let id = feed.id.as_str();
@@ -1006,7 +1010,7 @@ mod tests {
                 .unwrap(),
             Some(2)
         );
-        let page = crate::cli::Page {
+        let page = crate::model::Page {
             offset: 2,
             limit: 2,
             all: false,
@@ -1338,7 +1342,7 @@ mod tests {
                     }))
                     .unwrap();
                 if control == "enqueue" {
-                    Runtime::enqueue(&store, &id).unwrap();
+                    super::download::enqueue(&store, &id).unwrap();
                 } else {
                     manage(
                         &config,

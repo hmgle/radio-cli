@@ -67,6 +67,17 @@ impl Station {
     }
 }
 
+#[derive(clap::Args, Debug, Clone)]
+pub struct Page {
+    #[arg(long, default_value_t=100, value_parser=clap::value_parser!(u16).range(1..=1000))]
+    pub limit: u16,
+    #[arg(long, default_value_t = 0)]
+    pub offset: usize,
+    /// Export every matching entry from offset onward.
+    #[arg(long)]
+    pub all: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
     pub geo: Option<crate::geo::GeoFilter>,

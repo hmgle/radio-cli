@@ -10,9 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Focus {
     Sources,
+    #[default]
     List,
     Details,
     Player,
@@ -42,8 +43,9 @@ impl Focus {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Source {
+    #[default]
     Stations,
     Favorites,
     History,
@@ -79,16 +81,11 @@ impl Source {
         if resume == crate::config::ResumeMode::Disabled {
             return Ok(Self::Stations);
         }
-        Ok(match store.meta("pref_source")?.as_deref() {
-            Some("favorites") => Self::Favorites,
-            Some("history") => Self::History,
-            Some("recordings") => Self::Recordings,
-            Some("explore") => Self::Explore,
-            Some("podcasts") => Self::Podcasts,
-            Some("podcast_downloads") => Self::PodcastDownloads,
-            Some("podcast_queue") => Self::PodcastQueue,
-            _ => Self::Stations,
-        })
+        let pref = store.meta("pref_source")?;
+        Ok(Self::ALL
+            .into_iter()
+            .find(|s| Some(s.preference()) == pref.as_deref())
+            .unwrap_or_default())
     }
     pub fn initial_filter(
         self,
@@ -152,8 +149,9 @@ impl Source {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Mode {
+    #[default]
     Normal,
     Search,
     Command,
@@ -256,29 +254,13 @@ impl Editor {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        self.history_path = Some(path);
         Ok(())
     }
     fn save_history(&self) -> anyhow::Result<()> {
-        use std::{io::Write, os::unix::fs::OpenOptionsExt};
         let Some(path) = &self.history_path else {
             return Ok(());
         };
-        let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> anyhow::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)?;
-            file.write_all(&serde_json::to_vec(&self.history)?)?;
-            std::fs::rename(&temp, path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(temp);
-        }
-        result
+        crate::files::write_atomic(path, &serde_json::to_vec(&self.history)?, Some(0o600))
     }
     pub fn key(&mut self, key: KeyEvent, command: bool) {
         if command && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
@@ -534,8 +516,9 @@ enum PageIntent {
     LoadCurrent,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum OpenedFeedView {
+    #[default]
     Hidden,
     Waiting,
     Showing,
@@ -876,6 +859,58 @@ impl App {
             view.stations_for(&self.filter).len()
         }
     }
+    fn selected_podcast_item<'a>(&self, view: &'a View) -> Option<&'a super::podcast::Item> {
+        self.podcast_items(view)
+            .get(self.list.selected().unwrap_or(0))
+            .copied()
+    }
+    fn select_index(&mut self, index: usize, view: &View) {
+        self.list.select(Some(index));
+        self.selected_id = self.selection_id(view);
+        self.details_scroll = 0;
+        self.inspect_info = false;
+    }
+    fn clamp_selection(&mut self, len: usize) {
+        self.list
+            .select((len > 0).then(|| self.list.selected().unwrap_or(0).min(len - 1)));
+    }
+    fn open_prompt(&mut self, prefix: &str) {
+        self.mode = Mode::Command;
+        self.editor.begin(prefix);
+    }
+    fn open_help(
+        &mut self,
+        title: Option<&'static str>,
+        content: Option<String>,
+        subtitle_history: bool,
+    ) {
+        self.subtitle_history = subtitle_history;
+        self.help_title = title;
+        self.help_content = content;
+        self.help = true;
+        self.help_scroll = if subtitle_history { u16::MAX } else { 0 };
+        if subtitle_history {
+            self.subtitle_follow = true;
+        }
+    }
+    fn reset_podcast_browse(&mut self, source: Source, feed: Option<String>) {
+        self.source = source;
+        self.podcast_feed = feed;
+        self.podcast_collection = None;
+        self.filter.query.clear();
+        self.filter.offset = 0;
+        self.reset_selection();
+        self.focus = Focus::List;
+    }
+    fn step_source(&mut self, delta: isize, sender: &CommandSender) {
+        let len = Source::ALL.len();
+        let next = (self.source.index() + len).wrapping_add_signed(delta) % len;
+        self.switch_source(Source::ALL[next], None, sender);
+    }
+    fn step_focus(&mut self, delta: isize) {
+        let n = if self.source == Source::Explore { 6 } else { 5 };
+        self.focus = Focus::ALL[(self.focus.index() + n).wrapping_add_signed(delta) % n];
+    }
     fn list_ready(&self, view: &View) -> bool {
         if self.showing_opened_feed() {
             return true;
@@ -890,19 +925,17 @@ impl App {
             view.podcast_page.as_ref().is_some_and(|action| {
                 use crate::podcast::{Action, DownloadAction, QueueAction};
                 match (self.source, action) {
-                    (
-                        Source::Podcasts,
-                        Action::Search { .. }
-                        | Action::Discover { .. }
-                        | Action::Preview { .. }
-                        | Action::Add { .. }
-                        | Action::Chapters { .. }
-                        | Action::Bookmarks { .. },
-                    ) => self.podcast_feed.is_none(),
-                    (
-                        Source::Podcasts,
-                        Action::Browse { .. } | Action::Categories { .. } | Action::Charts { .. },
-                    ) => self.podcast_feed.is_none(),
+                    (Source::Podcasts, action)
+                        if super::podcast::is_transient(action)
+                            || matches!(
+                                action,
+                                Action::Add { .. }
+                                    | Action::Chapters { .. }
+                                    | Action::Bookmarks { .. }
+                            ) =>
+                    {
+                        self.podcast_feed.is_none()
+                    }
                     (Source::Podcasts, action) => {
                         super::podcast::page_matches(action, &self.podcast_feed, &self.filter)
                     }
@@ -1008,9 +1041,7 @@ impl App {
         }
 
         if self.showing_opened_feed() {
-            let len = self.length(view);
-            self.list
-                .select((len > 0).then(|| self.list.selected().unwrap_or(0).min(len - 1)));
+            self.clamp_selection(self.length(view));
             return;
         }
         if self.source.is_podcast() {
@@ -1036,12 +1067,7 @@ impl App {
             {
                 self.list.select(Some(index));
             }
-            let len = items.len();
-            self.list.select(if len == 0 {
-                None
-            } else {
-                Some(self.list.selected().unwrap_or(0).min(len - 1))
-            });
+            self.clamp_selection(items.len());
             if self.list_ready(view) {
                 self.selected_id = self.selection_id(view);
             }
@@ -1109,11 +1135,7 @@ impl App {
             }
             self.rows_revision = revision;
         }
-        self.list.select(if len == 0 {
-            None
-        } else {
-            Some(self.list.selected().unwrap_or(0).min(len - 1))
-        });
+        self.clamp_selection(len);
         if view.rows_revision > 0
             && let Some(uuid) = self.restore_selection.take()
             && let Some(index) = view.rows.iter().position(|row| row.stationuuid == uuid)
@@ -1125,8 +1147,7 @@ impl App {
     fn selection_id(&self, view: &View) -> Option<String> {
         if self.source.is_podcast() {
             return self
-                .podcast_items(view)
-                .get(self.list.selected().unwrap_or(0))
+                .selected_podcast_item(view)
                 // Search and discovery rows have no local ID. Preserve their
                 // index rather than restoring every row to the first empty ID.
                 .and_then(|item| match item.opened_index {
@@ -1317,10 +1338,7 @@ impl App {
         if selected
             && self.source.is_podcast()
             && self.list_ready(view)
-            && let Some(item) = self
-                .podcast_items(view)
-                .get(self.list.selected().unwrap_or(0))
-                .copied()
+            && let Some(item) = self.selected_podcast_item(view)
             && item.kind == "bookmark"
         {
             self.podcast_menu = Some(super::podcast::Menu {
@@ -1347,8 +1365,7 @@ impl App {
             if !self.source.is_podcast() || !self.list_ready(view) {
                 return None;
             }
-            self.podcast_items(view)
-                .get(self.list.selected().unwrap_or(0))
+            self.selected_podcast_item(view)
                 .filter(|i| matches!(i.kind.as_str(), "episode" | "download"))
                 .map(|i| (i.id.clone(), i.title.clone(), false))
         });
@@ -1416,8 +1433,8 @@ impl App {
         } else if !selected && self.source.is_podcast() {
             let item = self
                 .list_ready(view)
-                .then(|| self.podcast_items(view))
-                .and_then(|items| items.get(self.list.selected().unwrap_or(0)).copied());
+                .then(|| self.selected_podcast_item(view))
+                .flatten();
             let feed = item.filter(|i| i.kind == "feed");
             self.podcast_menu = Some(super::podcast::Menu {
                 id: feed.map(|i| i.id.clone()).unwrap_or_default(),
@@ -1464,104 +1481,38 @@ impl App {
         let Some(choice) = menu.actions.get(choice).copied() else {
             return;
         };
-        use crate::podcast::{Action, QueueAction};
-        if (46..49).contains(&choice) {
-            let country = self.discovery_country();
-            self.push_podcast_origin(view);
-            self.editor.begin(&format!(
-                "podcast {} --country {}{}",
-                ["browse", "categories", "charts"][choice - 46],
-                shell_words::quote(&country),
-                if choice == 48 { " --random" } else { "" }
-            ));
-            self.run_line(view, sender);
-            return;
-        }
-        if choice == 1 && menu.current {
-            self.show_subtitle_panel();
-        }
-        if choice == 7 {
-            self.locate_episode(menu.id, view, sender);
-            return;
-        }
-        if (15..=19).contains(&choice) {
-            let view_name = ["all", "inbox", "continue", "history", "saved"][choice - 15];
-            self.editor.begin(&format!("podcast library {view_name}"));
-            self.run_line(view, sender);
-            return;
-        }
+        use crate::podcast::{Action, DownloadAction, QueueAction};
         let command = match choice {
-            0 => {
-                self.show_subtitle_panel();
-                Command::ShowPodcastSubtitles(menu.id.clone())
-            }
-            1 => Command::Podcast(Action::Subtitles {
-                id: menu.id.clone(),
-                file: None,
-                transcribe: true,
-            }),
-            2 => {
-                self.mode = Mode::Command;
-                self.editor.begin("subtitles import ");
-                self.podcast_input_target = Some((menu.id, menu.title.clone()));
-                self.message =
-                    crate::t!("podcast_import_for", "title" => crate::clean_text(&menu.title));
-                return;
-            }
-            3 => Command::Podcast(Action::Download {
-                id: menu.id.clone(),
-            }),
-            4 => Command::Podcast(Action::Queue {
-                action: QueueAction::Add {
-                    id: menu.id.clone(),
-                },
-            }),
-            5 => Command::Podcast(Action::Play {
-                id: menu.id.clone(),
-                from_start: true,
-                speed: None,
-            }),
-            6 => Command::CancelPodcastSubtitles(menu.id.clone()),
-            8 => Command::Podcast(Action::Mark {
-                id: menu.id.clone(),
-                state: "played".into(),
-            }),
-            9 => Command::Podcast(Action::Mark {
-                id: menu.id.clone(),
-                state: "unplayed".into(),
-            }),
-            10 => Command::Podcast(Action::Queue {
-                action: QueueAction::Remove {
-                    id: menu.id.clone(),
-                },
-            }),
-            11 => Command::Podcast(Action::Downloads {
-                action: crate::podcast::DownloadAction::Pause {
-                    id: menu.id.clone(),
-                },
-            }),
-            12 => Command::Podcast(Action::Downloads {
-                action: crate::podcast::DownloadAction::Resume {
-                    id: menu.id.clone(),
-                },
-            }),
-            44 => {
-                self.mode = Mode::Command;
+            46..=48 => {
+                let country = self.discovery_country();
+                self.push_podcast_origin(view);
                 self.editor.begin(&format!(
-                    "podcast bookmark-edit {} --note ",
-                    menu.bookmark_id.as_deref().unwrap_or("")
+                    "podcast {} --country {}{}",
+                    ["browse", "categories", "charts"][choice - 46],
+                    shell_words::quote(&country),
+                    if choice == 48 { " --random" } else { "" }
                 ));
+                self.run_line(view, sender);
                 return;
             }
-            45 => Command::Podcast(Action::BookmarkEdit {
-                id: menu.bookmark_id.clone().unwrap_or_default(),
-                note: None,
-            }),
-            30 => Command::Podcast(Action::Refresh {
-                id: menu.feed_id.clone(),
-            }),
-            31 | 33 | 39..=42 => {
+            7 => {
+                self.locate_episode(menu.id, view, sender);
+                return;
+            }
+            15..=19 => {
+                let view_name = ["all", "inbox", "continue", "history", "saved"][choice - 15];
+                self.editor.begin(&format!("podcast library {view_name}"));
+                self.run_line(view, sender);
+                return;
+            }
+            2 | 29 | 31 | 33 | 39..=42 | 44 => {
                 let prefix = match choice {
+                    2 => {
+                        self.podcast_input_target = Some((menu.id, menu.title.clone()));
+                        self.message = crate::t!("podcast_import_for", "title" => crate::clean_text(&menu.title));
+                        "subtitles import ".into()
+                    }
+                    29 => "podcast speed ".into(),
                     31 => format!(
                         "podcast settings {} ",
                         menu.feed_id.as_deref().unwrap_or(&menu.id)
@@ -1576,44 +1527,80 @@ impl App {
                     39 => "podcast import ".into(),
                     40 => "podcast export ".into(),
                     41 => "podcast search ".into(),
-                    _ => "podcast add ".into(),
+                    42 => "podcast add ".into(),
+                    _ => format!(
+                        "podcast bookmark-edit {} --note ",
+                        menu.bookmark_id.as_deref().unwrap_or("")
+                    ),
                 };
-                self.mode = Mode::Command;
-                self.editor.begin(&prefix);
+                self.open_prompt(&prefix);
                 return;
             }
-            32 => Command::Podcast(Action::Unsubscribe {
-                id: menu.feed_id.clone().unwrap_or_else(|| menu.id.clone()),
-            }),
-            34 | 35 => Command::Podcast(Action::Queue {
-                action: QueueAction::MoveAdjacent {
+            22 if !menu.current => {
+                self.open_prompt(&format!("podcast bookmark {} --time ", menu.id));
+                return;
+            }
+            0 => {
+                self.show_subtitle_panel();
+                Command::ShowPodcastSubtitles(menu.id.clone())
+            }
+            1 => {
+                if menu.current {
+                    self.show_subtitle_panel();
+                }
+                Command::Podcast(Action::Subtitles {
                     id: menu.id.clone(),
-                    up: choice == 34,
+                    file: None,
+                    transcribe: true,
+                })
+            }
+            3 => Command::Podcast(Action::Download {
+                id: menu.id.clone(),
+            }),
+            4 | 10 => Command::Podcast(Action::Queue {
+                action: if choice == 4 {
+                    QueueAction::Add {
+                        id: menu.id.clone(),
+                    }
+                } else {
+                    QueueAction::Remove {
+                        id: menu.id.clone(),
+                    }
                 },
             }),
-            36 => Command::Podcast(Action::Downloads {
-                action: crate::podcast::DownloadAction::Cancel {
-                    id: menu.id.clone(),
+            5 => Command::Podcast(Action::Play {
+                id: menu.id.clone(),
+                from_start: true,
+                speed: None,
+            }),
+            6 => Command::CancelPodcastSubtitles(menu.id.clone()),
+            8 | 9 => Command::Podcast(Action::Mark {
+                id: menu.id.clone(),
+                state: if choice == 8 { "played" } else { "unplayed" }.into(),
+            }),
+            11 | 12 | 36 | 37 => Command::Podcast(Action::Downloads {
+                action: match choice {
+                    11 => DownloadAction::Pause {
+                        id: menu.id.clone(),
+                    },
+                    12 => DownloadAction::Resume {
+                        id: menu.id.clone(),
+                    },
+                    36 => DownloadAction::Cancel {
+                        id: menu.id.clone(),
+                    },
+                    _ => DownloadAction::Remove {
+                        id: menu.id.clone(),
+                    },
                 },
             }),
-            37 => Command::Podcast(Action::Downloads {
-                action: crate::podcast::DownloadAction::Remove {
-                    id: menu.id.clone(),
-                },
+            13 | 14 => Command::Podcast(Action::Save {
+                id: menu.id.clone(),
+                remove: choice == 14,
             }),
-            38 => Command::Podcast(Action::Queue {
-                action: QueueAction::Clear,
-            }),
-            43 => Command::Podcast(Action::Refresh { id: None }),
             20 | 21 => {
                 self.push_podcast_origin(view);
-                self.source = Source::Podcasts;
-                self.podcast_feed = None;
-                self.podcast_collection = None;
-                self.filter.query.clear();
-                self.filter.offset = 0;
-                self.reset_selection();
-                self.focus = Focus::List;
+                self.reset_podcast_browse(Source::Podcasts, None);
                 Command::Podcast(if choice == 20 {
                     Action::Chapters {
                         id: menu.id.clone(),
@@ -1623,12 +1610,6 @@ impl App {
                         id: menu.id.clone(),
                     }
                 })
-            }
-            22 if !menu.current => {
-                self.mode = Mode::Command;
-                self.editor
-                    .begin(&format!("podcast bookmark {} --time ", menu.id));
-                return;
             }
             22 => Command::Podcast(Action::Bookmark {
                 id: menu.id.clone(),
@@ -1647,35 +1628,29 @@ impl App {
             27 | 28 => Command::Podcast(Action::AutoNext {
                 state: if choice == 27 { "on" } else { "off" }.into(),
             }),
-            29 => {
-                self.mode = Mode::Command;
-                self.editor.begin("podcast speed ");
-                return;
-            }
-            13 => Command::Podcast(Action::Save {
-                id: menu.id.clone(),
-                remove: false,
+            30 | 43 => Command::Podcast(Action::Refresh {
+                id: (choice == 30).then(|| menu.feed_id.clone()).flatten(),
             }),
-            14 => Command::Podcast(Action::Save {
-                id: menu.id.clone(),
-                remove: true,
+            32 => Command::Podcast(Action::Unsubscribe {
+                id: menu.feed_id.clone().unwrap_or_else(|| menu.id.clone()),
+            }),
+            34 | 35 => Command::Podcast(Action::Queue {
+                action: QueueAction::MoveAdjacent {
+                    id: menu.id.clone(),
+                    up: choice == 34,
+                },
+            }),
+            38 => Command::Podcast(Action::Queue {
+                action: QueueAction::Clear,
+            }),
+            45 => Command::Podcast(Action::BookmarkEdit {
+                id: menu.bookmark_id.clone().unwrap_or_default(),
+                note: None,
             }),
             _ => return,
         };
-        if matches!(
-            &command,
-            Command::Podcast(
-                Action::Unsubscribe { .. }
-                    | Action::BookmarkEdit { note: None, .. }
-                    | Action::Downloads {
-                        action: crate::podcast::DownloadAction::Remove { .. }
-                    }
-                    | Action::Queue {
-                        action: QueueAction::Clear
-                    }
-            )
-        ) {
-            self.confirmation = Confirmation::new(command, view);
+        if let Some(confirm) = Confirmation::new(command.clone(), view) {
+            self.confirmation = Some(confirm);
             return;
         }
         if self.send(sender, command) {
@@ -1798,17 +1773,11 @@ impl App {
         if !self.list_ready(view) {
             return;
         }
-        if let Some(item) = self
-            .podcast_items(view)
-            .get(self.list.selected().unwrap_or(0))
-            .copied()
-            .cloned()
-        {
+        if let Some(item) = self.selected_podcast_item(view).cloned() {
             if let Some(line) = &item.command {
                 if item.input {
                     self.podcast_directory_input = true;
-                    self.editor.begin(line);
-                    self.mode = Mode::Command;
+                    self.open_prompt(line);
                 } else {
                     self.push_podcast_origin(view);
                     self.editor.begin(line);
@@ -1941,7 +1910,7 @@ impl App {
     fn switch_source(
         &mut self,
         source: Source,
-        page: Option<crate::cli::Page>,
+        page: Option<crate::model::Page>,
         sender: &CommandSender,
     ) {
         self.remember_podcast();
@@ -2073,10 +2042,7 @@ impl App {
                 let index = (self.list.selected().unwrap_or(0) as i64 + i64::from(delta))
                     .clamp(0, self.length(view).saturating_sub(1) as i64)
                     as usize;
-                self.list.select(Some(index));
-                self.selected_id = self.selection_id(view);
-                self.details_scroll = 0;
-                self.inspect_info = false;
+                self.select_index(index, view);
             }
             Focus::Details
                 if self.subtitle_details && view.subtitles.enabled && !self.inspect_info =>
@@ -2129,10 +2095,7 @@ impl App {
             let last = offset.saturating_add(height - 1).min(len - 1);
             let index = selected.clamp(offset, last);
             if index != selected {
-                self.list.select(Some(index));
-                self.selected_id = self.selection_id(view);
-                self.details_scroll = 0;
-                self.inspect_info = false;
+                self.select_index(index, view);
             }
         }
     }
@@ -2188,10 +2151,7 @@ impl App {
                 KeyCode::Char('L') => last,
                 _ => first + (last - first) / 2,
             };
-            self.list.select(Some(index));
-            self.selected_id = self.selection_id(view);
-            self.inspect_info = false;
-            self.details_scroll = 0;
+            self.select_index(index, view);
         }
     }
 
@@ -2249,11 +2209,7 @@ impl App {
                 self.message = crate::t!("podcast_current_required").into();
                 return false;
             }
-            let Some(item) = self
-                .podcast_items(view)
-                .get(self.list.selected().unwrap_or(0))
-                .copied()
-            else {
+            let Some(item) = self.selected_podcast_item(view) else {
                 self.message = crate::t!("podcast_current_required").into();
                 return false;
             };
@@ -2337,12 +2293,7 @@ impl App {
                         self.focus = Focus::Details;
                     }
                     Parsed::SubtitleHistory => {
-                        self.subtitle_history = true;
-                        self.subtitle_follow = true;
-                        self.help = true;
-                        self.help_content = None;
-                        self.help_title = Some(crate::t!("subtitle_history"));
-                        self.help_scroll = u16::MAX;
+                        self.open_help(Some(crate::t!("subtitle_history")), None, true);
                     }
                     Parsed::Mouse(enabled) => {
                         self.mouse_enabled = enabled;
@@ -2354,19 +2305,11 @@ impl App {
                         .into();
                     }
                     Parsed::HelpText(text) => {
-                        self.subtitle_history = false;
-                        self.help = true;
-                        self.help_content = Some(text);
-                        self.help_title = Some(crate::t!("command_help_title"));
-                        self.help_scroll = 0;
+                        self.open_help(Some(crate::t!("command_help_title")), Some(text), false);
                     }
                     Parsed::Quit => self.quit = true,
                     Parsed::Help => {
-                        self.subtitle_history = false;
-                        self.help_content = None;
-                        self.help_title = None;
-                        self.help = true;
-                        self.help_scroll = 0;
+                        self.open_help(None, None, false);
                     }
                     Parsed::Focus(focus) => {
                         if focus == Focus::Map && self.source != Source::Explore {
@@ -2444,30 +2387,28 @@ impl App {
                             }
                             match action {
                                 Action::Library { options } => {
-                                    self.source = Source::Podcasts;
-                                    self.podcast_feed = options.feed.clone();
+                                    self.reset_podcast_browse(
+                                        Source::Podcasts,
+                                        options.feed.clone(),
+                                    );
                                     self.filter.query = options.query.clone();
                                     self.filter.offset = options.page.offset;
                                     self.filter.limit = usize::from(options.page.limit);
                                     self.podcast_collection = Some(options.clone());
-                                    self.reset_selection();
-                                    self.focus = Focus::List;
                                 }
-                                Action::List { .. }
-                                | Action::Add { .. }
-                                | Action::Search { .. }
-                                | Action::Browse { .. }
-                                | Action::Categories { .. }
-                                | Action::Charts { .. }
-                                | Action::Discover { .. }
-                                | Action::Preview { .. }
-                                | Action::Episodes { .. }
-                                | Action::Chapters { .. }
-                                | Action::Bookmarks { .. } => {
-                                    self.podcast_collection = None;
-                                    self.source = Source::Podcasts;
-                                    self.filter.query.clear();
-                                    self.filter.offset = 0;
+                                Action::Downloads {
+                                    action: DownloadAction::List,
+                                } => self.reset_podcast_browse(Source::PodcastDownloads, None),
+                                Action::Queue {
+                                    action: QueueAction::List,
+                                } => self.reset_podcast_browse(Source::PodcastQueue, None),
+                                _ => {
+                                    let feed = if let Action::Episodes { id, .. } = action {
+                                        Some(id.clone())
+                                    } else {
+                                        None
+                                    };
+                                    self.reset_podcast_browse(Source::Podcasts, feed);
                                     if let Action::List { query, page }
                                     | Action::Episodes { query, page, .. } = action
                                     {
@@ -2475,56 +2416,20 @@ impl App {
                                         self.filter.offset = page.offset;
                                         self.filter.limit = usize::from(page.limit);
                                     }
-                                    self.podcast_feed = if let Action::Episodes { id, .. } = action
-                                    {
-                                        Some(id.clone())
-                                    } else {
-                                        None
-                                    };
-                                    self.reset_selection();
-                                    self.focus = Focus::List;
                                 }
-                                Action::Downloads {
-                                    action: DownloadAction::List,
-                                } => {
-                                    self.source = Source::PodcastDownloads;
-                                    self.filter.query.clear();
-                                    self.filter.offset = 0;
-                                    self.podcast_feed = None;
-                                    self.reset_selection();
-                                    self.focus = Focus::List;
-                                }
-                                Action::Queue {
-                                    action: QueueAction::List,
-                                } => {
-                                    self.source = Source::PodcastQueue;
-                                    self.filter.query.clear();
-                                    self.filter.offset = 0;
-                                    self.podcast_feed = None;
-                                    self.reset_selection();
-                                    self.focus = Focus::List;
-                                }
-                                _ => {}
                             }
                             self.message = crate::t!("command_submitted").into();
                             return withheld;
                         }
-                        if matches!(
+                        if !matches!(
                             command,
-                            Command::Station(crate::service::StationCommand::Remove { .. })
-                                | Command::DeleteRecording { .. }
-                                | Command::Podcast(
-                                    crate::podcast::Action::Unsubscribe { .. }
-                                        | crate::podcast::Action::MarkBatch { .. }
-                                        | crate::podcast::Action::Downloads {
-                                            action: crate::podcast::DownloadAction::Remove { .. }
-                                        }
-                                        | crate::podcast::Action::Queue {
-                                            action: crate::podcast::QueueAction::Clear
-                                        }
-                                )
-                        ) {
-                            self.confirmation = Confirmation::new(command, view);
+                            Command::Podcast(crate::podcast::Action::BookmarkEdit {
+                                note: None,
+                                ..
+                            })
+                        ) && let Some(confirm) = Confirmation::new(command.clone(), view)
+                        {
+                            self.confirmation = Some(confirm);
                             return withheld;
                         }
                         if let Command::Info(uuid, _) = command {
@@ -2956,15 +2861,8 @@ impl App {
                     }
                 }
                 KeyCode::Esc => self.filter_edit = None,
-                KeyCode::Tab => {
-                    *selected = (*selected + 1) % 4;
-                    self.facet_index = None;
-                    self.filter_input.set(&values[*selected]);
-                    self.facet_prefix = values[*selected].clone();
-                    self.facet_due = None;
-                }
-                KeyCode::BackTab => {
-                    *selected = (*selected + 3) % 4;
+                KeyCode::Tab | KeyCode::BackTab => {
+                    *selected = (*selected + if key.code == KeyCode::Tab { 1 } else { 3 }) % 4;
                     self.facet_index = None;
                     self.filter_input.set(&values[*selected]);
                     self.facet_prefix = values[*selected].clone();
@@ -3033,10 +2931,7 @@ impl App {
         }
         if self.source.is_podcast() && self.focus == Focus::List && self.list_ready(view) {
             if key.code == KeyCode::Char('x') {
-                if let Some(item) = self
-                    .podcast_items(view)
-                    .get(self.list.selected().unwrap_or(0))
-                    .copied()
+                if let Some(item) = self.selected_podcast_item(view)
                     && matches!(item.kind.as_str(), "episode" | "download")
                 {
                     let id = item.id.clone();
@@ -3175,10 +3070,7 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Char(':') => {
-                self.mode = Mode::Command;
-                self.editor.begin("");
-            }
+            KeyCode::Char(':') => self.open_prompt(""),
             KeyCode::Char('/') if self.source != Source::Recordings => {
                 self.begin_filter_edit();
                 self.mode = Mode::Search;
@@ -3216,7 +3108,7 @@ impl App {
                     ));
                 }
                 // A single failure names itself; several share the generic title.
-                self.help_title = match errors.as_slice() {
+                let title = match errors.as_slice() {
                     [] => None,
                     [(title, _)] => Some(*title),
                     _ => Some(crate::t!("error_details_title")),
@@ -3226,45 +3118,28 @@ impl App {
                 if !details.is_empty() && !previous_message.is_empty() {
                     details.push(previous_message);
                 }
-                self.help_content = (!details.is_empty()).then(|| details.join("\n\n"));
-                self.help = true;
-                self.help_scroll = 0;
+                self.open_help(
+                    title,
+                    (!details.is_empty()).then(|| details.join("\n\n")),
+                    false,
+                );
             }
             KeyCode::Char('p') => self.open_podcast_menu(view, false),
             KeyCode::Char('P') => self.open_podcast_menu(view, true),
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Esc => self.dismissed_error = view.operation_error_id,
-            KeyCode::Tab => {
-                self.focus = Focus::ALL
-                    [(self.focus.index() + 1) % if self.source == Source::Explore { 6 } else { 5 }]
-            }
-            KeyCode::BackTab => {
-                let n = if self.source == Source::Explore { 6 } else { 5 };
-                self.focus = Focus::ALL[(self.focus.index() + n - 1) % n];
-            }
+            KeyCode::Tab => self.step_focus(1),
+            KeyCode::BackTab => self.step_focus(-1),
             KeyCode::Char('6') if self.source == Source::Explore => self.focus = Focus::Map,
             KeyCode::Char(c @ '1'..='5') => self.focus = Focus::ALL[c as usize - '1' as usize],
-            KeyCode::Char('[') => self.switch_source(
-                Source::ALL[(self.source.index() + Source::ALL.len() - 1) % Source::ALL.len()],
-                None,
-                sender,
-            ),
-            KeyCode::Char(']') => self.switch_source(
-                Source::ALL[(self.source.index() + 1) % Source::ALL.len()],
-                None,
-                sender,
-            ),
-            KeyCode::Up | KeyCode::Char('k') if self.focus == Focus::Sources => self.switch_source(
-                Source::ALL[(self.source.index() + Source::ALL.len() - 1) % Source::ALL.len()],
-                None,
-                sender,
-            ),
-            KeyCode::Down | KeyCode::Char('j') if self.focus == Focus::Sources => self
-                .switch_source(
-                    Source::ALL[(self.source.index() + 1) % Source::ALL.len()],
-                    None,
-                    sender,
-                ),
+            KeyCode::Char('[') => self.step_source(-1, sender),
+            KeyCode::Char(']') => self.step_source(1, sender),
+            KeyCode::Up | KeyCode::Char('k') if self.focus == Focus::Sources => {
+                self.step_source(-1, sender)
+            }
+            KeyCode::Down | KeyCode::Char('j') if self.focus == Focus::Sources => {
+                self.step_source(1, sender)
+            }
             KeyCode::Char('v') if self.focus == Focus::Details => {
                 self.subtitle_details = !self.subtitle_details;
                 self.inspect_info = false;
@@ -3290,11 +3165,11 @@ impl App {
                     && !self.source.is_podcast()
                     && view.page_error(&self.filter).is_some() =>
             {
-                self.help_content = view.page_error(&self.filter).map(str::to_owned);
-                self.help_title = Some(crate::t!("list_error_title"));
-                self.subtitle_history = false;
-                self.help = true;
-                self.help_scroll = 0;
+                self.open_help(
+                    Some(crate::t!("list_error_title")),
+                    view.page_error(&self.filter).map(str::to_owned),
+                    false,
+                );
             }
             KeyCode::Enter if self.focus == Focus::Sources => {
                 self.focus = if self.source == Source::Explore {
@@ -3572,10 +3447,7 @@ impl App {
                     if event.row > rect.y && event.row < rect.bottom().saturating_sub(1) {
                         let index = self.list.offset() + usize::from(event.row - rect.y - 1);
                         if index < self.length(view) {
-                            self.list.select(Some(index));
-                            self.selected_id = self.selection_id(view);
-                            self.details_scroll = 0;
-                            self.inspect_info = false;
+                            self.select_index(index, view);
                             if let Some(id) = self.selection_id(view)
                                 && event.column > rect.x
                                 && event.column < rect.right().saturating_sub(1)
@@ -3615,17 +3487,18 @@ impl App {
                     }
                 }
             }
-            MouseEventKind::ScrollDown
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
                 if matches!(focus, Focus::List | Focus::Details | Focus::Activity) =>
             {
                 self.focus = focus;
-                self.move_selection(3, view);
-            }
-            MouseEventKind::ScrollUp
-                if matches!(focus, Focus::List | Focus::Details | Focus::Activity) =>
-            {
-                self.focus = focus;
-                self.move_selection(-3, view);
+                self.move_selection(
+                    if event.kind == MouseEventKind::ScrollDown {
+                        3
+                    } else {
+                        -3
+                    },
+                    view,
+                );
             }
             _ => {}
         }

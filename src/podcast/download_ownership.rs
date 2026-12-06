@@ -96,25 +96,11 @@ pub(super) fn matches_receipt(
     bytes: u64,
     stop: &AtomicBool,
 ) -> anyhow::Result<bool> {
-    use std::os::unix::fs::OpenOptionsExt;
     let Some((identity, _)) = recorded.and_then(|s| s.split_once(":sha256:")) else {
         return Ok(false);
     };
-    let file = match fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-            ) || e.raw_os_error() == Some(libc::ELOOP) =>
-        {
-            return Ok(false);
-        }
-        Err(e) => return Err(e.into()),
+    let Some(file) = crate::files::open_nofollow_nonblock(path)? else {
+        return Ok(false);
     };
     let meta = file.metadata()?;
     if !meta.is_file()

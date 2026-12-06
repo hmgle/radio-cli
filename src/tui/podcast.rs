@@ -57,28 +57,7 @@ pub(super) fn is_transient(action: &Action) -> bool {
 }
 
 pub(super) fn is_browse(action: &Action) -> bool {
-    use crate::podcast::{DownloadAction, QueueAction};
-    matches!(
-        action,
-        Action::Chapters { .. }
-            | Action::Bookmarks { .. }
-            | Action::Library { .. }
-            | Action::List { .. }
-            | Action::Add { .. }
-            | Action::Episodes { .. }
-            | Action::Search { .. }
-            | Action::Browse { .. }
-            | Action::Categories { .. }
-            | Action::Charts { .. }
-            | Action::Discover { .. }
-            | Action::Preview { .. }
-            | Action::Downloads {
-                action: DownloadAction::List
-            }
-            | Action::Queue {
-                action: QueueAction::List
-            }
-    )
+    action.is_query() || matches!(action, Action::Add { .. })
 }
 
 #[derive(Clone, Default)]
@@ -120,7 +99,6 @@ pub(super) fn page_matches(
 pub(super) fn items(value: &Value) -> Vec<Item> {
     if let Some(p) = value.get("feed") {
         return vec![Item {
-            id: String::new(),
             title: p["title"].as_str().unwrap_or("").into(),
             description: format!(
                 "{}\n{}",
@@ -133,11 +111,6 @@ pub(super) fn items(value: &Value) -> Vec<Item> {
                 .unwrap_or("")
                 .into(),
             kind: "preview".into(),
-            meta: String::new(),
-            position_ms: None,
-            feed_id: None,
-            sort: None,
-            bookmark_id: None,
             ..Default::default()
         }];
     }
@@ -330,7 +303,7 @@ pub(super) fn browse(
     limit: usize,
 ) -> Action {
     use super::state::Source;
-    let page = crate::cli::Page {
+    let page = crate::model::Page {
         offset,
         limit: limit as u16,
         all: false,

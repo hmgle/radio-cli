@@ -1,9 +1,5 @@
 use super::models;
-use crate::{
-    config::Config,
-    error::{DomainError, ErrorCode},
-    process::Background,
-};
+use crate::{config::Config, process::Background};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -262,9 +258,6 @@ impl Controller {
     }
     pub fn poll_retiring(&mut self) {
         self.retiring.retain(|task| task.poll().is_none());
-    }
-    pub fn active(&self) -> bool {
-        self.task.is_some()
     }
     pub fn enabled(&mut self, enabled: bool) {
         if self.snapshot.enabled != enabled {
@@ -543,19 +536,73 @@ impl Drop for OwnedChildren {
 }
 
 #[derive(Deserialize)]
-struct Event {
-    v: u8,
-    epoch: u64,
+pub(super) struct Event {
+    pub v: u8,
+    pub epoch: u64,
     #[serde(rename = "type")]
-    kind: String,
+    pub kind: String,
     #[serde(default)]
-    start_ms: u64,
+    pub start_ms: u64,
     #[serde(default)]
-    end_ms: u64,
+    pub end_ms: u64,
     #[serde(default)]
-    lag_ms: u64,
+    pub lag_ms: u64,
     #[serde(default)]
-    text: String,
+    pub text: String,
+}
+
+pub(super) fn spawn_event_reader(
+    stdout: std::process::ChildStdout,
+) -> (
+    mpsc::Receiver<std::result::Result<Event, String>>,
+    thread::JoinHandle<()>,
+) {
+    let (sender, receiver) = mpsc::sync_channel(64);
+    let reader = thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = Vec::new();
+            match reader.by_ref().take(65537).read_until(b'\n', &mut line) {
+                Ok(0) => break,
+                Ok(n) if n <= 65536 => {
+                    if sender
+                        .send(serde_json::from_slice::<Event>(&line).map_err(|e| e.to_string()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                _ => {
+                    let _ = sender.send(Err("invalid speech protocol line".into()));
+                    break;
+                }
+            }
+        }
+    });
+    (receiver, reader)
+}
+
+pub(super) fn prepare_runtime(
+    config: &Config,
+    cancel: &Arc<AtomicBool>,
+    verification: Option<&Mutex<models::VerificationCache>>,
+) -> Result<models::ResourceLock> {
+    let lock = models::lock(config, false)?;
+    models::runtime_check(config, cancel)?;
+    if let Some(cache) = verification {
+        cache
+            .lock()
+            .unwrap()
+            .verify(config, &config.settings.subtitles.model, cancel)?;
+    } else {
+        models::VerificationCache::default().verify(
+            config,
+            &config.settings.subtitles.model,
+            cancel,
+        )?;
+    }
+    crate::error::check_cancelled(cancel)?;
+    Ok(lock)
 }
 
 fn send(sender: &SyncSender<Notice>, notice: Notice) {
@@ -570,22 +617,9 @@ fn run(
     sender: SyncSender<Notice>,
     verification: &Mutex<models::VerificationCache>,
 ) -> Result<bool> {
-    let lock = models::lock(config, false)?;
-    models::runtime_check(config, cancel)?;
-    verification
-        .lock()
-        .unwrap()
-        .verify(config, &config.settings.subtitles.model, cancel)?;
-    ensure!(
-        !cancel.load(Ordering::Relaxed),
-        DomainError::new(ErrorCode::Cancelled)
-    );
-    let command = worker_command(config, epoch, false);
-    run_processes(config, url, epoch, cancel, sender, command, lock)
-}
-
-fn worker_command(config: &Config, epoch: u64, offline: bool) -> Command {
-    worker_command_mode(config, epoch, offline, false)
+    let lock = prepare_runtime(config, cancel, Some(verification))?;
+    let command = worker_command_mode(config, epoch, false, false);
+    run_processes_inner(config, (url, epoch), cancel, sender, command, lock, None)
 }
 
 pub(super) fn worker_command_mode(
@@ -617,10 +651,8 @@ pub(crate) fn transcribe(
     stop: &Arc<AtomicBool>,
     progress: Option<&AtomicU64>,
 ) -> Result<Vec<Segment>> {
-    let lock = models::lock(config, false)?;
-    models::runtime_check(config, stop)?;
-    models::VerificationCache::default().verify(config, &config.settings.subtitles.model, stop)?;
-    let command = worker_command(config, 0, true);
+    let lock = prepare_runtime(config, stop, None)?;
+    let command = worker_command_mode(config, 0, true, false);
     let (sender, _events) = mpsc::sync_channel(1);
     let mut segments = Vec::new();
     run_processes_inner(
@@ -639,23 +671,8 @@ pub(crate) fn transcribe(
             progress,
         }),
     )?;
-    ensure!(
-        !stop.load(Ordering::Relaxed),
-        DomainError::new(ErrorCode::Cancelled)
-    );
+    crate::error::check_cancelled(stop)?;
     Ok(segments)
-}
-
-fn run_processes(
-    config: &Config,
-    url: &str,
-    epoch: u64,
-    cancel: &Arc<AtomicBool>,
-    sender: SyncSender<Notice>,
-    command: Command,
-    lock: models::ResourceLock,
-) -> Result<bool> {
-    run_processes_inner(config, (url, epoch), cancel, sender, command, lock, None)
 }
 
 struct FileOutput<'a> {
@@ -681,28 +698,7 @@ fn run_processes_inner(
         _lock: lock,
     };
     let stderr = crate::process::drain(children.worker.stderr.take().unwrap(), 16384);
-    let stdout = children.worker.stdout.take().unwrap();
-    let (events, receiver) = mpsc::sync_channel(64);
-    let reader = thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        loop {
-            let mut line = Vec::new();
-            let n = reader.by_ref().take(65537).read_until(b'\n', &mut line);
-            match n {
-                Ok(0) => break,
-                Ok(n) if n <= 65536 => {
-                    let parsed = serde_json::from_slice::<Event>(&line).map_err(|e| e.to_string());
-                    if events.send(parsed).is_err() {
-                        break;
-                    }
-                }
-                _ => {
-                    let _ = events.send(Err("invalid speech protocol line".into()));
-                    break;
-                }
-            }
-        }
-    });
+    let (receiver, reader) = spawn_event_reader(children.worker.stdout.take().unwrap());
     let started = Instant::now();
     let mut ready = false;
     let mut decoding = None::<Instant>;
@@ -1265,6 +1261,19 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         command
+    }
+
+    #[cfg(test)]
+    fn run_processes(
+        config: &Config,
+        url: &str,
+        epoch: u64,
+        cancel: &Arc<AtomicBool>,
+        sender: SyncSender<Notice>,
+        command: Command,
+        lock: models::ResourceLock,
+    ) -> Result<bool> {
+        run_processes_inner(config, (url, epoch), cancel, sender, command, lock, None)
     }
 
     #[test]

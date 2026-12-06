@@ -101,7 +101,7 @@ pub enum Action {
     },
     List {
         #[command(flatten)]
-        page: crate::cli::Page,
+        page: crate::model::Page,
         #[arg(long, default_value = "")]
         query: String,
     },
@@ -110,7 +110,7 @@ pub enum Action {
         #[arg(long, default_value = "")]
         query: String,
         #[command(flatten)]
-        page: crate::cli::Page,
+        page: crate::model::Page,
     },
     Refresh {
         id: Option<String>,
@@ -178,40 +178,6 @@ pub enum DownloadAction {
     Resume { id: String },
     Cancel { id: String },
     Remove { id: String },
-}
-#[derive(Debug, Clone, Subcommand)]
-pub enum QueueAction {
-    Start {
-        id: String,
-        #[arg(long)]
-        auto_next: bool,
-    },
-    Next {
-        id: String,
-        #[arg(skip)]
-        after: Option<String>,
-    },
-    List,
-    Add {
-        id: String,
-    },
-    Remove {
-        id: String,
-    },
-    Move {
-        id: String,
-        position: usize,
-    },
-    #[command(skip)]
-    MoveAdjacent {
-        id: String,
-        up: bool,
-    },
-    Clear,
-    Play {
-        #[arg(long)]
-        auto_next: bool,
-    },
 }
 impl Action {
     pub(crate) fn polls_browse(&self) -> bool {
@@ -287,12 +253,6 @@ impl Action {
     }
 }
 
-pub fn valid_speed(rate: f64) -> Result<f64> {
-    if !rate.is_finite() || !(0.5..=3.).contains(&rate) {
-        return Err(error(crate::t!("podcast_invalid_speed")));
-    }
-    Ok(rate)
-}
 pub fn parse_time(value: &str) -> Result<u64> {
     fn millis(value: &str) -> Option<u64> {
         let (clock, fraction) = value
@@ -350,9 +310,6 @@ mod time_tests {
         }
     }
 }
-pub(super) fn page_result<T: Serialize>(items: &[T], total: usize, p: crate::cli::Page) -> Value {
-    json!({"items":items,"total":total,"offset":p.offset,"limit":if p.all {None}else{Some(p.limit)},"has_more":p.offset.saturating_add(items.len())<total})
-}
 pub fn refresh(
     config: &Config,
     store: &Store,
@@ -369,18 +326,18 @@ pub fn refresh(
     };
     refresh_feeds(config, store, &feeds, stop)
 }
-pub(super) fn refresh_feeds(
-    config: &Config,
-    store: &Store,
-    feeds: &[Feed],
+fn fetch_batches<T: Sync>(
+    items: &[T],
     stop: &Arc<AtomicBool>,
+    fetch_one: impl Fn(&T) -> Result<Option<Preview>> + Sync,
+    mut handle: impl FnMut(&T, Result<Option<Preview>>) -> Result<Value>,
 ) -> Result<Value> {
-    let mut results = vec![];
-    for batch in feeds.chunks(4) {
+    let mut results = Vec::with_capacity(items.len());
+    for batch in items.chunks(4) {
         let fetched = std::thread::scope(|scope| {
             let tasks: Vec<_> = batch
                 .iter()
-                .map(|f| scope.spawn(move || fetch(config, &f.url, Some(f), stop)))
+                .map(|item| scope.spawn(|| fetch_one(item)))
                 .collect();
             tasks
                 .into_iter()
@@ -390,71 +347,55 @@ pub(super) fn refresh_feeds(
                 })
                 .collect::<Vec<_>>()
         });
-        for (f, fetched) in batch.iter().cloned().zip(fetched) {
-            if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(DomainError::new(ErrorCode::Cancelled).into());
-            }
-            let result = fetched.and_then(|p| {
-                if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(DomainError::new(ErrorCode::Cancelled).into());
-                }
-                store.podcast_refresh_merge(&f, p)
-            });
-            match result {
-                Ok(()) => {
-                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Err(DomainError::new(ErrorCode::Cancelled).into());
-                    }
-                    results.push(json!({"id":f.id,"title":f.title,"ok":true}));
-                }
-                Err(e) => {
-                    if e.downcast_ref::<DomainError>()
-                        .is_some_and(|e| e.code == ErrorCode::Cancelled)
-                    {
-                        return Err(e);
-                    }
-                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Err(DomainError::new(ErrorCode::Cancelled).into());
-                    }
-                    let mut f = f;
-                    f.error = Some(e.to_string());
-                    f.failures = f.failures.saturating_add(1);
-                    f.refreshed_at = Some(crate::timestamp::now());
-                    store.podcast_refresh_error(&f)?;
-                    results
-                        .push(json!({"id":f.id,"title":f.title,"ok":false,"error":e.to_string()}));
-                }
-            }
+        for (item, fetched) in batch.iter().zip(fetched) {
+            crate::error::check_cancelled(stop)?;
+            results.push(handle(item, fetched)?);
         }
     }
     Ok(json!(results))
 }
-pub(super) fn episode_details(
-    e: &Episode,
-    feed_title: &str,
-    author: &str,
-    saved: bool,
-    queued: bool,
-    download: Option<&Download>,
-    is_file: impl FnOnce(&str) -> bool,
-) -> Value {
-    let mut value = json!(e);
-    value["author"] = json!(author);
-    value["feed_title"] = json!(feed_title);
-    value["saved"] = json!(saved);
-    value["queued"] = json!(queued);
-    if let Some(d) = download {
-        value["download_state"] = json!(if d.phase() == DownloadState::Complete
-            && d.offline_path_if(e, is_file).is_none()
-        {
-            "stale"
-        } else {
-            &d.state
-        });
-    }
-    value
+
+fn is_cancelled(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<DomainError>()
+        .is_some_and(|e| e.code == ErrorCode::Cancelled)
 }
 
+pub(super) fn refresh_feeds(
+    config: &Config,
+    store: &Store,
+    feeds: &[Feed],
+    stop: &Arc<AtomicBool>,
+) -> Result<Value> {
+    fetch_batches(
+        feeds,
+        stop,
+        |f| fetch(config, &f.url, Some(f), stop),
+        |f, fetched| {
+            let result = fetched.and_then(|p| {
+                crate::error::check_cancelled(stop)?;
+                store.podcast_refresh_merge(f, p)
+            });
+            match result {
+                Ok(()) => {
+                    crate::error::check_cancelled(stop)?;
+                    Ok(json!({"id":f.id,"title":f.title,"ok":true}))
+                }
+                Err(e) => {
+                    if is_cancelled(&e) {
+                        return Err(e);
+                    }
+                    crate::error::check_cancelled(stop)?;
+                    let mut f = f.clone();
+                    f.error = Some(e.to_string());
+                    f.failures = f.failures.saturating_add(1);
+                    f.refreshed_at = Some(crate::timestamp::now());
+                    store.podcast_refresh_error(&f)?;
+                    Ok(json!({"id":f.id,"title":f.title,"ok":false,"error":e.to_string()}))
+                }
+            }
+        },
+    )
+}
 pub fn manage(
     config: &Config,
     store: &Store,
@@ -590,14 +531,16 @@ pub(super) fn manage_with_files(
             let (rows, total) = store.podcast_feeds_page_details(&query, &p)?;
             Ok(page_result(&rows, total, p))
         })?,
-        Action::Episodes { id, query, page: p } => files.read_page(store, |store| {
-            let (feed_title, items, total) =
-                store.podcast_episodes_details_page(&id, &query, &p, |path| {
-                    files.observed_file(path)
-                })?;
-            let mut value = page_result(&items, total, p.clone());
-            value["feed_title"] = json!(feed_title);
-            Ok(value)
+        Action::Episodes { id, query, page: p } => files.read_page_with(|| {
+            store.read_snapshot(|store| {
+                let (feed_title, items, total) =
+                    store.podcast_episodes_details_page(&id, &query, &p, |path| {
+                        files.observed_file(path)
+                    })?;
+                let mut value = page_result(&items, total, p.clone());
+                value["feed_title"] = json!(feed_title);
+                Ok(value)
+            })
         })?,
         Action::Refresh { id } => refresh(config, store, id.as_deref(), stop)?,
         Action::Unsubscribe { id } => {
@@ -630,10 +573,12 @@ pub(super) fn manage_with_files(
                     .unwrap_or_else(|| config.data_dir.join("podcasts"));
                 json!({"downloads":rows.len(),"bytes":bytes,"completed":rows.iter().filter(|d| d.phase() == DownloadState::Complete).count(),"available_bytes":fs2::available_space(directory).ok()})
             }
-            DownloadAction::List => files.read_page(store, |store| {
-                Ok(json!(store.podcast_downloads_details(|path| {
-                    files.observed_file(path)
-                })?))
+            DownloadAction::List => files.read_page_with(|| {
+                store.read_snapshot(|store| {
+                    Ok(json!(store.podcast_downloads_details(|path| {
+                        files.observed_file(path)
+                    })?))
+                })
             })?,
             DownloadAction::Resume { id } => {
                 json!(super::download::foreground(config, store, &id, stop)?)
@@ -668,10 +613,12 @@ pub(super) fn manage_with_files(
         } => return Err(error(crate::t!("podcast_playback_only"))),
         Action::Queue {
             action: QueueAction::List,
-        } => files.read_page(store, |store| {
-            Ok(json!(
-                store.podcast_queue_details(|path| files.observed_file(path))?
-            ))
+        } => files.read_page_with(|| {
+            store.read_snapshot(|store| {
+                Ok(json!(
+                    store.podcast_queue_details(|path| files.observed_file(path))?
+                ))
+            })
         })?,
         Action::Queue { action } => {
             json!(store.podcast_queue_update(action)?)
@@ -703,9 +650,7 @@ pub(super) fn manage_with_files(
             json!({"exported":feeds.len()})
         }
         Action::Import { file, dry_run } => {
-            if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(DomainError::new(ErrorCode::Cancelled).into());
-            }
+            crate::error::check_cancelled(stop)?;
             use std::io::Read;
             let mut data = Vec::new();
             std::fs::File::open(file)?
@@ -715,50 +660,27 @@ pub(super) fn manage_with_files(
             if dry_run {
                 json!({"urls":urls})
             } else {
-                let mut results = vec![];
-                for batch in urls.chunks(4) {
-                    let fetched = std::thread::scope(|scope| {
-                        let tasks: Vec<_> = batch
-                            .iter()
-                            .map(|u| scope.spawn(move || fetch(config, u, None, stop)))
-                            .collect();
-                        tasks
-                            .into_iter()
-                            .map(|t| {
-                                t.join()
-                                    .unwrap_or_else(|_| Err(error(crate::t!("podcast_network"))))
-                            })
-                            .collect::<Vec<_>>()
-                    });
-                    for (u, fetched) in batch.iter().zip(fetched) {
-                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                            return Err(DomainError::new(ErrorCode::Cancelled).into());
-                        }
-                        match fetched.and_then(|p| {
-                            if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                                return Err(DomainError::new(ErrorCode::Cancelled).into());
+                fetch_batches(
+                    &urls,
+                    stop,
+                    |u| fetch(config, u, None, stop),
+                    |u, fetched| match fetched.and_then(|p| {
+                        crate::error::check_cancelled(stop)?;
+                        store.podcast_subscribe(
+                            &p.ok_or_else(|| error(crate::t!("podcast_invalid_feed")))?,
+                            u,
+                        )
+                    }) {
+                        Ok(f) => Ok(json!({"id":f.id,"ok":true})),
+                        Err(e) => {
+                            if is_cancelled(&e) {
+                                return Err(e);
                             }
-                            store.podcast_subscribe(
-                                &p.ok_or_else(|| error(crate::t!("podcast_invalid_feed")))?,
-                                u,
-                            )
-                        }) {
-                            Ok(f) => results.push(json!({"id":f.id,"ok":true})),
-                            Err(e) => {
-                                if e.downcast_ref::<DomainError>()
-                                    .is_some_and(|e| e.code == ErrorCode::Cancelled)
-                                {
-                                    return Err(e);
-                                }
-                                if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                                    return Err(DomainError::new(ErrorCode::Cancelled).into());
-                                }
-                                results.push(json!({"ok":false,"error":e.to_string()}));
-                            }
+                            crate::error::check_cancelled(stop)?;
+                            Ok(json!({"ok":false,"error":e.to_string()}))
                         }
-                    }
-                }
-                json!(results)
+                    },
+                )?
             }
         }
         Action::AutoNext { state } => {
