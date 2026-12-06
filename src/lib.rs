@@ -80,6 +80,11 @@ mod clean_text_tests {
 #[cfg(test)]
 extern crate self as radio_cli;
 #[cfg(test)]
+#[path = "../tests/support/prop.rs"]
+pub(crate) mod prop;
+#[cfg(test)]
+mod prop_tests;
+#[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod test_support;
 

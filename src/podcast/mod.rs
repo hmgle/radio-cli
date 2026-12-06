@@ -317,6 +317,10 @@ pub(super) fn episode_details(
     value
 }
 
+#[cfg(test)]
+pub(crate) use commands::opml_for_test;
+#[cfg(test)]
+pub(crate) use feed::{parse as parse_feed_for_test, parse_reader_for_test};
 pub(crate) mod progressive;
 mod runtime;
 pub(crate) use runtime::{BrowsePage, BrowseSnapshot, Runtime};

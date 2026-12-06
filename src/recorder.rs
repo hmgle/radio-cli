@@ -272,6 +272,31 @@ fn required_space(
     }
 }
 
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use super::*;
+    pub(crate) fn filename_component(text: &str, max_chars: usize, max_bytes: usize) -> String {
+        super::filename_component(text, max_chars, max_bytes)
+    }
+    pub(crate) fn track_filename_component(text: &str, max_bytes: usize) -> String {
+        super::track_filename_component(text, max_bytes)
+    }
+    pub(crate) fn required_space(
+        reserve_mb: u64,
+        station_kbps: u32,
+        info: &Value,
+        duration: Option<Duration>,
+    ) -> (u64, bool) {
+        super::required_space(reserve_mb, station_kbps, info, duration)
+    }
+    pub(crate) fn append_error_tail(text: &mut String, line: &str) {
+        super::append_error_tail(text, line);
+    }
+    pub(crate) fn recording_progress(line: &str) -> bool {
+        super::recording_progress(line)
+    }
+}
+
 impl Recorder {
     pub fn start(
         config: &Config,

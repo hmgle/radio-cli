@@ -870,6 +870,11 @@ mod export_tests {
         Ok(())
     }
 }
+#[cfg(test)]
+pub(crate) fn opml_for_test(data: &[u8]) -> Result<Vec<String>> {
+    opml(data)
+}
+
 fn opml(data: &[u8]) -> Result<Vec<String>> {
     use quick_xml::{Reader, events::Event};
     if data.len() > 10 * 1024 * 1024 {

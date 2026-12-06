@@ -371,6 +371,19 @@ fn scope(stack: &[Node]) -> Scope {
         _ => Scope::Other,
     }
 }
+#[cfg(test)]
+pub(crate) fn parse_reader_for_test(
+    reader: impl std::io::BufRead,
+    base: &Url,
+) -> Result<Option<Preview>> {
+    let stop = AtomicBool::new(false);
+    let direct = DirectPlay {
+        stop: &stop,
+        feed_recognized: Cell::new(false),
+    };
+    parse_reader(reader, base, Some(&direct))
+}
+
 pub(crate) fn parse(data: &[u8], base: &Url) -> Result<Preview> {
     if data.len() as u64 > LIMIT {
         return Err(error(crate::t!("podcast_limit")));

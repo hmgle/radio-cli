@@ -107,7 +107,7 @@ pub(super) fn picker(pending: &mut VecDeque<Event>) -> ImagePicker {
     )
 }
 
-fn tmux_font(report: &str) -> Option<FontSize> {
+pub(super) fn tmux_font(report: &str) -> Option<FontSize> {
     // A pane's DA1 says nothing about the attached terminal. Require the
     // server's build flag (tmux 3.6+) and the client's applied Sixel feature;
     // older servers cannot reliably report whether Sixel was compiled in.
@@ -128,7 +128,7 @@ fn tmux_font(report: &str) -> Option<FontSize> {
     Some(font)
 }
 
-fn query(
+pub(super) fn query(
     input: &mut impl AsRawFd,
     output: &mut (impl Write + AsRawFd),
     timeout: Duration,

@@ -6,6 +6,8 @@ mod help;
 mod map;
 mod output;
 mod podcast;
+#[cfg(test)]
+mod prop_tests;
 mod render;
 mod state;
 mod styles;

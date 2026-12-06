@@ -327,6 +327,21 @@ fn is_cjk(character: char) -> bool {
 /// single media session per data directory anyway.
 const SOCKET_PATH_LIMIT: usize = 100;
 
+#[cfg(test)]
+pub(crate) fn radioinfo_title_for_test(text: &str) -> Option<String> {
+    radioinfo::title(text)
+}
+
+#[cfg(test)]
+pub(crate) fn ipc_socket_path_for_test(runtime_dir: &Path) -> PathBuf {
+    ipc_socket_path(runtime_dir)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_ipc_message_for_test(line: &[u8]) -> serde_json::Result<Value> {
+    parse_ipc_message(line)
+}
+
 fn ipc_socket_path(runtime_dir: &Path) -> PathBuf {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let primary = runtime_dir.join(format!("mpv-{}.sock", &id[..12]));

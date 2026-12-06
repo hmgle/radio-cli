@@ -327,6 +327,11 @@ fn valid_identity(station: &Station) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn validate_page_for_test(offset: usize, received: usize) -> Result<()> {
+    validate_page(offset, received)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{

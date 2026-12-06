@@ -211,6 +211,50 @@ fn save_window(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use super::*;
+    pub(crate) fn max_window_index() -> u64 {
+        MAX_WINDOW_INDEX
+    }
+    pub(crate) fn next_window(
+        windows: BTreeSet<u64>,
+        end_ms: Option<u64>,
+        pos: u64,
+    ) -> Option<u64> {
+        Partial {
+            windows,
+            end_ms,
+            ..Default::default()
+        }
+        .next(pos)
+    }
+    pub(crate) fn write_and_append_checkpoint(
+        config: &Config,
+        episode: &Episode,
+        windows: &[(u64, Option<u64>, Vec<Segment>)],
+    ) -> Result<PathBuf> {
+        let mut partial = Partial {
+            version: 2,
+            media: episode.media(),
+            source: source(config),
+            ..Default::default()
+        };
+        save(config, episode, &partial)?;
+        for (idx, end_ms, cues) in windows {
+            partial.end_ms = *end_ms;
+            save_window(config, episode, &mut partial, *idx, cues.clone())?;
+        }
+        Ok(path(config, episode))
+    }
+    pub(crate) fn read_checkpoint(
+        config: &Config,
+        episode: &Episode,
+    ) -> Result<Option<(BTreeSet<u64>, Vec<Segment>)>> {
+        Ok(read(config, episode)?.map(|p| (p.windows, p.segments)))
+    }
+}
+
 pub(crate) fn generate(
     config: &Config,
     store: &Store,
