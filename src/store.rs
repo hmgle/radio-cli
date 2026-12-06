@@ -1242,9 +1242,14 @@ impl Store {
             && !filter.custom
             && source.starts_with("stations s")
         {
+            // Two scalar subqueries trigger SQLite's O(1) B-tree endpoint seek
+            // optimization, whereas `SELECT min(rowid), max(rowid)` falls back
+            // to a full table/index scan.
             let bounds: Option<(i64, i64)> = self
                 .conn
-                .prepare_cached("SELECT min(rowid),max(rowid) FROM stations")?
+                .prepare_cached(
+                    "SELECT (SELECT min(rowid) FROM stations),(SELECT max(rowid) FROM stations)",
+                )?
                 .query_row([], |r| {
                     Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
                 })
