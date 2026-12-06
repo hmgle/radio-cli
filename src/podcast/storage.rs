@@ -5,6 +5,8 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 const EPISODE_NEWEST_ORDER: &str = "CASE WHEN json_valid(json) THEN json_extract(json,'$.published') END DESC,
     CASE WHEN json_valid(json) THEN COALESCE(json_extract(json,'$.source_order'),legacy_order) END,id";
+pub(super) const EPISODE_NEWEST_ORDER_E: &str = "CASE WHEN json_valid(e.json) THEN json_extract(e.json,'$.published') END DESC,
+    CASE WHEN json_valid(e.json) THEN COALESCE(json_extract(e.json,'$.source_order'),e.legacy_order) END,e.id";
 
 fn episode_page_sql() -> String {
     format!(
@@ -55,6 +57,23 @@ pub(super) fn register_download_availability(
 ) -> Result<()> {
     use rusqlite::{Error, functions::FunctionFlags};
 
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct DownloadCheck {
+        state: String,
+        url: String,
+        media: Option<EpisodeMedia>,
+        path: String,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct EpisodeCheck {
+        url: String,
+        bytes: Option<u64>,
+        duration_ms: Option<u64>,
+    }
+
     // Availability also depends on the filesystem, so this function is not deterministic.
     conn.create_scalar_function(
         "podcast_download_available",
@@ -64,16 +83,22 @@ pub(super) fn register_download_availability(
             let Some(download) = context.get::<Option<String>>(0)? else {
                 return Ok(false);
             };
-            let d: Download = serde_json::from_str(&download)
+            let d: DownloadCheck = serde_json::from_str(&download)
                 .map_err(|e| Error::UserFunctionError(Box::new(e)))?;
-            if d.phase() != DownloadState::Complete {
+            if d.state != "complete" {
                 return Ok(false);
             }
+            let Some(media) = d.media else {
+                return Ok(false);
+            };
             let episode = context.get::<String>(1)?;
-            let e: Episode = serde_json::from_str(&episode)
+            let e: EpisodeCheck = serde_json::from_str(&episode)
                 .map_err(|e| Error::UserFunctionError(Box::new(e)))?;
-            Ok(d.offline_path_if(&e, |path| files.observed_file(path))
-                .is_some())
+            Ok(d.url == e.url
+                && media.url == e.url
+                && media.bytes == e.bytes
+                && media.duration_ms == e.duration_ms
+                && files.observed_file(&d.path))
         },
     )?;
     Ok(())
@@ -135,22 +160,27 @@ impl Store {
             .conn
             .query_row("SELECT n FROM podcast_revision", [], |r| r.get(0))?)
     }
-    pub(crate) fn podcast_unplayed_count(&self, feed: &str) -> Result<usize> {
-        Ok(self.conn.query_row("SELECT count(*) FROM podcast_episodes e LEFT JOIN podcast_progress p ON p.episode_id=e.id WHERE e.feed_id=?1 AND COALESCE(p.completed,0)=0", [feed], |r| r.get(0))?)
-    }
     pub fn podcast_feeds(&self) -> Result<Vec<Feed>> {
         let mut stmt = self.conn.prepare("SELECT json FROM podcast_feeds WHERE subscribed=1 ORDER BY json_extract(json,'$.title'),id")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
     }
     pub fn podcast_feed_id(&self, value: &str) -> Result<String> {
-        let mut stmt = self.conn.prepare("SELECT id FROM podcast_feeds WHERE id=?1 OR json_extract(json,'$.title')=?1 ORDER BY id=?1 DESC,id")?;
+        let exact: bool = self
+            .conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM podcast_feeds WHERE id=?1)")?
+            .query_row([value], |r| r.get(0))?;
+        if exact {
+            return Ok(value.into());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id FROM podcast_feeds WHERE json_extract(json,'$.title')=?1 ORDER BY id",
+        )?;
         let ids = stmt
             .query_map([value], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         match ids.as_slice() {
             [id] => Ok(id.clone()),
-            [id, ..] if id == value => Ok(id.clone()),
             [] => Err(error(crate::t!("podcast_not_found"))),
             _ => Err(error(&format!(
                 "{}: {}",
@@ -158,6 +188,219 @@ impl Store {
                 ids.join(", ")
             ))),
         }
+    }
+    pub(super) fn podcast_subscribed_urls(
+        &self,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT url,id FROM podcast_feeds WHERE subscribed=1
+             UNION ALL
+             SELECT a.url,f.id FROM podcast_aliases a
+             JOIN podcast_feeds f ON f.id=a.feed_id WHERE f.subscribed=1",
+        )?;
+        let mut map = std::collections::HashMap::new();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (url, id) = row?;
+            map.entry(url).or_insert(id);
+        }
+        Ok(map)
+    }
+    pub(super) fn podcast_feeds_page_details(
+        &self,
+        query: &str,
+        page: &crate::cli::Page,
+    ) -> Result<(Vec<serde_json::Value>, usize)> {
+        let query = query.to_lowercase();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT f.json, COALESCE(u.unplayed, 0), m.value
+             FROM podcast_feeds f
+             LEFT JOIN (
+                 SELECT e.feed_id, count(*) AS unplayed
+                 FROM podcast_episodes e
+                 LEFT JOIN podcast_progress p ON p.episode_id=e.id
+                 WHERE COALESCE(p.completed,0)=0
+                 GROUP BY e.feed_id
+             ) u ON u.feed_id=f.id
+             LEFT JOIN meta m ON m.key='podcast_settings:'||f.id
+             WHERE f.subscribed=1
+               AND (?1='' OR instr(podcast_lower(json_extract(f.json,'$.title')),?1)>0)
+             ORDER BY json_extract(f.json,'$.title'),f.id",
+        )?;
+        let all_rows = stmt
+            .query_map([&query], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, usize>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let total = all_rows.len();
+        let limit = if page.all {
+            total
+        } else {
+            usize::from(page.limit)
+        };
+        let mut rows = Vec::with_capacity(limit.min(total.saturating_sub(page.offset)));
+        for (feed_json, unplayed, settings_json) in
+            all_rows.into_iter().skip(page.offset).take(limit)
+        {
+            let feed: Feed = serde_json::from_str(&feed_json)?;
+            let settings: ShowSettings = settings_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let mut value = serde_json::json!(feed);
+            value["unplayed_count"] = serde_json::json!(unplayed);
+            value["sort"] = serde_json::json!(settings.sort);
+            rows.push(value);
+        }
+        Ok((rows, total))
+    }
+    pub(super) fn podcast_episodes_details_page(
+        &self,
+        id: &str,
+        query: &str,
+        page: &crate::cli::Page,
+        is_file: impl Fn(&str) -> bool,
+    ) -> Result<(String, Vec<serde_json::Value>, usize)> {
+        let resolved = self.podcast_feed_id(id)?;
+        let query = query.to_lowercase();
+        let feed = self.podcast_feed(&resolved)?;
+        let total: usize = self
+            .conn
+            .prepare_cached(
+                "SELECT count(*) FROM podcast_episodes WHERE feed_id=?1
+                 AND (?2='' OR instr(podcast_lower(json_extract(json,'$.title')),?2)>0)",
+            )?
+            .query_row(params![&feed.id, &query], |r| r.get(0))?;
+        let sql = format!(
+            "SELECT e.json,p.position_ms,p.duration_ms,p.completed,
+                    s.episode_id IS NOT NULL,
+                    EXISTS(SELECT 1 FROM podcast_queue q WHERE q.episode_id=e.id),
+                    d.json
+             FROM podcast_episodes e
+             LEFT JOIN podcast_progress p ON p.episode_id=e.id
+             LEFT JOIN podcast_saved s ON s.episode_id=e.id
+             LEFT JOIN podcast_downloads d ON d.episode_id=e.id
+             WHERE e.feed_id=?1
+               AND (?2='' OR instr(podcast_lower(json_extract(e.json,'$.title')),?2)>0)
+             ORDER BY {EPISODE_NEWEST_ORDER_E} LIMIT ?3 OFFSET ?4"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params![
+            &feed.id,
+            &query,
+            if page.all { -1 } else { i64::from(page.limit) },
+            page.offset.min(i64::MAX as usize) as i64,
+        ])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            let episode = episode_from_row(row)?;
+            let saved: bool = row.get(4)?;
+            let queued: bool = row.get(5)?;
+            let download: Option<Download> = row
+                .get::<_, Option<String>>(6)?
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            items.push(super::commands::episode_details(
+                &episode,
+                &feed.title,
+                &feed.author,
+                saved,
+                queued,
+                download.as_ref(),
+                &is_file,
+            ));
+        }
+        Ok((feed.title, items, total))
+    }
+    pub(super) fn podcast_downloads_details(
+        &self,
+        is_file: impl Fn(&str) -> bool,
+    ) -> Result<Vec<serde_json::Value>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.json,p.position_ms,p.duration_ms,p.completed,
+                    COALESCE(json_extract(f.json,'$.title'),''),
+                    COALESCE(json_extract(f.json,'$.author'),''),
+                    s.episode_id IS NOT NULL,
+                    EXISTS(SELECT 1 FROM podcast_queue q WHERE q.episode_id=e.id),
+                    d.json
+             FROM podcast_downloads d
+             JOIN podcast_episodes e ON e.id=d.episode_id
+             JOIN podcast_feeds f ON f.id=e.feed_id
+             LEFT JOIN podcast_progress p ON p.episode_id=e.id
+             LEFT JOIN podcast_saved s ON s.episode_id=e.id
+             ORDER BY d.episode_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let episode = episode_from_row(row)?;
+            let feed_title: String = row.get(4)?;
+            let feed_author: String = row.get(5)?;
+            let saved: bool = row.get(6)?;
+            let queued: bool = row.get(7)?;
+            let download: Download = serde_json::from_str(&row.get::<_, String>(8)?)?;
+            let mut value = super::commands::episode_details(
+                &episode,
+                &feed_title,
+                &feed_author,
+                saved,
+                queued,
+                Some(&download),
+                &is_file,
+            );
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(serde_json::json!(download).as_object().unwrap().clone());
+            out.push(value);
+        }
+        Ok(out)
+    }
+    pub(super) fn podcast_queue_details(
+        &self,
+        is_file: impl Fn(&str) -> bool,
+    ) -> Result<Vec<serde_json::Value>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.json,p.position_ms,p.duration_ms,p.completed,
+                    COALESCE(json_extract(f.json,'$.title'),''),
+                    COALESCE(json_extract(f.json,'$.author'),''),
+                    s.episode_id IS NOT NULL,
+                    d.json
+             FROM podcast_queue q
+             JOIN podcast_episodes e ON e.id=q.episode_id
+             JOIN podcast_feeds f ON f.id=e.feed_id
+             LEFT JOIN podcast_progress p ON p.episode_id=e.id
+             LEFT JOIN podcast_saved s ON s.episode_id=e.id
+             LEFT JOIN podcast_downloads d ON d.episode_id=e.id
+             ORDER BY q.position",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let episode = episode_from_row(row)?;
+            let feed_title: String = row.get(4)?;
+            let feed_author: String = row.get(5)?;
+            let saved: bool = row.get(6)?;
+            let download: Option<Download> = row
+                .get::<_, Option<String>>(7)?
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            out.push(super::commands::episode_details(
+                &episode,
+                &feed_title,
+                &feed_author,
+                saved,
+                true,
+                download.as_ref(),
+                &is_file,
+            ));
+        }
+        Ok(out)
     }
     pub fn podcast_episode_id(&self, value: &str) -> Result<String> {
         let exists: bool = self.conn.query_row(
@@ -268,52 +511,72 @@ impl Store {
     }
     fn podcast_merge(&self, feed_id: &str, episodes: &[Episode], baseline: bool) -> Result<()> {
         let settings = self.podcast_settings(feed_id)?;
+        let mut existing: std::collections::HashMap<String, (String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT identity,id,json FROM podcast_episodes WHERE feed_id=?1")?;
+            stmt.query_map([feed_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        let mut upsert_stmt = self.conn.prepare_cached(
+            "INSERT INTO podcast_episodes(id,feed_id,identity,json) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(feed_id,identity) DO UPDATE SET json=excluded.json
+             WHERE podcast_episodes.json IS NOT excluded.json",
+        )?;
+        let mut reset_progress_stmt = self
+            .conn
+            .prepare_cached("UPDATE podcast_progress SET completed=0 WHERE episode_id=?1")?;
+        let mut inbox_stmt = self
+            .conn
+            .prepare_cached("INSERT OR IGNORE INTO podcast_inbox VALUES (?1)")?;
         for (order, item) in episodes.iter().enumerate() {
             let identity = item
                 .guid
                 .as_ref()
                 .map(|g| format!("guid:{g}"))
                 .unwrap_or_else(|| format!("url:{}", item.url));
-            let old: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT json FROM podcast_episodes WHERE feed_id=?1 AND identity=?2",
-                    params![feed_id, identity],
-                    |r| r.get(0),
-                )
-                .optional()?;
             let mut e = item.clone();
             e.source_order = e.source_order.or(Some(order as u64));
             e.feed_id = feed_id.into();
-            let new_episode = old.is_none();
-            e.id = if let Some(old) = old {
-                let old: Episode = serde_json::from_str(&old)?;
+            let old_entry = existing.get(&identity);
+            let new_episode = old_entry.is_none();
+            if let Some((old_id, old_json)) = old_entry {
+                e.id = old_id.clone();
+                let new_json = serde_json::to_string(&e)?;
+                if new_json == *old_json {
+                    continue;
+                }
+                let old: Episode = serde_json::from_str(old_json)?;
                 if (old.bytes.is_some() && e.bytes.is_some() && old.bytes != e.bytes)
                     || (old.duration_ms.is_some()
                         && e.duration_ms.is_some()
                         && old.duration_ms != e.duration_ms)
                 {
-                    self.conn.execute(
-                        "UPDATE podcast_progress SET completed=0 WHERE episode_id=?1",
-                        [&old.id],
-                    )?;
+                    reset_progress_stmt.execute([&old.id])?;
                 }
-                old.id
+                upsert_stmt.execute(params![e.id, feed_id, identity, new_json])?;
+                existing.insert(identity, (e.id, new_json));
             } else {
-                uuid::Uuid::new_v4().to_string()
-            };
-            self.conn.execute("INSERT INTO podcast_episodes(id,feed_id,identity,json) VALUES (?1,?2,?3,?4) ON CONFLICT(feed_id,identity) DO UPDATE SET json=excluded.json",params![e.id,feed_id,identity,serde_json::to_string(&e)?])?;
-            if baseline && new_episode {
-                if settings.auto_download && !e.completed {
-                    self.podcast_save_download(&Download {
-                        episode_id: e.id.clone(),
-                        state: DownloadState::Queued.as_str().into(),
-                        enqueued_at: Some(crate::timestamp::now()),
-                        ..Default::default()
-                    })?;
+                e.id = uuid::Uuid::new_v4().to_string();
+                let new_json = serde_json::to_string(&e)?;
+                upsert_stmt.execute(params![e.id, feed_id, identity, new_json])?;
+                existing.insert(identity, (e.id.clone(), new_json));
+                if baseline && new_episode {
+                    if settings.auto_download && !e.completed {
+                        self.podcast_save_download(&Download {
+                            episode_id: e.id.clone(),
+                            state: DownloadState::Queued.as_str().into(),
+                            enqueued_at: Some(crate::timestamp::now()),
+                            ..Default::default()
+                        })?;
+                    }
+                    inbox_stmt.execute([&e.id])?;
                 }
-                self.conn
-                    .execute("INSERT OR IGNORE INTO podcast_inbox VALUES (?1)", [&e.id])?;
             }
         }
         Ok(())
@@ -329,22 +592,24 @@ impl Store {
     }
     pub fn podcast_episode(&self, id: &str) -> Result<Episode> {
         let resolved = self.podcast_episode_id(id)?;
-        let id = resolved.as_str();
-        let json: Option<String> = self
-            .conn
-            .query_row("SELECT json FROM podcast_episodes WHERE id=?1", [id], |r| {
-                r.get(0)
+        self.conn
+            .prepare_cached(
+                "SELECT e.json,p.position_ms,p.duration_ms,p.completed
+                 FROM podcast_episodes e
+                 LEFT JOIN podcast_progress p ON p.episode_id=e.id
+                 WHERE e.id=?1",
+            )?
+            .query_row([resolved.as_str()], |row| {
+                episode_from_row(row).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        e.into(),
+                    )
+                })
             })
-            .optional()?;
-        let mut e: Episode =
-            serde_json::from_str(&json.ok_or_else(|| error(crate::t!("podcast_not_found")))?)?;
-        let p=self.conn.query_row("SELECT position_ms,duration_ms,completed FROM podcast_progress WHERE episode_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        if let Some((pos, dur, done)) = p {
-            e.position_ms = pos;
-            e.observed_duration_ms = dur;
-            e.completed = done;
-        }
-        Ok(e)
+            .optional()?
+            .ok_or_else(|| error(crate::t!("podcast_not_found")))
     }
     pub fn podcast_episodes(&self, id: &str) -> Result<Vec<Episode>> {
         let feed = self.podcast_feed(id)?;

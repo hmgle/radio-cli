@@ -7,7 +7,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "ALTER TABLE stations ADD COLUMN geo_x INTEGER;
         ALTER TABLE stations ADD COLUMN geo_y INTEGER;
-        CREATE INDEX station_geo ON stations(geo_x,geo_y) WHERE active=1 AND geo_x IS NOT NULL;
+        CREATE INDEX station_geo ON stations(geo_x,geo_y,country,bitrate,custom) WHERE active=1 AND geo_x IS NOT NULL;
         INSERT INTO meta(key,value) VALUES ('geo_revision','1');",
     )?;
     let mut read = conn.prepare("SELECT rowid,json FROM stations WHERE json_extract(json,'$.geo_lat') IS NOT NULL AND json_extract(json,'$.geo_long') IS NOT NULL")?;
@@ -33,12 +33,17 @@ pub(super) fn predicate(b: GeoBounds, args: &mut Vec<Value>) -> String {
     let mut sql = "s.geo_x IS NOT NULL AND s.geo_y>=? AND s.geo_y<?".to_owned();
     if b.width < WORLD_WIDTH {
         args.push(b.x.into());
-        args.push(((b.x + b.width) % WORLD_WIDTH).into());
-        sql.push_str(if b.x + b.width < WORLD_WIDTH {
-            " AND (s.geo_x>=? AND s.geo_x<?)"
+        let right = b.x + b.width;
+        if right == WORLD_WIDTH {
+            sql.push_str(" AND s.geo_x>=?");
         } else {
-            " AND (s.geo_x>=? OR s.geo_x<?)"
-        });
+            args.push((right % WORLD_WIDTH).into());
+            sql.push_str(if right < WORLD_WIDTH {
+                " AND (s.geo_x>=? AND s.geo_x<?)"
+            } else {
+                " AND (s.geo_x>=? OR s.geo_x<?)"
+            });
+        }
     }
     sql
 }

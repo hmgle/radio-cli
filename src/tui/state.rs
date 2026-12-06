@@ -605,6 +605,7 @@ pub(super) struct App {
     pub subtitle_details_follow: bool,
     pub subtitle_scroll: usize,
     pub subtitle_cache: std::cell::RefCell<super::render::SubtitleCache>,
+    pub subtitle_history_cache: std::cell::RefCell<super::render::SubtitleHistoryCache>,
     pub inspect_info: bool,
     pub inspect_playing: bool,
     pub info_request: u64,
@@ -694,6 +695,7 @@ impl Default for App {
             subtitle_details_follow: true,
             subtitle_scroll: 0,
             subtitle_cache: Default::default(),
+            subtitle_history_cache: Default::default(),
             inspect_info: false,
             inspect_playing: false,
             info_request: 0,
@@ -851,15 +853,16 @@ impl App {
         } else {
             view.podcast_items.as_slice()
         };
+        if self.filter.query.is_empty() {
+            return rows.iter().collect();
+        }
+        let query = self.filter.query.to_lowercase();
         rows.iter()
             .filter(|i| {
                 // Feed and episode pages have already been filtered before
                 // pagination. Other podcast views return their full lists.
-                matches!(i.kind.as_str(), "feed" | "episode") && self.source == Source::Podcasts
-                    || self.filter.query.is_empty()
-                    || i.title
-                        .to_lowercase()
-                        .contains(&self.filter.query.to_lowercase())
+                (matches!(i.kind.as_str(), "feed" | "episode") && self.source == Source::Podcasts)
+                    || i.title.to_lowercase().contains(&query)
             })
             .collect()
     }

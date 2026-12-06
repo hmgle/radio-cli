@@ -10,6 +10,11 @@
 use ratatui::buffer::CellWidth;
 use unicode_segmentation::UnicodeSegmentation;
 
+#[inline]
+fn is_printable_ascii(text: &str) -> bool {
+    text.bytes().all(|b| (0x20..=0x7E).contains(&b))
+}
+
 /// Cells occupied by one grapheme cluster.
 fn cells(grapheme: &str) -> usize {
     if grapheme.chars().next().is_none_or(char::is_control) {
@@ -20,11 +25,17 @@ fn cells(grapheme: &str) -> usize {
 }
 
 pub(super) fn width(text: &str) -> usize {
+    if is_printable_ascii(text) {
+        return text.len();
+    }
     text.graphemes(true).map(cells).sum()
 }
 
 /// Longest prefix made of whole graphemes that fits in `budget` cells.
 pub(super) fn prefix(text: &str, budget: usize) -> &str {
+    if is_printable_ascii(text) {
+        return &text[..text.len().min(budget)];
+    }
     let mut used = 0;
     for (index, grapheme) in text.grapheme_indices(true) {
         let size = cells(grapheme);
@@ -38,15 +49,58 @@ pub(super) fn prefix(text: &str, budget: usize) -> &str {
 
 /// Exactly `width` cells: padded when short, ellipsized when long.
 pub(super) fn fit(text: &str, width: usize) -> String {
-    let text_width = self::width(text);
-    if text_width <= width {
-        return format!("{text}{}", " ".repeat(width - text_width));
-    }
     if width == 0 {
         return String::new();
     }
-    let head = prefix(text, width - 1);
-    format!("{head}…{}", " ".repeat(width - self::width(head) - 1))
+    if is_printable_ascii(text) {
+        if text.len() <= width {
+            let mut out = String::with_capacity(width);
+            out.push_str(text);
+            for _ in text.len()..width {
+                out.push(' ');
+            }
+            return out;
+        }
+        let mut out = String::with_capacity(width + 2);
+        out.push_str(&text[..width - 1]);
+        out.push('…');
+        return out;
+    }
+    // Single pass: record the cutoff for `width - 1` while checking whether the
+    // full string fits within `width`.
+    let mut used = 0usize;
+    let mut cut_bytes = 0usize;
+    let mut cut_width = 0usize;
+    let mut overflowed = false;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        let size = cells(grapheme);
+        let next = used + size;
+        if next < width {
+            cut_bytes = index + grapheme.len();
+            cut_width = next;
+        }
+        if next > width {
+            overflowed = true;
+            break;
+        }
+        used = next;
+    }
+    if !overflowed {
+        let mut out = String::with_capacity(text.len() + (width - used));
+        out.push_str(text);
+        for _ in used..width {
+            out.push(' ');
+        }
+        return out;
+    }
+    let pad = width - cut_width - 1;
+    let mut out = String::with_capacity(cut_bytes + 3 + pad);
+    out.push_str(&text[..cut_bytes]);
+    out.push('…');
+    for _ in 0..pad {
+        out.push(' ');
+    }
+    out
 }
 
 /// Hard-wrap by cells. Every line holds at least one grapheme, so a cluster

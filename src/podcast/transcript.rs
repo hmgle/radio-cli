@@ -164,12 +164,16 @@ pub fn parse(data: &[u8]) -> Result<Vec<Segment>> {
         let start_ms = timestamp(start.trim())?;
         let end_ms = timestamp(end.split_whitespace().next().ok_or_else(invalid)?)?;
         let body = lines[index + 1..].join("\n");
-        let body = scraper::Html::parse_fragment(&body)
-            .root_element()
-            .text()
-            .collect::<Vec<_>>()
-            .join("");
-        let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = if super::feed::is_plain_text(&body) {
+            super::feed::collapse_whitespace(&body)
+        } else {
+            let stripped = scraper::Html::parse_fragment(&body)
+                .root_element()
+                .text()
+                .collect::<Vec<_>>()
+                .join("");
+            super::feed::collapse_whitespace(&stripped)
+        };
         segments.push(Segment {
             epoch: 0,
             start_ms,

@@ -13,7 +13,60 @@ use std::path::Path;
 
 const RECORDING_ORDER: &str =
     "CASE WHEN json_valid(json) THEN json_extract(json,'$.started_at') END DESC,id DESC";
+const VOTES_EXPR: &str = "CASE WHEN json_valid(json) THEN json_extract(json,'$.votes') END";
+const VOTES_EXPR_S: &str = "CASE WHEN json_valid(s.json) THEN json_extract(s.json,'$.votes') END";
 const SCHEMA_VERSION: u32 = 11;
+
+fn ensure_perf_indexes(conn: &Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS station_votes ON stations({VOTES_EXPR} DESC,name,uuid,active,custom,bitrate);
+         CREATE INDEX IF NOT EXISTS station_custom ON stations(custom) WHERE custom=1;
+         CREATE INDEX IF NOT EXISTS station_country_sort ON stations(country,popularity DESC,name,uuid,active,custom,bitrate);
+         CREATE INDEX IF NOT EXISTS recording_unfinished ON recordings(id) WHERE status IN ('recording','finalizing') OR recovery_pending=1;
+         CREATE INDEX IF NOT EXISTS podcast_continue ON podcast_progress(episode_id) WHERE completed=0 AND position_ms>0;"
+    ))?;
+    Ok(())
+}
+
+/// Exclusive UTF-8 upper bound for binary prefix range scans (`value >= prefix AND value < upper`).
+pub(crate) fn next_utf8_prefix(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(c) = chars.pop() {
+        let mut code = u32::from(c);
+        while code < u32::from(char::MAX) {
+            code += 1;
+            if let Some(next) = char::from_u32(code) {
+                chars.push(next);
+                return Some(chars.into_iter().collect());
+            }
+        }
+    }
+    None
+}
+
+fn normalize_csv_tokens(dst: &mut String, parts: &[&str]) {
+    dst.clear();
+    dst.push(',');
+    let mut any = false;
+    for part in parts {
+        for token in part.split(',') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if any {
+                dst.push(',');
+            }
+            for c in trimmed.chars() {
+                for lc in c.to_lowercase() {
+                    dst.push(lc);
+                }
+            }
+            any = true;
+        }
+    }
+    dst.push(',');
+}
 
 pub(crate) enum Played {
     Station(String),
@@ -196,8 +249,20 @@ impl Store {
             if version < 11 {
                 crate::podcast::migrate_episode_order(&tx)?;
             }
+            ensure_perf_indexes(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
+        } else {
+            let has_indexes: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='station_votes')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_indexes {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                ensure_perf_indexes(&tx)?;
+                tx.commit()?;
+            }
         }
         Ok(Self { conn })
     }
@@ -250,6 +315,28 @@ impl Store {
         custom: bool,
         maintain_facets: bool,
     ) -> Result<()> {
+        let mut languages = String::new();
+        let mut tags = String::new();
+        Self::write_station_buffered(
+            conn,
+            table,
+            s,
+            custom,
+            maintain_facets,
+            &mut languages,
+            &mut tags,
+        )
+    }
+
+    fn write_station_buffered(
+        conn: &Connection,
+        table: &str,
+        s: &Station,
+        custom: bool,
+        maintain_facets: bool,
+        languages: &mut String,
+        tags: &mut String,
+    ) -> Result<()> {
         if s.stationuuid.is_empty() || s.name.trim().is_empty() {
             bail!(DomainError::new(ErrorCode::InvalidStation));
         }
@@ -259,32 +346,44 @@ impl Store {
         } else {
             Default::default()
         };
-        let sql = format!("INSERT INTO {table} (uuid,name,search,country,languages,tags,bitrate,popularity,custom,active,json,normalized_url,geo_x,geo_y)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
-            ON CONFLICT(uuid) DO UPDATE SET name=excluded.name,search=excluded.search,
-            country=excluded.country,languages=excluded.languages,tags=excluded.tags,
-            bitrate=excluded.bitrate,popularity=excluded.popularity,custom=excluded.custom,active=excluded.active,json=excluded.json,normalized_url=excluded.normalized_url,geo_x=excluded.geo_x,geo_y=excluded.geo_y
-            WHERE {table}.custom=0 OR {custom}");
+        let sql = match (table, custom) {
+            ("incoming", _) => {
+                "INSERT INTO incoming (uuid,name,search,country,languages,tags,bitrate,popularity,custom,active,json,normalized_url,geo_x,geo_y)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                ON CONFLICT(uuid) DO UPDATE SET name=excluded.name,search=excluded.search,
+                country=excluded.country,languages=excluded.languages,tags=excluded.tags,
+                bitrate=excluded.bitrate,popularity=excluded.popularity,custom=excluded.custom,active=excluded.active,json=excluded.json,normalized_url=excluded.normalized_url,geo_x=excluded.geo_x,geo_y=excluded.geo_y
+                WHERE incoming.custom=0"
+            }
+            ("stations", true) => {
+                "INSERT INTO stations (uuid,name,search,country,languages,tags,bitrate,popularity,custom,active,json,normalized_url,geo_x,geo_y)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                ON CONFLICT(uuid) DO UPDATE SET name=excluded.name,search=excluded.search,
+                country=excluded.country,languages=excluded.languages,tags=excluded.tags,
+                bitrate=excluded.bitrate,popularity=excluded.popularity,custom=excluded.custom,active=excluded.active,json=excluded.json,normalized_url=excluded.normalized_url,geo_x=excluded.geo_x,geo_y=excluded.geo_y"
+            }
+            _ => {
+                "INSERT INTO stations (uuid,name,search,country,languages,tags,bitrate,popularity,custom,active,json,normalized_url,geo_x,geo_y)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                ON CONFLICT(uuid) DO UPDATE SET name=excluded.name,search=excluded.search,
+                country=excluded.country,languages=excluded.languages,tags=excluded.tags,
+                bitrate=excluded.bitrate,popularity=excluded.popularity,custom=excluded.custom,active=excluded.active,json=excluded.json,normalized_url=excluded.normalized_url,geo_x=excluded.geo_x,geo_y=excluded.geo_y
+                WHERE stations.custom=0"
+            }
+        };
         // Facet queries compare normalized prefixes with binary SQL equality.
         // Keep country codes uppercase and language/tag tokens Unicode lowercase
         // here, for both catalog imports and custom stations.
-        let normalize = |value: &str| {
-            value
-                .split(',')
-                .map(|v| v.trim().to_lowercase())
-                .filter(|v| !v.is_empty())
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        let languages = normalize(&format!("{},{}", s.language, s.languagecodes));
+        normalize_csv_tokens(languages, &[&s.language, &s.languagecodes]);
+        normalize_csv_tokens(tags, &[&s.tags]);
         let coordinates = crate::geo::coordinates(s.geo_lat, s.geo_long);
-        conn.prepare_cached(&sql)?.execute(params![
+        conn.prepare_cached(sql)?.execute(params![
             s.stationuuid,
             s.name,
             s.search_text(),
             s.countrycode.trim().to_uppercase(),
-            format!(",{languages},"),
-            format!(",{},", normalize(&s.tags)),
+            languages.as_str(),
+            tags.as_str(),
             s.bitrate,
             s.clickcount.min(i64::MAX as u64),
             s.custom,
@@ -380,11 +479,33 @@ impl Store {
 
     pub fn stage(&mut self, rows: &[Station]) -> Result<()> {
         let tx = self.conn.transaction()?;
+        let mut languages = String::with_capacity(64);
+        let mut tags = String::with_capacity(64);
         for row in rows {
-            let mut s = row.clone();
-            s.active = true;
-            s.custom = false;
-            Self::write_station(&tx, "incoming", &s)?;
+            if row.active && !row.custom {
+                Self::write_station_buffered(
+                    &tx,
+                    "incoming",
+                    row,
+                    false,
+                    false,
+                    &mut languages,
+                    &mut tags,
+                )?;
+            } else {
+                let mut s = row.clone();
+                s.active = true;
+                s.custom = false;
+                Self::write_station_buffered(
+                    &tx,
+                    "incoming",
+                    &s,
+                    false,
+                    false,
+                    &mut languages,
+                    &mut tags,
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -409,33 +530,77 @@ impl Store {
             tx.commit()?;
             return Err(rejected.into());
         }
-        let search_changed: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM incoming i LEFT JOIN stations s ON s.uuid=i.uuid
-             WHERE s.uuid IS NULL OR (s.custom=0 AND s.search IS NOT i.search))",
+        let initial: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM stations LIMIT 1)",
             [],
             |r| r.get(0),
         )?;
-        let facet_delta = facets::publication_delta(&tx)?;
+        let search_changed: bool = if initial {
+            true
+        } else {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM incoming i LEFT JOIN stations s ON s.uuid=i.uuid
+                 WHERE s.uuid IS NULL OR (s.custom=0 AND s.search IS NOT i.search))",
+                [],
+                |r| r.get(0),
+            )?
+        };
+        let facet_delta = facets::publication_delta(&tx, initial)?;
         if cancelled() {
             bail!(DomainError::new(ErrorCode::Cancelled));
         }
-        let removed = tx.execute(
-            "UPDATE stations SET active=0 WHERE custom=0 AND active=1
-             AND NOT EXISTS(SELECT 1 FROM incoming i WHERE i.uuid=stations.uuid)",
-            [],
+        // Batch revision updates inside the publication transaction instead of
+        // firing per-row UPDATE triggers up to 200,000 times.
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS revision_stations_INSERT;
+             DROP TRIGGER IF EXISTS revision_stations_UPDATE;",
         )?;
-        let updated = tx.execute(
-            "INSERT INTO stations (uuid,name,search,country,languages,tags,bitrate,popularity,custom,active,json,normalized_url,geo_x,geo_y) SELECT uuid,name,search,country,languages,tags,bitrate,popularity,custom,active,json,normalized_url,geo_x,geo_y FROM incoming WHERE true
-            ON CONFLICT(uuid) DO UPDATE SET name=excluded.name,search=excluded.search,
-            country=excluded.country,languages=excluded.languages,tags=excluded.tags,
-            bitrate=excluded.bitrate,popularity=excluded.popularity,active=1,json=excluded.json,normalized_url=excluded.normalized_url,geo_x=excluded.geo_x,geo_y=excluded.geo_y
-            WHERE stations.custom=0 AND (
-                stations.active<>1 OR stations.json IS NOT excluded.json OR
-                stations.name IS NOT excluded.name OR stations.search IS NOT excluded.search OR
-                stations.country IS NOT excluded.country OR stations.languages IS NOT excluded.languages OR
-                stations.tags IS NOT excluded.tags OR stations.bitrate IS NOT excluded.bitrate OR
-                stations.popularity IS NOT excluded.popularity OR stations.normalized_url IS NOT excluded.normalized_url OR
-                stations.geo_x IS NOT excluded.geo_x OR stations.geo_y IS NOT excluded.geo_y)", [],
+        let (removed, updated) = if initial {
+            tx.execute_batch("DROP TRIGGER IF EXISTS station_search_insert;")?;
+            let inserted = tx.execute(
+                "INSERT INTO stations (uuid,name,search,country,languages,tags,bitrate,popularity,custom,active,json,normalized_url,geo_x,geo_y)
+                 SELECT uuid,name,search,country,languages,tags,bitrate,popularity,custom,active,json,normalized_url,geo_x,geo_y FROM incoming",
+                [],
+            )?;
+            tx.execute_batch(
+                "INSERT INTO station_search(station_search) VALUES ('rebuild');
+                 CREATE TRIGGER station_search_insert AFTER INSERT ON stations BEGIN
+                     INSERT INTO station_search(rowid,search) VALUES (new.rowid,new.search);
+                 END;",
+            )?;
+            (0usize, inserted)
+        } else {
+            let removed = tx.execute(
+                "UPDATE stations SET active=0 WHERE custom=0 AND active=1
+                 AND NOT EXISTS(SELECT 1 FROM incoming i WHERE i.uuid=stations.uuid)",
+                [],
+            )?;
+            let updated = tx.execute(
+                "INSERT INTO stations (uuid,name,search,country,languages,tags,bitrate,popularity,custom,active,json,normalized_url,geo_x,geo_y) SELECT uuid,name,search,country,languages,tags,bitrate,popularity,custom,active,json,normalized_url,geo_x,geo_y FROM incoming WHERE true
+                ON CONFLICT(uuid) DO UPDATE SET name=excluded.name,search=excluded.search,
+                country=excluded.country,languages=excluded.languages,tags=excluded.tags,
+                bitrate=excluded.bitrate,popularity=excluded.popularity,active=1,json=excluded.json,normalized_url=excluded.normalized_url,geo_x=excluded.geo_x,geo_y=excluded.geo_y
+                WHERE stations.custom=0 AND (
+                    stations.active<>1 OR stations.json IS NOT excluded.json OR
+                    stations.name IS NOT excluded.name OR stations.search IS NOT excluded.search OR
+                    stations.country IS NOT excluded.country OR stations.languages IS NOT excluded.languages OR
+                    stations.tags IS NOT excluded.tags OR stations.bitrate IS NOT excluded.bitrate OR
+                    stations.popularity IS NOT excluded.popularity OR stations.normalized_url IS NOT excluded.normalized_url OR
+                    stations.geo_x IS NOT excluded.geo_x OR stations.geo_y IS NOT excluded.geo_y)", [],
+            )?;
+            (removed, updated)
+        };
+        if removed + updated > 0 {
+            tx.execute(
+                "UPDATE content_revisions SET n=n+?1 WHERE name='stations'",
+                [(removed + updated) as i64],
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE TRIGGER revision_stations_INSERT AFTER INSERT ON stations BEGIN
+                 UPDATE content_revisions SET n=n+1 WHERE name='stations'; END;
+             CREATE TRIGGER revision_stations_UPDATE AFTER UPDATE ON stations BEGIN
+                 UPDATE content_revisions SET n=n+1 WHERE name='stations'; END;",
         )?;
         tx.execute(
             "INSERT OR REPLACE INTO meta(key,value) VALUES ('last_sync',?1)",
@@ -543,11 +708,16 @@ impl Store {
             } else {
                 "stations s"
             };
-        if filter.favorites {
+        if filter.favorites && filter.history {
             clauses.push("EXISTS(SELECT 1 FROM favorites f WHERE f.uuid=s.uuid)".into());
+        } else if filter.favorites {
+            clauses[0] = "1".into();
         }
         if filter.custom {
             clauses.push("s.custom=1".into());
+            if !filter.history && !filter.favorites {
+                clauses[0] = "1".into();
+            }
         }
         if filter.history {
             clauses[0] = "1".into();
@@ -561,6 +731,7 @@ impl Store {
             let normalized = query.to_lowercase();
             source = "stations s NOT INDEXED";
             if !filter.history
+                && !filter.favorites
                 && let Some(candidate) = self.trigram_candidate(&normalized)
             {
                 text_candidates = true;
@@ -619,10 +790,16 @@ impl Store {
                 crate::geo::GeoFilter::Missing => clauses.push("s.geo_x IS NULL".into()),
                 crate::geo::GeoFilter::Cell(bounds) if spatial => {
                     clauses.push(geo::predicate(bounds, &mut args));
-                    // A full longitude scan through a non-covering spatial
-                    // index turns filtered world maps into random table reads.
+                    let geo_covering = !filter.favorites
+                        && !filter.history
+                        && filter.query.trim().is_empty()
+                        && filter.language.is_none()
+                        && filter.tag.is_none();
+                    // station_geo covers (geo_x, geo_y, country, bitrate, custom),
+                    // so plain/country/bitrate/custom maps avoid random table reads.
                     if (!text_candidates && bounds.width < crate::geo::WORLD_WIDTH)
                         || geo::plain(filter)
+                        || geo_covering
                     {
                         source = "stations s INDEXED BY station_geo";
                     }
@@ -632,8 +809,10 @@ impl Store {
                             .conn
                             .prepare_cached("SELECT n FROM facets_cache WHERE kind=0 AND value=?1")
                             .and_then(|mut stmt| {
-                                stmt.query_row([country.to_uppercase()], |r| r.get::<_, usize>(0))
-                                    .optional()
+                                stmt.query_row([country.trim().to_uppercase()], |r| {
+                                    r.get::<_, usize>(0)
+                                })
+                                .optional()
                             })
                             .is_ok_and(|n| n.unwrap_or(0) <= geo::SORT_THRESHOLD)
                     {
@@ -651,6 +830,8 @@ impl Store {
             // row. CROSS JOIN preserves this bounded outer loop.
             source = "(SELECT uuid,max(id) AS last_id FROM history GROUP BY uuid) recent
                       CROSS JOIN stations s ON s.uuid=recent.uuid";
+        } else if filter.favorites {
+            source = "favorites f CROSS JOIN stations s ON s.uuid=f.uuid";
         }
         (clauses.join(" AND "), args, source)
     }
@@ -739,7 +920,9 @@ impl Store {
             match filter.sort {
                 crate::model::Sort::Name => "s.name COLLATE NOCASE,s.uuid",
                 crate::model::Sort::Bitrate => "s.bitrate DESC,s.name,s.uuid",
-                crate::model::Sort::Votes => "json_extract(s.json,'$.votes') DESC,s.name,s.uuid",
+                crate::model::Sort::Votes => {
+                    "CASE WHEN json_valid(s.json) THEN json_extract(s.json,'$.votes') END DESC,s.name,s.uuid"
+                }
                 crate::model::Sort::Clickcount => "s.popularity DESC,s.name,s.uuid",
                 crate::model::Sort::Random => "random()",
             }
@@ -750,7 +933,12 @@ impl Store {
     pub fn station_position(&self, uuid: &str, filter: &Filter) -> Result<Option<usize>> {
         use crate::model::Sort;
         let (conditions, mut args, source) = self.conditions(filter);
-        if !filter.history && matches!(filter.sort, Sort::Clickcount | Sort::Bitrate | Sort::Name) {
+        if !filter.history
+            && matches!(
+                filter.sort,
+                Sort::Clickcount | Sort::Bitrate | Sort::Name | Sort::Votes
+            )
+        {
             let tx = self
                 .conn
                 .is_autocommit()
@@ -762,7 +950,7 @@ impl Store {
             let target = conn
                 .query_row(
                     &format!(
-                        "SELECT s.popularity,s.bitrate,s.name FROM {source}
+                        "SELECT s.popularity,s.bitrate,s.name,{VOTES_EXPR_S} FROM {source}
                     WHERE {conditions} AND s.uuid=?"
                     ),
                     params_from_iter(target_args),
@@ -771,11 +959,12 @@ impl Store {
                             r.get::<_, i64>(0)?,
                             r.get::<_, i64>(1)?,
                             r.get::<_, String>(2)?,
+                            r.get::<_, Option<Value>>(3)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((popularity, bitrate, name)) = target else {
+            let Some((popularity, bitrate, name, votes)) = target else {
                 return Ok(None);
             };
             let count = |predicate: &str, values: Vec<Value>| -> Result<usize> {
@@ -796,6 +985,23 @@ impl Store {
                         "s.name COLLATE NOCASE = ? AND s.uuid < ?",
                         vec![name.into(), uuid.to_owned().into()],
                     )?
+            } else if filter.sort == Sort::Votes {
+                match votes {
+                    Some(v) if !matches!(v, Value::Null) => {
+                        count(&format!("{VOTES_EXPR_S}>?"), vec![v.clone()])?
+                            + count(
+                                &format!("{VOTES_EXPR_S}=? AND (s.name,s.uuid)<(?,?)"),
+                                vec![v, name.into(), uuid.to_owned().into()],
+                            )?
+                    }
+                    _ => {
+                        count(&format!("{VOTES_EXPR_S} IS NOT NULL"), vec![])?
+                            + count(
+                                &format!("{VOTES_EXPR_S} IS NULL AND (s.name,s.uuid)<(?,?)"),
+                                vec![name.into(), uuid.to_owned().into()],
+                            )?
+                    }
+                }
             } else {
                 let (column, value) = if filter.sort == Sort::Bitrate {
                     ("bitrate", bitrate)
@@ -843,10 +1049,12 @@ impl Store {
         // compact spatial membership set to avoid sorting random table reads.
         if let Some(crate::geo::GeoFilter::Cell(bounds)) = filter.geo
             && !filter.history
+            && !filter.favorites
             && let Some(index) = match filter.sort {
                 crate::model::Sort::Clickcount => Some("stations s INDEXED BY station_sort"),
                 crate::model::Sort::Name => Some("stations s INDEXED BY station_name"),
                 crate::model::Sort::Bitrate => Some("stations s INDEXED BY station_bitrate"),
+                crate::model::Sort::Votes => Some("stations s INDEXED BY station_votes"),
                 _ => None,
             }
         {
@@ -899,6 +1107,75 @@ impl Store {
             }
         }
         let order = Self::search_order(filter);
+        let limit = filter.limit.clamp(1, 1000);
+        // For broad NOT INDEXED queries on early pages, stream the top 4096 rows
+        // in exact sort-index order first. If the page fills, strict total order
+        // (unique uuid tie-breaker) guarantees the exact global page without
+        // scanning and temp-sorting all 200k rows.
+        if source == "stations s NOT INDEXED"
+            && !filter.history
+            && !filter.favorites
+            && filter.geo.is_none()
+            && filter.offset.saturating_add(limit) <= 500
+            && let Some((sort_index, covers_country)) = match filter.sort {
+                crate::model::Sort::Clickcount if filter.country.is_some() => {
+                    Some(("station_country_sort", true))
+                }
+                crate::model::Sort::Clickcount => Some(("station_sort", false)),
+                crate::model::Sort::Name => Some(("station_name", false)),
+                crate::model::Sort::Bitrate => Some(("station_bitrate", false)),
+                crate::model::Sort::Votes => Some(("station_votes", false)),
+                crate::model::Sort::Random => None,
+            }
+        {
+            let mut probe_clauses = vec![if filter.custom {
+                "s.custom=1".to_owned()
+            } else {
+                "(s.active=1 OR s.custom=1 OR EXISTS(SELECT 1 FROM favorites f WHERE f.uuid=s.uuid))"
+                    .to_owned()
+            }];
+            let mut probe_args: Vec<Value> = vec![];
+            if covers_country && let Some(country) = &filter.country {
+                probe_clauses.push("s.country=?".into());
+                probe_args.push(country.trim().to_uppercase().into());
+            }
+            if filter.min_bitrate > 0 {
+                probe_clauses.push("s.bitrate>=?".into());
+                probe_args.push((filter.min_bitrate as i64).into());
+            }
+            let probe_sql = format!(
+                "WITH probe AS (
+                    SELECT s.rowid AS id FROM stations s INDEXED BY {sort_index}
+                    WHERE {} ORDER BY {order} LIMIT 4096
+                 )
+                 SELECT s.json,s.active,EXISTS(SELECT 1 FROM favorites f WHERE f.uuid=s.uuid)
+                 FROM probe CROSS JOIN stations s ON s.rowid=probe.id
+                 WHERE {conditions} LIMIT ? OFFSET ?",
+                probe_clauses.join(" AND ")
+            );
+            probe_args.extend(args.iter().cloned());
+            probe_args.push((limit as i64).into());
+            probe_args.push((filter.offset.min(i64::MAX as usize) as i64).into());
+            let mut stmt = self.conn.prepare_cached(&probe_sql)?;
+            let rows = stmt.query_map(params_from_iter(probe_args), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?;
+            let mut page = Vec::with_capacity(limit);
+            for row in rows {
+                let (json, active, favorite) = row?;
+                let mut s: Station = serde_json::from_str(&json)?;
+                s.active = active;
+                s.favorite = favorite;
+                page.push(s);
+            }
+            if page.len() == limit {
+                return Ok(page);
+            }
+        }
         // The random page has already been shuffled. Other sorts still need
         // their outer order, including history which overrides filter.sort.
         let page_order = if filter.history {
@@ -921,7 +1198,7 @@ impl Store {
             SELECT s.json,s.active,EXISTS(SELECT 1 FROM favorites f WHERE f.uuid=s.uuid)
             FROM page JOIN stations s ON s.rowid=page.id{page_order}"
         );
-        args.push((filter.limit.clamp(1, 1000) as i64).into());
+        args.push((limit as i64).into());
         args.push((filter.offset.min(i64::MAX as usize) as i64).into());
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(args), |r| {
@@ -943,6 +1220,59 @@ impl Store {
 
     pub fn random(&self, filter: &Filter, exclude: &[String]) -> Result<Option<Station>> {
         let (mut conditions, mut args, source) = self.conditions(filter);
+        // Uniform rowid rejection sampling: each matching row has exact
+        // probability 1 / (max_rowid - min_rowid + 1) per probe, yielding an
+        // exact uniform distribution over matching rows in O(1) expected probes
+        // for dense filters without sorting 200k rows.
+        if !filter.history
+            && !filter.favorites
+            && !filter.custom
+            && source.starts_with("stations s")
+        {
+            let bounds: Option<(i64, i64)> = self
+                .conn
+                .prepare_cached("SELECT min(rowid),max(rowid) FROM stations")?
+                .query_row([], |r| {
+                    Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
+                })
+                .ok()
+                .and_then(|(lo, hi)| Some((lo?, hi?)));
+            if let Some((lo, hi)) = bounds
+                && lo <= hi
+            {
+                use rand::Rng;
+                let probe_sql = format!(
+                    "SELECT s.uuid,s.json,s.active,EXISTS(SELECT 1 FROM favorites f WHERE f.uuid=s.uuid)
+                     FROM stations s WHERE s.rowid=? AND {conditions}"
+                );
+                let mut stmt = self.conn.prepare_cached(&probe_sql)?;
+                let mut rng = rand::rng();
+                let mut probe_args = Vec::with_capacity(args.len() + 1);
+                probe_args.push(Value::Integer(0));
+                probe_args.extend(args.iter().cloned());
+                for _ in 0..16 {
+                    probe_args[0] = Value::Integer(rng.random_range(lo..=hi));
+                    let hit = stmt
+                        .query_row(params_from_iter(&probe_args), |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, bool>(2)?,
+                                r.get::<_, bool>(3)?,
+                            ))
+                        })
+                        .optional()?;
+                    if let Some((uuid, json, active, favorite)) = hit
+                        && !exclude.iter().any(|x| x == &uuid)
+                    {
+                        let mut s: Station = serde_json::from_str(&json)?;
+                        s.active = active;
+                        s.favorite = favorite;
+                        return Ok(Some(s));
+                    }
+                }
+            }
+        }
         if !exclude.is_empty() {
             let placeholders = vec!["?"; exclude.len()].join(",");
             conditions.push_str(&format!(" AND s.uuid NOT IN ({placeholders})"));
@@ -979,32 +1309,63 @@ impl Store {
             FacetKind::Language => (1, prefix.trim().to_lowercase()),
             FacetKind::Tag => (2, prefix.trim().to_lowercase()),
         };
+        let limit = limit.min(i64::MAX as usize) as i64;
         let codes = if kind == 0 {
             crate::territories::matching_prefix_codes(&prefix).collect::<Vec<_>>()
         } else {
             Vec::new()
         };
-        // Match localized names before LIMIT, so countries beyond the first
-        // candidate page remain reachable. Values and counts stay catalog data.
-        let localized = if codes.is_empty() {
-            String::new()
+        // Use SARGable B-tree prefix range seeks on PRIMARY KEY(kind, value)
+        // instead of substr(), while preserving Chinese territory prefix matches.
+        let (sql, args) = if prefix.is_empty() {
+            (
+                "SELECT value,n FROM facets_cache WHERE kind=?1 ORDER BY value LIMIT ?2".to_owned(),
+                vec![Value::from(kind), Value::from(limit)],
+            )
+        } else if codes.is_empty() {
+            if let Some(upper) = next_utf8_prefix(&prefix) {
+                (
+                    "SELECT value,n FROM facets_cache WHERE kind=?1 AND value>=?2 AND value<?3 ORDER BY value LIMIT ?4".to_owned(),
+                    vec![
+                        Value::from(kind),
+                        Value::from(prefix),
+                        Value::from(upper),
+                        Value::from(limit),
+                    ],
+                )
+            } else {
+                (
+                    "SELECT value,n FROM facets_cache WHERE kind=?1 AND value>=?2 ORDER BY value LIMIT ?3".to_owned(),
+                    vec![Value::from(kind), Value::from(prefix), Value::from(limit)],
+                )
+            }
         } else {
-            let placeholders = (4..4 + codes.len())
-                .map(|index| format!("?{index}"))
+            let mut args: Vec<Value> = vec![Value::from(kind), Value::from(prefix.clone())];
+            let range_clause = if let Some(upper) = next_utf8_prefix(&prefix) {
+                args.push(Value::from(upper));
+                "value>=?2 AND value<?3"
+            } else {
+                "value>=?2"
+            };
+            let first_code = args.len() + 1;
+            let placeholders = (first_code..first_code + codes.len())
+                .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
                 .join(",");
-            format!(" OR value IN ({placeholders})")
+            args.extend(codes.into_iter().map(|c| Value::from(c.to_owned())));
+            let limit_param = args.len() + 1;
+            args.push(Value::from(limit));
+            (
+                format!(
+                    "SELECT value,n FROM facets_cache WHERE kind=?1 AND {range_clause}
+                     UNION
+                     SELECT value,n FROM facets_cache WHERE kind=?1 AND value IN ({placeholders})
+                     ORDER BY value LIMIT ?{limit_param}"
+                ),
+                args,
+            )
         };
-        let mut args: Vec<Value> = vec![
-            kind.into(),
-            prefix.into(),
-            (limit.min(i64::MAX as usize) as i64).into(),
-        ];
-        args.extend(codes.into_iter().map(|code| Value::from(code.to_owned())));
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT value,n FROM facets_cache WHERE kind=?1
-             AND (substr(value,1,length(?2))=?2{localized}) ORDER BY value LIMIT ?3",
-        ))?;
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(args), |r| {
             Ok(Facet {
                 value: r.get(0)?,

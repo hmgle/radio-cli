@@ -4,7 +4,7 @@ use crate::{
     model::Station,
     store::Store,
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 mod diagnostics;
 pub(crate) use diagnostics::doctor_report;
@@ -75,8 +75,13 @@ pub fn change_station(store: &mut Store, command: StationCommand) -> Result<Stat
 }
 
 pub fn normalized_url(url: &str) -> Result<String> {
-    validate_url(url)?;
-    let mut parsed = reqwest::Url::parse(url)?;
+    if url.bytes().any(|b| b.is_ascii_control()) {
+        bail!(DomainError::new(ErrorCode::InvalidUrl));
+    }
+    let mut parsed = reqwest::Url::parse(url).context(DomainError::new(ErrorCode::InvalidUrl))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        bail!(DomainError::new(ErrorCode::InvalidUrl));
+    }
     parsed.set_fragment(None);
     Ok(parsed.into())
 }

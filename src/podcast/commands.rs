@@ -429,28 +429,6 @@ pub(super) fn refresh_feeds(
     }
     Ok(json!(results))
 }
-pub(super) fn episode_value(
-    store: &Store,
-    e: &Episode,
-    is_file: impl FnOnce(&str) -> bool,
-) -> Result<Value> {
-    let feed = store.podcast_feed(&e.feed_id)?;
-    let (saved, queued) = store.conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM podcast_saved WHERE episode_id=?1),
-                EXISTS(SELECT 1 FROM podcast_queue WHERE episode_id=?1)",
-        [&e.id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    Ok(episode_details(
-        e,
-        &feed.title,
-        &feed.author,
-        saved,
-        queued,
-        store.podcast_download(&e.id)?.as_ref(),
-        is_file,
-    ))
-}
 pub(super) fn episode_details(
     e: &Episode,
     feed_title: &str,
@@ -609,33 +587,18 @@ pub(super) fn manage_with_files(
             json!(store.podcast_subscribe(&p, &url)?)
         }
         Action::List { page: p, query } => store.read_snapshot(|store| {
-            let query = query.to_lowercase();
-            let feeds: Vec<_> = store
-                .podcast_feeds()?
-                .into_iter()
-                .filter(|feed| feed.title.to_lowercase().contains(&query))
-                .collect();
-            let total = feeds.len();
-            let limit = if p.all { total } else { usize::from(p.limit) };
-            let mut rows = Vec::new();
-            for feed in feeds.into_iter().skip(p.offset).take(limit) {
-                let mut value = json!(feed);
-                value["unplayed_count"] = json!(store.podcast_unplayed_count(&feed.id)?);
-                value["sort"] = json!(store.podcast_settings(&feed.id)?.sort);
-                rows.push(value);
-            }
+            let (rows, total) = store.podcast_feeds_page_details(&query, &p)?;
             Ok(page_result(&rows, total, p))
         })?,
-        Action::Episodes { id, query, page: p } => {
-            let (items, total) = store.podcast_episodes_page(&id, &query, &p)?;
-            let items = items
-                .iter()
-                .map(|e| episode_value(store, e, |path| files.is_file(path)))
-                .collect::<Result<Vec<_>>>()?;
-            let mut value = page_result(&items, total, p);
-            value["feed_title"] = json!(store.podcast_feed(&id)?.title);
-            value
-        }
+        Action::Episodes { id, query, page: p } => files.read_page(store, |store| {
+            let (feed_title, items, total) =
+                store.podcast_episodes_details_page(&id, &query, &p, |path| {
+                    files.observed_file(path)
+                })?;
+            let mut value = page_result(&items, total, p.clone());
+            value["feed_title"] = json!(feed_title);
+            Ok(value)
+        })?,
         Action::Refresh { id } => refresh(config, store, id.as_deref(), stop)?,
         Action::Unsubscribe { id } => {
             store.podcast_unsubscribe(&id)?;
@@ -667,21 +630,11 @@ pub(super) fn manage_with_files(
                     .unwrap_or_else(|| config.data_dir.join("podcasts"));
                 json!({"downloads":rows.len(),"bytes":bytes,"completed":rows.iter().filter(|d| d.phase() == DownloadState::Complete).count(),"available_bytes":fs2::available_space(directory).ok()})
             }
-            DownloadAction::List => {
-                let mut rows = Vec::new();
-                for d in store.podcast_downloads()? {
-                    let mut value =
-                        episode_value(store, &store.podcast_episode(&d.episode_id)?, |path| {
-                            files.is_file(path)
-                        })?;
-                    value
-                        .as_object_mut()
-                        .unwrap()
-                        .extend(json!(d).as_object().unwrap().clone());
-                    rows.push(value);
-                }
-                json!(rows)
-            }
+            DownloadAction::List => files.read_page(store, |store| {
+                Ok(json!(store.podcast_downloads_details(|path| {
+                    files.observed_file(path)
+                })?))
+            })?,
             DownloadAction::Resume { id } => {
                 json!(super::download::foreground(config, store, &id, stop)?)
             }
@@ -716,12 +669,9 @@ pub(super) fn manage_with_files(
         Action::Queue {
             action: QueueAction::List,
         } => files.read_page(store, |store| {
-            let items = store
-                .podcast_queue()?
-                .iter()
-                .map(|e| episode_value(store, e, |path| files.observed_file(path)))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(json!(items))
+            Ok(json!(
+                store.podcast_queue_details(|path| files.observed_file(path))?
+            ))
         })?,
         Action::Queue { action } => {
             json!(store.podcast_queue_update(action)?)

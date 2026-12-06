@@ -53,13 +53,43 @@ pub(super) fn redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 pub(crate) fn client(config: &Config) -> Result<Client> {
-    Client::builder()
+    cached_client(config, true)
+}
+
+fn cached_client(config: &Config, follow_redirects: bool) -> Result<Client> {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+    };
+    type ClientCache = Mutex<HashMap<(u64, u64, bool), Client>>;
+    static CLIENTS: OnceLock<ClientCache> = OnceLock::new();
+    let key = (
+        config.settings.connect_timeout_secs,
+        config.settings.request_timeout_secs,
+        follow_redirects,
+    );
+    let cache = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = cache.lock().unwrap().get(&key) {
+        return Ok(existing.clone());
+    }
+    let policy = if follow_redirects {
+        redirect_policy()
+    } else {
+        reqwest::redirect::Policy::none()
+    };
+    let built = Client::builder()
         .user_agent(crate::USER_AGENT)
-        .connect_timeout(Duration::from_secs(config.settings.connect_timeout_secs))
-        .timeout(Duration::from_secs(config.settings.request_timeout_secs))
-        .redirect(redirect_policy())
+        .connect_timeout(Duration::from_secs(key.0))
+        .timeout(Duration::from_secs(key.1))
+        .redirect(policy)
         .build()
-        .map_err(network_error)
+        .map_err(network_error)?;
+    let mut guard = cache.lock().unwrap();
+    if guard.len() >= 16 {
+        guard.clear();
+    }
+    guard.insert(key, built.clone());
+    Ok(built)
 }
 pub(crate) fn body(mut r: Response, stop: &AtomicBool) -> Result<(Url, Vec<u8>)> {
     if !r.status().is_success() {
@@ -95,13 +125,7 @@ pub fn fetch(
     old: Option<&Feed>,
     stop: &Arc<AtomicBool>,
 ) -> Result<Option<Preview>> {
-    let client = Client::builder()
-        .user_agent(crate::USER_AGENT)
-        .connect_timeout(Duration::from_secs(config.settings.connect_timeout_secs))
-        .timeout(Duration::from_secs(config.settings.request_timeout_secs))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(network_error)?;
+    let client = cached_client(config, false)?;
     let mut current = url(value, None)?;
     let mut canonical = current.clone();
     let mut visited = Vec::new();
@@ -196,7 +220,29 @@ pub(crate) fn network_error(e: reqwest::Error) -> anyhow::Error {
     error(&message)
 }
 
+pub(super) fn collapse_whitespace(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut words = value.split_whitespace();
+    if let Some(first) = words.next() {
+        out.push_str(first);
+        for word in words {
+            out.push(' ');
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+pub(super) fn is_plain_text(value: &str) -> bool {
+    !value
+        .bytes()
+        .any(|b| matches!(b, b'<' | b'&' | b'\0' | b'\r'))
+}
+
 fn plain(value: &str) -> String {
+    if is_plain_text(value) {
+        return collapse_whitespace(value);
+    }
     Html::parse_fragment(value)
         .root_element()
         .text()
@@ -207,6 +253,9 @@ fn plain(value: &str) -> String {
         .join(" ")
 }
 fn notes(value: &str) -> String {
+    if is_plain_text(value) {
+        return collapse_whitespace(value);
+    }
     fn walk(element: scraper::ElementRef<'_>, output: &mut String) {
         let name = element.value().name();
         if matches!(name, "script" | "style") {
@@ -301,6 +350,7 @@ struct Node {
     base: Url,
     html: bool,
     updated: Option<String>,
+    raw_description: Option<(String, bool)>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
@@ -515,6 +565,7 @@ pub(super) fn parse_reader(
                             .get("type")
                             .is_some_and(|t| matches!(t.as_str(), "html" | "text/html")),
                     updated: None,
+                    raw_description: None,
                 });
                 if !empty {
                     continue;
@@ -569,7 +620,7 @@ fn finish(
         if n.html {
             plain(text)
         } else {
-            text.split_whitespace().collect::<Vec<_>>().join(" ")
+            collapse_whitespace(text)
         }
     };
     let parent = stack.last().map(|n| n.name.as_str()).unwrap_or("");
@@ -585,7 +636,7 @@ fn finish(
                 "title" => e.title = display_text(),
                 "guid" | "id" if !text.is_empty() => e.guid = Some(text.into()),
                 "description" | "summary" | "content" => {
-                    e.description = if n.html { notes(text) } else { text.to_owned() }
+                    stack.last_mut().unwrap().raw_description = Some((text.to_owned(), n.html));
                 }
                 "pubDate" | "published" => {
                     e.published = published(text);
@@ -605,6 +656,9 @@ fn finish(
             let mut e = current.take().unwrap();
             e.published = e.published.or(n.updated);
             if !e.url.is_empty() {
+                if let Some((raw, is_html)) = n.raw_description {
+                    e.description = if is_html { notes(&raw) } else { raw };
+                }
                 e.source_order = Some(episodes.len() as u64);
                 episodes.push(e);
             }

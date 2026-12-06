@@ -193,17 +193,19 @@ fn fetch_chart(
 }
 
 pub fn annotate_subscriptions(store: &Store, rows: &mut [Value]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let subscribed = store.podcast_subscribed_urls()?;
+    if subscribed.is_empty() {
+        return Ok(());
+    }
     for row in rows {
         let url = row["feedUrl"]
             .as_str()
             .or_else(|| row["collectionViewUrl"].as_str());
-        if let Some(feed) = url
-            .map(|url| store.podcast_by_url(url))
-            .transpose()?
-            .flatten()
-            && feed.subscribed
-        {
-            row["local_feed_id"] = json!(feed.id);
+        if let Some(feed_id) = url.and_then(|u| subscribed.get(u)) {
+            row["local_feed_id"] = json!(feed_id);
         }
     }
     Ok(())

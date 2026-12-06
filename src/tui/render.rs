@@ -17,6 +17,7 @@ use unicode_width::UnicodeWidthStr;
 pub(super) struct DetailsCache {
     text: String,
     width: usize,
+    field_mode: bool,
     lines: Vec<Line<'static>>,
     #[cfg(test)]
     pub rebuilds: usize,
@@ -24,10 +25,25 @@ pub(super) struct DetailsCache {
 
 impl DetailsCache {
     fn lines(&mut self, text: &str, width: usize) -> &[Line<'static>] {
-        if self.text != text || self.width != width {
+        if self.text != text || self.width != width || !self.field_mode {
             self.lines = field_lines(text, width);
             self.text = text.into();
             self.width = width;
+            self.field_mode = true;
+            #[cfg(test)]
+            {
+                self.rebuilds += 1;
+            }
+        }
+        &self.lines
+    }
+
+    fn wrapped(&mut self, text: &str, width: usize) -> &[Line<'static>] {
+        if self.text != text || self.width != width || self.field_mode {
+            self.lines = wrapped_lines(text, width.min(usize::from(u16::MAX)) as u16);
+            self.text = text.into();
+            self.width = width;
+            self.field_mode = false;
             #[cfg(test)]
             {
                 self.rebuilds += 1;
@@ -46,6 +62,77 @@ pub(super) struct SubtitleCache {
     starts: Vec<usize>,
     #[cfg(test)]
     pub wrapped: usize,
+}
+
+#[derive(Default)]
+pub(super) struct SubtitleHistoryCache {
+    history: std::sync::Arc<std::collections::VecDeque<crate::speech::Segment>>,
+    width: u16,
+    locale: Option<crate::messages::Locale>,
+    lines: Vec<(Option<usize>, Line<'static>)>,
+    starts: Vec<usize>,
+}
+
+impl SubtitleHistoryCache {
+    fn sync(
+        &mut self,
+        history: &std::sync::Arc<std::collections::VecDeque<crate::speech::Segment>>,
+        width: u16,
+    ) {
+        let locale = Some(crate::messages::locale());
+        let same_width = self.width == width && self.locale == locale;
+        if same_width && std::sync::Arc::ptr_eq(&self.history, history) {
+            return;
+        }
+        let shared = if same_width {
+            self.history
+                .iter()
+                .zip(history.iter())
+                .take_while(|(a, b)| a == b)
+                .count()
+        } else {
+            0
+        };
+        if shared < self.starts.len() {
+            let cut = self.starts.get(shared).copied().unwrap_or(0);
+            self.lines.truncate(cut);
+            self.starts.truncate(shared);
+        }
+        self.width = width;
+        self.locale = locale;
+        self.history = std::sync::Arc::clone(history);
+        let mut epoch = shared
+            .checked_sub(1)
+            .and_then(|i| history.get(i))
+            .map(|s| s.epoch);
+        for (i, segment) in history.iter().enumerate().skip(shared) {
+            if epoch.is_some_and(|old| old != segment.epoch) {
+                self.lines.extend(
+                    wrapped_lines(
+                        &format!("\n── {} ──", crate::t!("subtitle_interrupted")),
+                        width,
+                    )
+                    .into_iter()
+                    .map(|l| (None, l)),
+                );
+            }
+            epoch = Some(segment.epoch);
+            self.starts.push(self.lines.len());
+            let text = format!(
+                "[{}:{:02}–{}:{:02}] {}",
+                segment.start_ms / 60000,
+                segment.start_ms / 1000 % 60,
+                segment.end_ms / 60000,
+                segment.end_ms / 1000 % 60,
+                segment.text
+            );
+            self.lines.extend(
+                subtitle_lines(&text, width)
+                    .into_iter()
+                    .map(|l| (Some(i), l)),
+            );
+        }
+    }
 }
 
 pub(super) fn subtitle_details_visible(app: &App, view: &View) -> bool {
@@ -1039,7 +1126,10 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
                 .lines(&text, usize::from(text_rect.width.saturating_sub(2).max(1)))
                 .to_vec()
         } else {
-            wrapped_lines(&text, text_rect.width.saturating_sub(2))
+            app.details_cache
+                .borrow_mut()
+                .wrapped(&text, usize::from(text_rect.width.saturating_sub(2).max(1)))
+                .to_vec()
         };
         frame.render_widget(
             scroll_lines(lines, text_rect, &mut app.details_scroll)
@@ -1434,9 +1524,9 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
         let rect = popup(area, 88, area.height.saturating_sub(2));
         clear_popup(frame, rect, app.theme);
         let inner = rect.width.saturating_sub(2);
-        let lines = if app.subtitle_history {
-            let mut lines = vec![];
-            let mut epoch = None;
+        let (paragraph, extent) = if app.subtitle_history {
+            let mut cache = app.subtitle_history_cache.borrow_mut();
+            cache.sync(&view.subtitles.history, inner);
             let anchor = view
                 .subtitles
                 .current
@@ -1444,41 +1534,41 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
                 .copied()
                 .or(view.subtitles.anchor)
                 .unwrap_or(0);
-            for (i, segment) in view.subtitles.history.iter().enumerate() {
-                if epoch.is_some_and(|old| old != segment.epoch) {
-                    lines.extend(wrapped_lines(
-                        &format!("\n── {} ──", crate::t!("subtitle_interrupted")),
-                        inner,
-                    ));
-                }
-                epoch = Some(segment.epoch);
-                if view.subtitles.timed && app.subtitle_follow && i == anchor {
-                    app.help_scroll =
-                        lines.len().saturating_sub(2).min(usize::from(u16::MAX)) as u16;
-                }
-                let text = format!(
-                    "[{}:{:02}–{}:{:02}] {}",
-                    segment.start_ms / 60000,
-                    segment.start_ms / 1000 % 60,
-                    segment.end_ms / 60000,
-                    segment.end_ms / 1000 % 60,
-                    segment.text
-                );
-                let current = view.subtitles.timed && view.subtitles.current.contains(&i);
-                lines.extend(subtitle_lines(&text, inner).into_iter().map(|line| {
-                    if current {
-                        line.style(style(app.theme, Role::Focus).add_modifier(Modifier::BOLD))
-                    } else {
-                        line
-                    }
-                }));
+            if view.subtitles.timed
+                && app.subtitle_follow
+                && let Some(&start) = cache.starts.get(anchor)
+            {
+                app.help_scroll = start.saturating_sub(2).min(usize::from(u16::MAX)) as u16;
             }
-            if lines.is_empty() {
-                lines = wrapped_lines(crate::t!("subtitle_empty"), inner);
+            if cache.lines.is_empty() {
+                scroll_lines(
+                    wrapped_lines(crate::t!("subtitle_empty"), inner),
+                    rect,
+                    &mut app.help_scroll,
+                )
+            } else {
+                let total = cache.lines.len();
+                let visible = usize::from(rect.height.saturating_sub(2));
+                let extent = ScrollExtent { total, visible };
+                let top = usize::from(app.help_scroll).min(extent.max());
+                app.help_scroll = top.min(usize::from(u16::MAX)) as u16;
+                let highlight = style(app.theme, Role::Focus).add_modifier(Modifier::BOLD);
+                let slice: Vec<Line<'static>> = cache.lines[top..(top + visible.max(1)).min(total)]
+                    .iter()
+                    .map(|(seg_idx, line)| {
+                        if view.subtitles.timed
+                            && seg_idx.is_some_and(|i| view.subtitles.current.contains(&i))
+                        {
+                            line.clone().style(highlight)
+                        } else {
+                            line.clone()
+                        }
+                    })
+                    .collect();
+                (Paragraph::new(slice), extent)
             }
-            lines
         } else {
-            match &app.help_content {
+            let lines = match &app.help_content {
                 Some(content) => wrapped_lines(&super::display::diagnostic(content), inner),
                 None => super::help::lines_in(
                     crate::messages::locale(),
@@ -1486,9 +1576,9 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
                     inner,
                     app.theme,
                 ),
-            }
+            };
+            scroll_lines(lines, rect, &mut app.help_scroll)
         };
-        let (paragraph, extent) = scroll_lines(lines, rect, &mut app.help_scroll);
         app.popup = extent;
         let title = if app.subtitle_history && view.subtitles.timed {
             crate::t!("podcast_subtitle_history")
@@ -1675,6 +1765,15 @@ pub(super) fn station_details(app: &App, station: &Station, view: &View) -> Stri
 
 /// Structured details use tab-separated label/value pairs from the locale,
 /// exactly once for painting and for reserving the artwork area.
+pub(super) fn station_line_count(app: &App, station: &Station, view: &View, width: u16) -> usize {
+    let content = station_details(app, station, view);
+    app.details_cache
+        .borrow_mut()
+        .lines(&content, usize::from(width.max(1)))
+        .len()
+}
+
+#[cfg(test)]
 pub(super) fn station_lines(
     app: &App,
     station: &Station,
