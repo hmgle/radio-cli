@@ -28,7 +28,12 @@ const CLEAN_TEXT_LIMIT: usize = 1024;
 /// The length limit counts scalar values but never cuts through a grapheme
 /// cluster, so a joiner or combining mark is not left dangling at the end.
 pub fn clean_text(text: &str) -> String {
-    let mut cleaned = String::new();
+    // Printable ASCII bytes (0x20..=0x7E) are always standalone 1-scalar
+    // non-control grapheme clusters under UAX #29.
+    if text.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return text[..text.len().min(CLEAN_TEXT_LIMIT)].to_owned();
+    }
+    let mut cleaned = String::with_capacity(text.len().min(CLEAN_TEXT_LIMIT));
     let mut count = 0;
     for grapheme in text.graphemes(true) {
         // Control characters always form their own cluster, including CR LF.
@@ -74,6 +79,11 @@ mod clean_text_tests {
 
 #[cfg(test)]
 extern crate self as radio_cli;
+#[cfg(test)]
+#[path = "../tests/support/prop.rs"]
+pub(crate) mod prop;
+#[cfg(test)]
+mod prop_tests;
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod test_support;

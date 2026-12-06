@@ -20,6 +20,7 @@ use std::{
 
 const WINDOW: u64 = 15_000;
 const CONTEXT: u64 = 1_000;
+const MAX_WINDOW_INDEX: u64 = (u64::MAX - WINDOW - CONTEXT) / WINDOW;
 const CACHE_LIMIT: usize = 10 * 1024 * 1024;
 
 pub(crate) struct Captions {
@@ -105,14 +106,16 @@ struct Partial {
 }
 impl Partial {
     fn next(&self, position: u64) -> Option<u64> {
-        let from = position / WINDOW;
-        let limit = self.end_ms.map(|end| end.div_ceil(WINDOW));
+        let from = (position / WINDOW).min(MAX_WINDOW_INDEX);
+        let limit = self
+            .end_ms
+            .map(|end| end.div_ceil(WINDOW).min(MAX_WINDOW_INDEX + 1));
         if limit.is_none_or(|end| from < end) {
             let mut index = from;
-            while self.windows.contains(&index) {
+            while index <= MAX_WINDOW_INDEX && self.windows.contains(&index) {
                 index += 1;
             }
-            if limit.is_none_or(|end| index < end) {
+            if index <= MAX_WINDOW_INDEX && limit.is_none_or(|end| index < end) {
                 return Some(index);
             }
         }
@@ -165,7 +168,7 @@ fn read(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
         }
     }
     ensure!(
-        partial.windows.len() <= 100_000 && partial.windows.iter().all(|i| *i <= u64::MAX / WINDOW),
+        partial.windows.len() <= 100_000 && partial.windows.iter().all(|i| *i <= MAX_WINDOW_INDEX),
         error(crate::t!("podcast_subtitle_invalid"))
     );
     transcript::validate(&mut partial.segments)?;
@@ -176,26 +179,14 @@ pub(super) fn load_partial(config: &Config, episode: &Episode) -> Result<Option<
 }
 fn save(config: &Config, episode: &Episode, partial: &Partial) -> Result<()> {
     let path = path(config, episode);
+    let mut data = serde_json::to_vec(partial)?;
+    data.push(b'\n');
+    ensure!(
+        data.len() <= CACHE_LIMIT,
+        error(crate::t!("podcast_subtitle_invalid"))
+    );
     fs::create_dir_all(path.parent().unwrap())?;
-    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut data = serde_json::to_vec(partial)?;
-        data.push(b'\n');
-        ensure!(
-            data.len() <= CACHE_LIMIT,
-            error(crate::t!("podcast_subtitle_invalid"))
-        );
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
-    })();
-    let _ = fs::remove_file(tmp);
-    result
+    crate::files::write_atomic(&path, &data, None)
 }
 
 fn save_window(
@@ -218,6 +209,50 @@ fn save_window(
     file.write_all(&record)?;
     file.sync_data()?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use super::*;
+    pub(crate) fn max_window_index() -> u64 {
+        MAX_WINDOW_INDEX
+    }
+    pub(crate) fn next_window(
+        windows: BTreeSet<u64>,
+        end_ms: Option<u64>,
+        pos: u64,
+    ) -> Option<u64> {
+        Partial {
+            windows,
+            end_ms,
+            ..Default::default()
+        }
+        .next(pos)
+    }
+    pub(crate) fn write_and_append_checkpoint(
+        config: &Config,
+        episode: &Episode,
+        windows: &[(u64, Option<u64>, Vec<Segment>)],
+    ) -> Result<PathBuf> {
+        let mut partial = Partial {
+            version: 2,
+            media: episode.media(),
+            source: source(config),
+            ..Default::default()
+        };
+        save(config, episode, &partial)?;
+        for (idx, end_ms, cues) in windows {
+            partial.end_ms = *end_ms;
+            save_window(config, episode, &mut partial, *idx, cues.clone())?;
+        }
+        Ok(path(config, episode))
+    }
+    pub(crate) fn read_checkpoint(
+        config: &Config,
+        episode: &Episode,
+    ) -> Result<Option<(BTreeSet<u64>, Vec<Segment>)>> {
+        Ok(read(config, episode)?.map(|p| (p.windows, p.segments)))
+    }
 }
 
 pub(crate) fn generate(

@@ -124,16 +124,7 @@ impl Search {
     }
 }
 
-#[derive(Args, Debug, Clone)]
-pub struct Page {
-    #[arg(long, default_value_t=100, value_parser=clap::value_parser!(u16).range(1..=1000))]
-    pub limit: u16,
-    #[arg(long, default_value_t = 0)]
-    pub offset: usize,
-    /// Export every matching entry from offset onward.
-    #[arg(long)]
-    pub all: bool,
-}
+pub use crate::model::Page;
 
 fn emit_page<T: serde::Serialize>(
     items: &[T],
@@ -284,33 +275,8 @@ pub enum Favorite {
 #[derive(Clone, Subcommand)]
 pub enum StationAction {
     List(Page),
-    Add {
-        name: String,
-        url: String,
-        #[arg(long)]
-        backup_url: Vec<String>,
-    },
-    Edit {
-        uuid: String,
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long)]
-        backup_url: Vec<String>,
-    },
-    Remove {
-        uuid: String,
-        #[arg(long)]
-        keep_references: bool,
-    },
-    Backups {
-        uuid: String,
-        #[arg(long)]
-        add: Vec<String>,
-        #[arg(long)]
-        remove: Vec<String>,
-    },
+    #[command(flatten)]
+    Change(crate::service::StationCommand),
 }
 
 pub(crate) enum StationRequest {
@@ -320,38 +286,10 @@ pub(crate) enum StationRequest {
 
 impl StationAction {
     pub(crate) fn into_request(self) -> StationRequest {
-        use crate::service::StationCommand;
-        StationRequest::Change(match self {
-            Self::List(page) => return StationRequest::List(page),
-            Self::Add {
-                name,
-                url,
-                backup_url,
-            } => StationCommand::Add {
-                name,
-                url,
-                backups: backup_url,
-            },
-            Self::Edit {
-                uuid,
-                name,
-                url,
-                backup_url,
-            } => StationCommand::Edit {
-                uuid,
-                name,
-                url,
-                backups: backup_url,
-            },
-            Self::Remove {
-                uuid,
-                keep_references,
-            } => StationCommand::Remove {
-                uuid,
-                keep_references,
-            },
-            Self::Backups { uuid, add, remove } => StationCommand::Backups { uuid, add, remove },
-        })
+        match self {
+            Self::List(page) => StationRequest::List(page),
+            Self::Change(command) => StationRequest::Change(command),
+        }
     }
 }
 #[derive(Subcommand)]
@@ -468,35 +406,25 @@ fn run_inner(mut cli: Cli) -> Result<()> {
     let mut store = Store::open(&config.data_dir.join("radio.db"))?;
     match action {
         Action::Podcast { action } => match action {
-            crate::podcast::Action::Queue {
-                action: crate::podcast::QueueAction::Start { id, auto_next },
-            } => {
-                let mut engine = Engine::new(config, stop.clone())?;
-                engine.podcast_action(crate::podcast::Action::Queue {
-                    action: crate::podcast::QueueAction::Start { id, auto_next },
-                })?;
-                playback_loop(&mut engine, &stop)?;
+            action @ (crate::podcast::Action::Queue {
+                action: crate::podcast::QueueAction::Start { .. },
             }
-            crate::podcast::Action::Resume => {
-                let mut engine = Engine::new(config, stop.clone())?;
-                engine.podcast_action(crate::podcast::Action::Resume)?;
-                playback_loop(&mut engine, &stop)?;
+            | crate::podcast::Action::Resume) => {
+                run_playback(config, stop, |engine| engine.podcast_action(action))?;
             }
             crate::podcast::Action::Play {
                 id,
                 from_start,
                 speed,
             } => {
-                let mut engine = Engine::new(config, stop.clone())?;
-                engine.play_episode(&id, from_start, speed)?;
-                playback_loop(&mut engine, &stop)?;
+                run_playback(config, stop, |engine| {
+                    engine.play_episode(&id, from_start, speed)
+                })?;
             }
             crate::podcast::Action::Queue {
                 action: crate::podcast::QueueAction::Play { auto_next },
             } => {
-                let mut engine = Engine::new(config, stop.clone())?;
-                engine.play_podcast_queue(auto_next)?;
-                playback_loop(&mut engine, &stop)?;
+                run_playback(config, stop, |engine| engine.play_podcast_queue(auto_next))?;
             }
             action => {
                 let _lock = if matches!(
@@ -656,9 +584,7 @@ fn run_inner(mut cli: Cli) -> Result<()> {
             action: RecordingAction::Play { id },
         } => {
             drop(store);
-            let mut engine = Engine::new(config, stop.clone())?;
-            engine.play_recording(&id)?;
-            playback_loop(&mut engine, &stop)?;
+            run_playback(config, stop, |engine| engine.play_recording(&id))?;
         }
         Action::Recordings {
             action: RecordingAction::Remove { id, index_only },
@@ -730,23 +656,23 @@ fn run_inner(mut cli: Cli) -> Result<()> {
         }
         Action::Play { uuid, no_probe } => {
             drop(store);
-            let mut engine = Engine::new(config, stop.clone())?;
-            if no_probe || uuid::Uuid::parse_str(&uuid).is_ok() {
-                engine.play(&uuid)?;
-            } else {
-                engine.start_url_playback(uuid, false)?;
-            }
-            playback_loop(&mut engine, &stop)?;
+            run_playback(config, stop, |engine| {
+                if no_probe || uuid::Uuid::parse_str(&uuid).is_ok() {
+                    engine.play(&uuid)
+                } else {
+                    engine.start_url_playback(uuid, false)
+                }
+            })?;
         }
         Action::Random(search) => {
             drop(store);
-            let mut engine = Engine::new(config, stop.clone())?;
-            if engine.store().count()? == 0 {
-                eprintln!("{}", crate::t!("cli_bootstrap"));
-                engine.bootstrap()?;
-            }
-            engine.random(search.filter())?;
-            playback_loop(&mut engine, &stop)?;
+            run_playback(config, stop, |engine| {
+                if engine.store().count()? == 0 {
+                    eprintln!("{}", crate::t!("cli_bootstrap"));
+                    engine.bootstrap()?;
+                }
+                engine.random(search.filter())
+            })?;
         }
         Action::Record {
             uuid,
@@ -793,6 +719,16 @@ fn emit_generated(bytes: Vec<u8>, json: bool) -> Result<()> {
         io::stdout().write_all(&bytes)?;
         Ok(())
     }
+}
+
+fn run_playback(
+    config: Config,
+    stop: Arc<AtomicBool>,
+    start: impl FnOnce(&mut Engine) -> Result<()>,
+) -> Result<()> {
+    let mut engine = Engine::new(config, stop.clone())?;
+    start(&mut engine)?;
+    playback_loop(&mut engine, &stop)
 }
 
 fn playback_loop(engine: &mut Engine, stop: &AtomicBool) -> Result<()> {

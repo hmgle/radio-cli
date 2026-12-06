@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Status {
     pub sleep_remaining: Option<u64>,
     pub podcast_auto_next: bool,
@@ -272,33 +272,23 @@ impl Engine {
         }
         let podcast_speed = store
             .meta("podcast_speed")?
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|&v| crate::podcast::valid_speed(v).is_ok())
             .unwrap_or(1.);
         let podcast_auto_next = store.meta("podcast_auto_next")?.as_deref() == Some("on");
         let recovery_warnings = recorder::recover(&store)?;
         let directory = Directory::new(&config, stop.clone())?;
         let status = Status {
-            sleep_remaining: None,
-            podcast_auto_next: false,
             skip_back: 15,
             skip_forward: 15,
-            episode: None,
-            seekable: false,
             speed: 1.,
-            station: None,
-            title: String::new(),
             message: if recovery_warnings.is_empty() {
                 crate::t!("status_ready").into()
             } else {
                 recovery_warnings.join("\n")
             },
-            playback_state: PlaybackState::Idle,
             volume: config.settings.volume,
-            muted: false,
-            recording_state: RecordingState::Idle,
-            recording_ms: 0,
-            recording_path: String::new(),
-            source_url: String::new(),
+            ..Default::default()
         };
         Ok(Self {
             podcast_runtime: Default::default(),
@@ -319,52 +309,17 @@ impl Engine {
                 library_task: None,
                 playback_failed: false,
             },
-            playback: PlaybackController {
-                sleep: playback::SleepTimer::Off,
-                show_settings: Default::default(),
-                episode: None,
-                progress: Default::default(),
-                seek: playback::EpisodeSeek::Idle,
-                loaded: false,
-                last_save: Instant::now(),
-                queue_mode: false,
-                auto_next: false,
-                queue_completions: Default::default(),
-                generation: 0,
-                refresh_task: None,
-                click_task: None,
-                player: None,
-                player_start: None,
-                retiring: vec![],
-                url: String::new(),
-                candidates: VecDeque::new(),
-                tried: vec![],
-                refreshed: false,
-                confirmed: false,
-                session_started: false,
-                source_kind: playback::SourceKind::Catalog,
-                direct_episode: None,
-                resolving_url: None,
-                local_recording_id: None,
-                reconnect_attempts: 0,
-                reconnect_due: None,
-                reconnect_window: VecDeque::new(),
-                started: Instant::now(),
-                random_filter: None,
-                random_tried: vec![],
-                failure: None,
-            },
-            recording: RecordingController {
-                recording_probe: None,
-                retiring_probes: vec![],
-                finalizing: None,
-                recorder: None,
-            },
+            playback: PlaybackController::default(),
+            recording: RecordingController::default(),
         })
     }
 
     pub fn play_episode(&mut self, id: &str, from_start: bool, speed: Option<f64>) -> Result<()> {
-        if self.podcast_runtime.cleaning(id) {
+        let resolved = self.store().podcast_episode_id(id).ok();
+        if self
+            .podcast_runtime
+            .cleaning(resolved.as_deref().unwrap_or(id))
+        {
             anyhow::bail!(crate::t!("podcast_download_busy"));
         }
         self.playback.play_episode(
@@ -393,7 +348,7 @@ impl Engine {
     pub fn podcast_speed(&mut self, rate: f64) -> Result<()> {
         crate::podcast::valid_speed(rate)?;
         if let Some(p) = self.playback.player.as_mut()
-            && self.playback.episode.is_some()
+            && (self.playback.episode.is_some() || self.playback.direct_episode.is_some())
         {
             p.request(serde_json::json!(["set_property", "speed", rate]))?;
         }
@@ -439,10 +394,8 @@ impl Engine {
             .play_direct_episode(&mut self.session, &mut self.recording, playlist, index)
     }
 
-    pub fn play(&mut self, uuid: &str) -> Result<()> {
-        let result = self
-            .playback
-            .play(&mut self.session, &mut self.recording, uuid);
+    fn run_playback(&mut self, action: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let result = action(self);
         if let Err(error) = &result
             && !self.playback_active()
         {
@@ -451,6 +404,10 @@ impl Engine {
             };
         }
         result
+    }
+
+    pub fn play(&mut self, uuid: &str) -> Result<()> {
+        self.run_playback(|e| e.playback.play(&mut e.session, &mut e.recording, uuid))
     }
 
     pub fn resume_last_station(&mut self) -> Result<()> {
@@ -459,31 +416,14 @@ impl Engine {
     }
 
     pub fn play_recording(&mut self, id: &str) -> Result<()> {
-        let result = self
-            .playback
-            .play_recording(&mut self.session, &mut self.recording, id);
-        if let Err(error) = &result
-            && !self.playback_active()
-        {
-            self.session.status.playback_state = PlaybackState::Failed {
-                reason: format!("{error:#}"),
-            };
-        }
-        result
+        self.run_playback(|e| {
+            e.playback
+                .play_recording(&mut e.session, &mut e.recording, id)
+        })
     }
 
     pub fn random(&mut self, filter: Filter) -> Result<()> {
-        let result = self
-            .playback
-            .random(&mut self.session, &mut self.recording, filter);
-        if let Err(error) = &result
-            && !self.playback_active()
-        {
-            self.session.status.playback_state = PlaybackState::Failed {
-                reason: format!("{error:#}"),
-            };
-        }
-        result
+        self.run_playback(|e| e.playback.random(&mut e.session, &mut e.recording, filter))
     }
 
     pub(crate) fn current_podcast_action(
@@ -526,11 +466,14 @@ impl Engine {
             Action::Sleep { value } => self.playback.set_sleep(&mut self.session, &value),
             Action::Jump { id, time } => {
                 let target = crate::podcast::parse_time(&time)?;
-                if self.status().episode.as_ref().is_some_and(|e| e.id == id) {
+                if self.status().playing()
+                    && self.status().episode.as_ref().is_some_and(|e| e.id == id)
+                {
                     self.seek_episode(target)
                 } else {
                     self.play_episode(&id, false, None)?;
                     self.playback.episode.as_mut().unwrap().position_ms = target;
+                    self.session.status.episode = self.playback.episode.clone();
                     self.playback.seek = playback::EpisodeSeek::from_position(target);
                     Ok(())
                 }
@@ -584,76 +527,8 @@ impl Engine {
             } => self.play_podcast_queue(auto_next || self.session.podcast_auto_next),
             Action::Seek { time } => self.seek_episode(crate::podcast::parse_time(&time)?),
             Action::Speed { rate } => self.podcast_speed(rate),
-            Action::MarkBatch { ids, unplayed } => {
-                // Validate all targets before changing the player or any progress.
-                let mut episodes = ids
-                    .iter()
-                    .map(|id| self.store().podcast_episode(id))
-                    .collect::<Result<Vec<_>>>()?;
-                let ids = episodes.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
-                if self
-                    .playback
-                    .episode
-                    .as_ref()
-                    .is_some_and(|e| ids.contains(&e.id))
-                {
-                    self.stop_playback()?;
-                    self.playback.episode = None;
-                }
-                let mut rows = Vec::new();
-                for e in &mut episodes {
-                    e.mark(!unplayed);
-                    self.playback.progress.insert(e.id.clone(), e.clone());
-                    if self.status().episode.as_ref().is_some_and(|p| p.id == e.id) {
-                        self.session.status.episode = Some(e.clone());
-                    }
-                    rows.push((e.id.clone(), e.progress()));
-                }
-                if let Some(writer) = &self.session.persistence {
-                    let updates = rows
-                        .iter()
-                        .map(|(id, progress)| {
-                            Ok((
-                                format!("podcast_progress:{id}"),
-                                serde_json::to_string(progress)?,
-                            ))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    writer.preferences(updates)
-                } else {
-                    let tx = rusqlite::Transaction::new_unchecked(
-                        &self.store().conn,
-                        rusqlite::TransactionBehavior::Immediate,
-                    )?;
-                    for (id, progress) in rows {
-                        Store::write_podcast_progress(&tx, &id, &progress)?;
-                    }
-                    tx.commit()?;
-                    Ok(())
-                }
-            }
-            Action::Mark { id, state } => {
-                let mut e = self.session.store.podcast_episode(&id)?;
-                if self.playback.episode.as_ref().is_some_and(|e| e.id == id) {
-                    self.stop_playback()?;
-                    self.playback.episode = None;
-                }
-                e.mark(state == "played");
-                self.playback.progress.insert(id.clone(), e.clone());
-                if self
-                    .session
-                    .status
-                    .episode
-                    .as_ref()
-                    .is_some_and(|p| p.id == id)
-                {
-                    self.session.status.episode = Some(e.clone());
-                }
-                self.session.save_preference(
-                    &format!("podcast_progress:{id}"),
-                    &serde_json::to_string(&e.progress())?,
-                )
-            }
+            Action::Mark { id, state } => self.mark_episodes(&[id], state != "played"),
+            Action::MarkBatch { ids, unplayed } => self.mark_episodes(&ids, unplayed),
             Action::AutoNext { state } => self.podcast_auto_next(state == "on"),
             Action::Downloads {
                 action: DownloadAction::Remove { ref id },
@@ -781,7 +656,7 @@ impl Engine {
         }
         let playing = self.session.status.playback_state == PlaybackState::Playing;
         let paused = self.session.status.paused();
-        let local = self.playback.source_kind == playback::SourceKind::Local;
+        let local = self.playback.source_kind == status::SourceKind::Local;
         let generation = self.playback.generation;
         if let Some(episode) = &self.session.status.episode {
             self.podcast_runtime.follow_captions(Some(episode));
@@ -842,7 +717,7 @@ impl Engine {
                 RecordingState::Probing | RecordingState::Recording | RecordingState::Finalizing
             )
             && !self.recording.busy()
-            && self.playback.source_kind != playback::SourceKind::Local
+            && self.playback.source_kind != status::SourceKind::Local
             && self.playback.retiring.is_empty()
             && !self.session.status.title.is_empty())
         .then_some(self.session.status.station.as_ref())
@@ -881,10 +756,8 @@ impl Engine {
             .stop_playback(&mut self.session, &mut self.recording)
     }
 
-    pub fn toggle_recording(&mut self) -> Result<()> {
-        let result = self
-            .recording
-            .toggle_recording(&mut self.session, &self.playback);
+    fn run_recording(&mut self, action: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let result = action(self);
         if let Err(error) = &result
             && !self.recording.busy()
         {
@@ -895,22 +768,72 @@ impl Engine {
         result
     }
 
+    fn mark_episodes(&mut self, ids: &[String], unplayed: bool) -> Result<()> {
+        // Validate all targets before changing the player or any progress.
+        let mut episodes = ids
+            .iter()
+            .map(|id| self.store().podcast_episode(id))
+            .collect::<Result<Vec<_>>>()?;
+        let canonical: Vec<_> = episodes.iter().map(|e| e.id.clone()).collect();
+        if self
+            .playback
+            .episode
+            .as_ref()
+            .is_some_and(|e| canonical.contains(&e.id))
+        {
+            self.stop_playback()?;
+            self.playback.episode = None;
+        }
+        let mut rows = Vec::with_capacity(episodes.len());
+        for e in &mut episodes {
+            e.mark(!unplayed);
+            self.playback.progress.insert(e.id.clone(), e.clone());
+            if self.status().episode.as_ref().is_some_and(|p| p.id == e.id) {
+                self.session.status.episode = Some(e.clone());
+            }
+            rows.push((e.id.clone(), e.progress()));
+        }
+        if let Some(writer) = &self.session.persistence {
+            let updates = rows
+                .iter()
+                .map(|(id, progress)| {
+                    Ok((
+                        format!("podcast_progress:{id}"),
+                        serde_json::to_string(progress)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            writer.preferences(updates)
+        } else {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.store().conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            for (id, progress) in rows {
+                Store::write_podcast_progress(&tx, &id, &progress)?;
+            }
+            tx.commit()?;
+            Ok(())
+        }
+    }
+
+    pub fn toggle_recording(&mut self) -> Result<()> {
+        self.run_recording(|e| {
+            let target = e.playback.target();
+            e.recording.toggle_recording(&mut e.session, target)
+        })
+    }
+
     pub fn record_current(
         &mut self,
         duration: Option<Duration>,
         dir: Option<&std::path::Path>,
     ) -> Result<()> {
-        let result =
-            self.recording
-                .record_current(&mut self.session, &self.playback, duration, dir);
-        if let Err(error) = &result
-            && !self.recording.busy()
-        {
-            self.session.status.recording_state = RecordingState::Failed {
-                reason: format!("{error:#}"),
-            };
-        }
-        result
+        self.run_recording(|e| {
+            let target = e.playback.target();
+            e.recording
+                .record_current(&mut e.session, target, duration, dir)
+        })
     }
 
     pub fn standalone_record(
@@ -919,17 +842,10 @@ impl Engine {
         duration: Option<Duration>,
         dir: Option<&std::path::Path>,
     ) -> Result<()> {
-        let result = self
-            .recording
-            .standalone_record(&mut self.session, uuid, duration, dir);
-        if let Err(error) = &result
-            && !self.recording.busy()
-        {
-            self.session.status.recording_state = RecordingState::Failed {
-                reason: format!("{error:#}"),
-            };
-        }
-        result
+        self.run_recording(|e| {
+            e.recording
+                .standalone_record(&mut e.session, uuid, duration, dir)
+        })
     }
 
     pub fn stop_recording(&mut self, reason: Option<&str>) -> Result<()> {
@@ -2224,7 +2140,7 @@ mod tests {
             engine.session.status.station.as_ref().unwrap().stationuuid,
             station.stationuuid
         );
-        assert_eq!(engine.playback.source_kind, playback::SourceKind::Catalog);
+        assert_eq!(engine.playback.source_kind, status::SourceKind::Catalog);
     }
 
     #[test]
@@ -2342,7 +2258,7 @@ mod tests {
                         &mut engine.recording,
                         Station::default(),
                         vec![],
-                        playback::SourceKind::Catalog
+                        status::SourceKind::Catalog
                     )
                     .is_err()
             );

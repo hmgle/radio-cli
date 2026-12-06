@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     future::Future,
-    io::{Cursor, Read, Write},
+    io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -223,19 +223,8 @@ fn save(path: &Path, image: &DynamicImage) -> Result<()> {
     );
     let dir = path.parent().context("artwork cache directory")?;
     fs::create_dir_all(dir)?;
-    let temp = dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(bytes.get_ref())?;
-        file.sync_all()?;
-        fs::rename(&temp, path)?;
-        prune(dir)
-    })();
-    let _ = fs::remove_file(temp);
-    result
+    crate::files::write_atomic(path, bytes.get_ref(), None)?;
+    prune(dir)
 }
 
 pub(crate) async fn fetch(config: &Config, identity: &str, url: &str) -> Result<DynamicImage> {
@@ -286,7 +275,7 @@ pub(crate) async fn fetch(config: &Config, identity: &str, url: &str) -> Result<
 mod tests {
     use super::*;
     use crate::test_support::{Server, config, response};
-    use std::sync::atomic::AtomicUsize;
+    use std::{io::Write, sync::atomic::AtomicUsize};
 
     pub(crate) fn picture(format: ImageFormat) -> Vec<u8> {
         let image = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(

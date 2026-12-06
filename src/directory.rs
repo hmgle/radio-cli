@@ -61,7 +61,7 @@ impl Directory {
                     continue;
                 };
                 let name = record.target.to_utf8().trim_end_matches('.').to_owned();
-                if name.ends_with(".api.radio-browser.info") {
+                if valid_directory_host(&name) {
                     self.servers.push(format!("https://{name}"));
                 }
             }
@@ -78,7 +78,7 @@ impl Directory {
                 .error_for_status()?
                 .json()?;
             for row in rows {
-                if row.name.ends_with(".api.radio-browser.info") {
+                if valid_directory_host(&row.name) {
                     self.servers.push(format!("https://{}", row.name));
                 }
             }
@@ -289,6 +289,28 @@ fn sync_report(sync_id: uuid::Uuid, attempts: &[serde_json::Value]) -> String {
     report.to_string()
 }
 
+pub(crate) fn valid_directory_host(name: &str) -> bool {
+    let suffix = ".api.radio-browser.info";
+    if name.len() <= suffix.len()
+        || !name.ends_with(suffix)
+        || name.starts_with('.')
+        || name.bytes().any(|b| b.is_ascii_control())
+    {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(&format!("https://{name}")) else {
+        return false;
+    };
+    url.host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case(name) && host.ends_with(suffix))
+        && url.port().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
 fn validate_page(offset: usize, received: usize) -> Result<()> {
     if received > 1000 {
         bail!(DomainError::new(ErrorCode::InvalidPagination));
@@ -302,6 +324,11 @@ fn validate_page(offset: usize, received: usize) -> Result<()> {
 fn valid_identity(station: &Station) -> bool {
     !crate::clean_text(&station.name).trim().is_empty()
         && uuid::Uuid::parse_str(&station.stationuuid).is_ok()
+}
+
+#[cfg(test)]
+pub(crate) fn validate_page_for_test(offset: usize, received: usize) -> Result<()> {
+    validate_page(offset, received)
 }
 
 #[cfg(test)]

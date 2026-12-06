@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Default)]
 pub(super) struct RecordingController {
     pub(super) recording_probe: Option<RecordingProbe>,
     pub(super) retiring_probes: Vec<Background<serde_json::Value>>,
@@ -47,31 +48,31 @@ impl RecordingController {
     pub(super) fn toggle_recording(
         &mut self,
         session: &mut Session,
-        playback: &PlaybackController,
+        target: status::PlaybackTarget<'_>,
     ) -> Result<()> {
         if self.recorder.is_some() || self.recording_probe.is_some() {
             return self.stop_recording(session, None);
         }
-        self.record_current(session, playback, None, None)
+        self.record_current(session, target, None, None)
     }
 
     pub(super) fn record_current(
         &mut self,
         session: &mut Session,
-        playback: &PlaybackController,
+        target: status::PlaybackTarget<'_>,
         duration: Option<Duration>,
         dir: Option<&std::path::Path>,
     ) -> Result<()> {
         self.require_idle()?;
         if matches!(
-            playback.source_kind,
-            super::playback::SourceKind::Local | super::playback::SourceKind::Episode
+            target.source_kind,
+            status::SourceKind::Local | status::SourceKind::Episode
         ) {
             bail!(DomainError::new(ErrorCode::LocalRecording));
         }
         if matches!(
-            playback.source_kind,
-            super::playback::SourceKind::Ephemeral | super::playback::SourceKind::DirectPodcast
+            target.source_kind,
+            status::SourceKind::Ephemeral | status::SourceKind::DirectPodcast
         ) {
             bail!(DomainError::new(ErrorCode::EphemeralRecording));
         }
@@ -86,7 +87,7 @@ impl RecordingController {
         let track = session.status.title.clone();
         if session.background_media {
             let config = session.config.clone();
-            let url = playback.url.clone();
+            let url = target.url.to_owned();
             let input = url.clone();
             session.artwork.cancel();
             let task = if session.artwork.quiescent() {
@@ -97,7 +98,7 @@ impl RecordingController {
                 None
             };
             self.recording_probe = Some(RecordingProbe {
-                generation: playback.generation,
+                generation: target.generation,
                 station,
                 track,
                 url,
@@ -118,7 +119,7 @@ impl RecordingController {
                     station: &station,
                     track: Some(&track),
                 },
-                playback.url.clone(),
+                target.url.to_owned(),
                 duration,
                 dir,
             )

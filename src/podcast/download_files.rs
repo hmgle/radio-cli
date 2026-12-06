@@ -1,4 +1,3 @@
-use crate::store::Store;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -126,18 +125,13 @@ impl DownloadFiles {
 
     /// Discard provisional rows until every path used by the query is known.
     /// A concurrent database change can introduce new paths on the next pass.
-    pub(super) fn read_page<T>(
+    pub(super) fn read_page_with<T>(
         &self,
-        store: &Store,
-        mut read: impl FnMut(&Store) -> anyhow::Result<T>,
+        mut read_snapshot: impl FnMut() -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         loop {
-            if self.stop.load(Ordering::Relaxed) {
-                return Err(
-                    crate::error::DomainError::new(crate::error::ErrorCode::Cancelled).into(),
-                );
-            }
-            let page = store.read_snapshot(&mut read)?;
+            crate::error::check_cancelled(&self.stop)?;
+            let page = read_snapshot()?;
             let paths = std::mem::take(&mut *self.pending.lock().unwrap());
             if paths.is_empty() {
                 return Ok(page);

@@ -17,23 +17,37 @@ use unicode_width::UnicodeWidthStr;
 pub(super) struct DetailsCache {
     text: String,
     width: usize,
+    field_mode: bool,
     lines: Vec<Line<'static>>,
     #[cfg(test)]
     pub rebuilds: usize,
 }
 
 impl DetailsCache {
-    fn lines(&mut self, text: &str, width: usize) -> &[Line<'static>] {
-        if self.text != text || self.width != width {
-            self.lines = field_lines(text, width);
+    fn get(&mut self, text: &str, width: usize, field_mode: bool) -> &[Line<'static>] {
+        if self.text != text || self.width != width || self.field_mode != field_mode {
+            self.lines = if field_mode {
+                field_lines(text, width)
+            } else {
+                wrapped_lines(text, width.min(usize::from(u16::MAX)) as u16)
+            };
             self.text = text.into();
             self.width = width;
+            self.field_mode = field_mode;
             #[cfg(test)]
             {
                 self.rebuilds += 1;
             }
         }
         &self.lines
+    }
+
+    fn lines(&mut self, text: &str, width: usize) -> &[Line<'static>] {
+        self.get(text, width, true)
+    }
+
+    fn wrapped(&mut self, text: &str, width: usize) -> &[Line<'static>] {
+        self.get(text, width, false)
     }
 }
 
@@ -46,6 +60,99 @@ pub(super) struct SubtitleCache {
     starts: Vec<usize>,
     #[cfg(test)]
     pub wrapped: usize,
+}
+
+#[derive(Default)]
+pub(super) struct SubtitleHistoryCache {
+    history: std::sync::Arc<std::collections::VecDeque<crate::speech::Segment>>,
+    width: u16,
+    locale: Option<crate::messages::Locale>,
+    lines: Vec<(Option<usize>, Line<'static>)>,
+    starts: Vec<usize>,
+}
+
+impl SubtitleHistoryCache {
+    fn sync(
+        &mut self,
+        history: &std::sync::Arc<std::collections::VecDeque<crate::speech::Segment>>,
+        width: u16,
+    ) {
+        let locale = Some(crate::messages::locale());
+        let same_width = self.width == width && self.locale == locale;
+        if same_width && std::sync::Arc::ptr_eq(&self.history, history) {
+            return;
+        }
+        let shared = if same_width {
+            self.history
+                .iter()
+                .zip(history.iter())
+                .take_while(|(a, b)| a == b)
+                .count()
+        } else {
+            0
+        };
+        if shared < self.starts.len() {
+            let cut = self.starts.get(shared).copied().unwrap_or(0);
+            self.lines.truncate(cut);
+            self.starts.truncate(shared);
+        }
+        self.width = width;
+        self.locale = locale;
+        self.history = std::sync::Arc::clone(history);
+        let mut epoch = shared
+            .checked_sub(1)
+            .and_then(|i| history.get(i))
+            .map(|s| s.epoch);
+        for (i, segment) in history.iter().enumerate().skip(shared) {
+            if epoch.is_some_and(|old| old != segment.epoch) {
+                self.lines.extend(
+                    wrapped_lines(
+                        &format!("\n── {} ──", crate::t!("subtitle_interrupted")),
+                        width,
+                    )
+                    .into_iter()
+                    .map(|l| (None, l)),
+                );
+            }
+            epoch = Some(segment.epoch);
+            self.starts.push(self.lines.len());
+            let text = format!(
+                "[{}:{:02}–{}:{:02}] {}",
+                segment.start_ms / 60000,
+                segment.start_ms / 1000 % 60,
+                segment.end_ms / 60000,
+                segment.end_ms / 1000 % 60,
+                segment.text
+            );
+            self.lines.extend(
+                subtitle_lines(&text, width)
+                    .into_iter()
+                    .map(|l| (Some(i), l)),
+            );
+        }
+    }
+}
+
+fn subtitle_anchor(subtitles: &crate::speech::Snapshot) -> usize {
+    subtitles
+        .current
+        .first()
+        .copied()
+        .or(subtitles.anchor)
+        .unwrap_or(0)
+}
+
+fn episode_progress(episode: &crate::podcast::Episode, speed: f64) -> String {
+    format!(
+        "{} / {} · {:.2}×",
+        super::display::duration(episode.position_ms),
+        episode
+            .observed_duration_ms
+            .or(episode.duration_ms)
+            .map(super::display::duration)
+            .unwrap_or_else(|| "?".into()),
+        speed
+    )
 }
 
 pub(super) fn subtitle_details_visible(app: &App, view: &View) -> bool {
@@ -173,10 +280,16 @@ fn render_subtitle_details(frame: &mut Frame, app: &mut App, view: &View) {
                 .iter()
                 .position(|s| s == &cue)
                 .unwrap_or_else(|| {
-                    cache
-                        .history
-                        .partition_point(|s| s.start_ms < cue.start_ms)
-                        .min(cache.history.len().saturating_sub(1))
+                    if view.subtitles.timed {
+                        cache.history.partition_point(|s| s.start_ms < cue.start_ms)
+                    } else {
+                        cache
+                            .history
+                            .iter()
+                            .position(|s| s.epoch == cue.epoch && s.start_ms >= cue.start_ms)
+                            .unwrap_or(cache.history.len())
+                    }
+                    .min(cache.history.len().saturating_sub(1))
                 });
             let from = cache.starts.get(i).copied().unwrap_or(0);
             let end = cache
@@ -199,13 +312,7 @@ fn render_subtitle_details(frame: &mut Frame, app: &mut App, view: &View) {
     let max_scroll = cache.lines.len().saturating_sub(usize::from(body.height));
     if app.subtitle_details_follow {
         if view.subtitles.timed {
-            let index = view
-                .subtitles
-                .current
-                .first()
-                .copied()
-                .or(view.subtitles.anchor)
-                .unwrap_or(0);
+            let index = subtitle_anchor(&view.subtitles);
             app.subtitle_scroll = cache
                 .starts
                 .get(index)
@@ -286,15 +393,7 @@ fn value(text: &str) -> String {
     }
 }
 
-pub(super) fn fit(text: &str, width: usize) -> String {
-    let text = crate::clean_text(text);
-    fit_clean(&text, width)
-}
-
-/// Callers must have already sanitized external text.
-fn fit_clean(text: &str, width: usize) -> String {
-    super::text::fit(text, width)
-}
+pub(super) use super::display::fit;
 
 fn shortcut_line(text: &str, theme: crate::config::Theme) -> Line<'static> {
     let mut spans = Vec::new();
@@ -462,9 +561,7 @@ fn station_row(
     ])
 }
 
-/// Returns the area covered by artwork, if any was painted.
-fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
-    let mut painted = None;
+fn draw_content(frame: &mut Frame, app: &mut App, view: &View) {
     let area = frame.area();
     app.source_rows = [Rect::default(); 8];
     app.filter_summary = Rect::default();
@@ -476,7 +573,7 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
             ),
             area,
         );
-        return None;
+        return;
     }
     let subtitle_height = u16::from(view.subtitles.enabled);
     let mut layout = screen_layout(area, app.focus, view.task_active, subtitle_height);
@@ -548,16 +645,59 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
         }
     );
     let opened_episode = view.opened_index.is_some();
-    let player_text = if let Some(e) = &view.status.episode {
+    let player_text = if layout.shared {
+        let width = usize::from(area.width.saturating_sub(2));
+        let state = format!(" · {playing}");
+        let volume = if width >= 60 {
+            format!(" · {volume}")
+        } else {
+            String::new()
+        };
+        let name = view
+            .status
+            .station
+            .as_ref()
+            .map(|s| value(&s.name))
+            .unwrap_or_else(|| crate::t!("player_idle").into());
+        let first = format!(
+            "{}{}{}",
+            fit(&name, width.saturating_sub(state.width() + volume.width())).trim_end(),
+            state,
+            volume
+        );
+        let recording = if width < 60
+            && matches!(
+                view.status.recording_state,
+                crate::engine::RecordingState::Idle
+            ) {
+            if view.status.muted {
+                crate::t!("player_muted").into()
+            } else {
+                String::new()
+            }
+        } else {
+            format!(
+                " · {}",
+                fit(&recording, width.saturating_sub(19)).trim_end()
+            )
+        };
+        let title = if let Some(e) = &view.status.episode {
+            episode_progress(e, view.status.speed)
+        } else if view.status.title.is_empty() {
+            crate::t!("player_no_title").into()
+        } else {
+            value(&view.status.title)
+        };
         format!(
-            "{}\n{} / {} · {:.2}×\n{}",
+            "{first}\n{}{}",
+            fit(&title, width.saturating_sub(recording.width())).trim_end(),
+            recording
+        )
+    } else if let Some(e) = &view.status.episode {
+        format!(
+            "{}\n{}\n{}",
             crate::t!("podcast_player", "state" => playing, "title" => crate::clean_text(view.status.station.as_ref().map(|s| s.name.as_str()).unwrap_or(&e.title)), "volume" => volume),
-            super::display::duration(e.position_ms),
-            e.observed_duration_ms
-                .or(e.duration_ms)
-                .map(super::display::duration)
-                .unwrap_or_else(|| "?".into()),
-            view.status.speed,
+            episode_progress(e, view.status.speed),
             format_args!(
                 "{} · {}{}",
                 crate::t!("podcast_current_hint"),
@@ -582,7 +722,7 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
         crate::t!(
             "player_station",
             "state" => playing,
-            "name" => fit_clean(
+            "name" => super::text::fit(
                 &value(&station.name),
                 usize::from(area.width.saturating_sub(40))
             )
@@ -601,62 +741,6 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
         )
     } else {
         crate::t!("player_idle_panel", "volume" => volume, "recording" => recording)
-    };
-    let player_text = if layout.shared {
-        let width = usize::from(area.width.saturating_sub(2));
-        let state = format!(" · {playing}");
-        let volume = format!(" · {volume}");
-        let name = view
-            .status
-            .station
-            .as_ref()
-            .map(|s| value(&s.name))
-            .unwrap_or_else(|| crate::t!("player_idle").into());
-        let volume = if width >= 60 { volume } else { String::new() };
-        let first = format!(
-            "{}{}{}",
-            fit(&name, width.saturating_sub(state.width() + volume.width())).trim_end(),
-            state,
-            volume
-        );
-        let recording = if width < 60
-            && matches!(
-                view.status.recording_state,
-                crate::engine::RecordingState::Idle
-            ) {
-            if view.status.muted {
-                crate::t!("player_muted").into()
-            } else {
-                String::new()
-            }
-        } else {
-            format!(
-                " · {}",
-                fit(&recording, width.saturating_sub(19)).trim_end()
-            )
-        };
-        let title = if let Some(e) = &view.status.episode {
-            format!(
-                "{} / {} · {:.2}×",
-                super::display::duration(e.position_ms),
-                e.observed_duration_ms
-                    .or(e.duration_ms)
-                    .map(super::display::duration)
-                    .unwrap_or_else(|| "?".into()),
-                view.status.speed
-            )
-        } else if view.status.title.is_empty() {
-            crate::t!("player_no_title").into()
-        } else {
-            value(&view.status.title)
-        };
-        format!(
-            "{first}\n{}{}",
-            fit(&title, width.saturating_sub(recording.width())).trim_end(),
-            recording
-        )
-    } else {
-        player_text
     };
     frame.render_widget(
         Paragraph::new(player_text).block(panel(
@@ -682,59 +766,51 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
         source_rect,
     );
     let inner = source_rect.inner(ratatui::layout::Margin::new(1, 1));
-    if source_rect.height >= 7 {
-        for source in Source::ALL {
+    let vertical_sources = source_rect.height >= 7;
+    let columns = (!vertical_sources).then(|| {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Ratio(1, 8); 8])
+            .split(inner)
+    });
+    for source in Source::ALL {
+        let rect = if vertical_sources {
             if source.index() as u16 >= inner.height {
                 continue;
             }
-            let rect = Rect::new(inner.x, inner.y + source.index() as u16, inner.width, 1);
-            app.source_rows[source.index()] = rect;
-            frame.render_widget(
-                Paragraph::new(format!(
-                    "{} {}",
-                    if app.source == source { "›" } else { " " },
-                    source.label()
-                ))
-                .style(if app.source == source {
-                    style(app.theme, Role::Focus).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                }),
-                rect,
-            );
-        }
-        if inner.height > 9 {
-            let source_keys = crate::t!("sources_keys")
-                .split('\n')
-                .map(|line| shortcut_line(line, app.theme))
-                .collect::<Vec<_>>();
-            frame.render_widget(
-                Paragraph::new(source_keys).style(style(app.theme, Role::Border)),
-                Rect::new(inner.x, inner.y + 9, inner.width, inner.height - 9),
-            );
-        }
-    } else {
-        let columns = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Ratio(1, 8); 8])
-            .split(inner);
-        for source in Source::ALL {
-            let rect = columns[source.index()];
-            app.source_rows[source.index()] = rect;
-            frame.render_widget(
-                Paragraph::new(format!(
-                    "{}{}",
-                    if app.source == source { ">" } else { " " },
-                    source.short_label()
-                ))
-                .style(if app.source == source {
-                    style(app.theme, Role::Focus).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                }),
-                rect,
-            );
-        }
+            Rect::new(inner.x, inner.y + source.index() as u16, inner.width, 1)
+        } else {
+            columns.as_ref().unwrap()[source.index()]
+        };
+        app.source_rows[source.index()] = rect;
+        let selected = app.source == source;
+        let text = if vertical_sources {
+            format!("{} {}", if selected { "›" } else { " " }, source.label())
+        } else {
+            format!(
+                "{}{}",
+                if selected { ">" } else { " " },
+                source.short_label()
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(text).style(if selected {
+                style(app.theme, Role::Focus).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            }),
+            rect,
+        );
+    }
+    if vertical_sources && inner.height > 9 {
+        let source_keys = crate::t!("sources_keys")
+            .split('\n')
+            .map(|line| shortcut_line(line, app.theme))
+            .collect::<Vec<_>>();
+        frame.render_widget(
+            Paragraph::new(source_keys).style(style(app.theme, Role::Border)),
+            Rect::new(inner.x, inner.y + 9, inner.width, inner.height - 9),
+        );
     }
     let explore = app.source == Source::Explore;
     if explore
@@ -800,6 +876,7 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
         } else {
             app.source.label()
         };
+        let source_label = crate::clean_text(source_label);
         let title = crate::t!(
             "list_title",
             "prefix" => if layout.shared { crate::t!("list_shared") } else { "2" },
@@ -810,7 +887,7 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
             } else {
                 view.total
             },
-            "page" => app.filter.offset / app.filter.limit.max(1) + 1
+            "page" => (app.filter.offset / app.filter.limit.max(1)).saturating_add(1)
         );
         let items: Vec<ListItem> = if app.source.is_podcast() {
             app.podcast_items(view)
@@ -1032,7 +1109,10 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
                 .lines(&text, usize::from(text_rect.width.saturating_sub(2).max(1)))
                 .to_vec()
         } else {
-            wrapped_lines(&text, text_rect.width.saturating_sub(2))
+            app.details_cache
+                .borrow_mut()
+                .wrapped(&text, usize::from(text_rect.width.saturating_sub(2).max(1)))
+                .to_vec()
         };
         frame.render_widget(
             scroll_lines(lines, text_rect, &mut app.details_scroll)
@@ -1041,7 +1121,7 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
             text_rect,
         );
         if let Some((image, rect)) = image {
-            painted = Some(super::artwork::render(frame, &image, rect));
+            super::artwork::render(frame, &image, rect);
         }
     }
     let task = if view.task.is_empty() {
@@ -1316,6 +1396,11 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
         ];
         let label_width = format!("› {}: ", names[*selected]).width() as u16;
         let input_width = rect.width.saturating_sub(2 + label_width);
+        let (active_visible, cursor) = input_window(
+            &values[*selected],
+            app.filter_input.cursor.min(values[*selected].len()),
+            input_width,
+        );
         let mut text = names
             .iter()
             .enumerate()
@@ -1325,14 +1410,9 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
                         "{} {name}: {}",
                         if i == *selected { "›" } else { " " },
                         if i == *selected {
-                            input_window(
-                                &values[i],
-                                app.filter_input.cursor.min(values[i].len()),
-                                input_width,
-                            )
-                            .0
+                            active_visible.as_str()
                         } else {
-                            values[i].clone()
+                            values[i].as_str()
                         }
                     ),
                     if i == *selected {
@@ -1410,11 +1490,6 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
             Paragraph::new(text).block(panel(app.theme, crate::t!("filter_title").into(), true)),
             rect,
         );
-        let (_, cursor) = input_window(
-            &values[*selected],
-            app.filter_input.cursor.min(values[*selected].len()),
-            input_width,
-        );
         frame.set_cursor_position((
             rect.x + 1 + label_width + cursor,
             rect.y + 1 + *selected as u16,
@@ -1427,51 +1502,45 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
         let rect = popup(area, 88, area.height.saturating_sub(2));
         clear_popup(frame, rect, app.theme);
         let inner = rect.width.saturating_sub(2);
-        let lines = if app.subtitle_history {
-            let mut lines = vec![];
-            let mut epoch = None;
-            let anchor = view
-                .subtitles
-                .current
-                .first()
-                .copied()
-                .or(view.subtitles.anchor)
-                .unwrap_or(0);
-            for (i, segment) in view.subtitles.history.iter().enumerate() {
-                if epoch.is_some_and(|old| old != segment.epoch) {
-                    lines.extend(wrapped_lines(
-                        &format!("\n── {} ──", crate::t!("subtitle_interrupted")),
-                        inner,
-                    ));
-                }
-                epoch = Some(segment.epoch);
-                if view.subtitles.timed && app.subtitle_follow && i == anchor {
-                    app.help_scroll =
-                        lines.len().saturating_sub(2).min(usize::from(u16::MAX)) as u16;
-                }
-                let text = format!(
-                    "[{}:{:02}–{}:{:02}] {}",
-                    segment.start_ms / 60000,
-                    segment.start_ms / 1000 % 60,
-                    segment.end_ms / 60000,
-                    segment.end_ms / 1000 % 60,
-                    segment.text
-                );
-                let current = view.subtitles.timed && view.subtitles.current.contains(&i);
-                lines.extend(subtitle_lines(&text, inner).into_iter().map(|line| {
-                    if current {
-                        line.style(style(app.theme, Role::Focus).add_modifier(Modifier::BOLD))
-                    } else {
-                        line
-                    }
-                }));
+        let (paragraph, extent) = if app.subtitle_history {
+            let mut cache = app.subtitle_history_cache.borrow_mut();
+            cache.sync(&view.subtitles.history, inner);
+            let anchor = subtitle_anchor(&view.subtitles);
+            if view.subtitles.timed
+                && app.subtitle_follow
+                && let Some(&start) = cache.starts.get(anchor)
+            {
+                app.help_scroll = start.saturating_sub(2).min(usize::from(u16::MAX)) as u16;
             }
-            if lines.is_empty() {
-                lines = wrapped_lines(crate::t!("subtitle_empty"), inner);
+            if cache.lines.is_empty() {
+                scroll_lines(
+                    wrapped_lines(crate::t!("subtitle_empty"), inner),
+                    rect,
+                    &mut app.help_scroll,
+                )
+            } else {
+                let total = cache.lines.len();
+                let visible = usize::from(rect.height.saturating_sub(2));
+                let extent = ScrollExtent { total, visible };
+                let top = usize::from(app.help_scroll).min(extent.max());
+                app.help_scroll = top.min(usize::from(u16::MAX)) as u16;
+                let highlight = style(app.theme, Role::Focus).add_modifier(Modifier::BOLD);
+                let slice: Vec<Line<'static>> = cache.lines[top..(top + visible.max(1)).min(total)]
+                    .iter()
+                    .map(|(seg_idx, line)| {
+                        if view.subtitles.timed
+                            && seg_idx.is_some_and(|i| view.subtitles.current.contains(&i))
+                        {
+                            line.clone().style(highlight)
+                        } else {
+                            line.clone()
+                        }
+                    })
+                    .collect();
+                (Paragraph::new(slice), extent)
             }
-            lines
         } else {
-            match &app.help_content {
+            let lines = match &app.help_content {
                 Some(content) => wrapped_lines(&super::display::diagnostic(content), inner),
                 None => super::help::lines_in(
                     crate::messages::locale(),
@@ -1479,9 +1548,9 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
                     inner,
                     app.theme,
                 ),
-            }
+            };
+            scroll_lines(lines, rect, &mut app.help_scroll)
         };
-        let (paragraph, extent) = scroll_lines(lines, rect, &mut app.help_scroll);
         app.popup = extent;
         let title = if app.subtitle_history && view.subtitles.timed {
             crate::t!("podcast_subtitle_history")
@@ -1577,7 +1646,6 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
             Rect::new(inner.x, inner.bottom().saturating_sub(3), inner.width, 3),
         );
     }
-    painted
 }
 
 fn empty_hint(app: &App) -> &'static str {
@@ -1668,6 +1736,15 @@ pub(super) fn station_details(app: &App, station: &Station, view: &View) -> Stri
 
 /// Structured details use tab-separated label/value pairs from the locale,
 /// exactly once for painting and for reserving the artwork area.
+pub(super) fn station_line_count(app: &App, station: &Station, view: &View, width: u16) -> usize {
+    let content = station_details(app, station, view);
+    app.details_cache
+        .borrow_mut()
+        .lines(&content, usize::from(width.max(1)))
+        .len()
+}
+
+#[cfg(test)]
 pub(super) fn station_lines(
     app: &App,
     station: &Station,
@@ -1688,7 +1765,7 @@ pub(super) fn field_lines(content: &str, width: usize) -> Vec<Line<'static>> {
     let label_width = content
         .lines()
         .filter_map(|line| line.split_once('\t'))
-        .map(|(label, _)| super::text::width(label))
+        .map(|(label, _)| super::text::width(&crate::clean_text(label)))
         .max()
         .unwrap_or(0);
     let stacked = width < INLINE_MIN_CELLS || label_width + MIN_VALUE_CELLS >= width;
@@ -1730,7 +1807,10 @@ pub(super) fn field_lines(content: &str, width: usize) -> Vec<Line<'static>> {
         };
         for (index, value) in values.into_iter().enumerate() {
             let prefix = if !stacked && index == 0 {
-                format!("{label}{}", " ".repeat(indent - super::text::width(&label)))
+                format!(
+                    "{label}{}",
+                    " ".repeat(indent.saturating_sub(super::text::width(&label)))
+                )
             } else {
                 " ".repeat(indent)
             };

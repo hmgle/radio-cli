@@ -104,23 +104,23 @@ impl DomainError {
 impl fmt::Display for DomainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let template = crate::messages::text(self.code.as_str());
-        // Substitute once so user-provided values cannot become placeholders.
-        let mut rest = template;
-        while let Some(start) = rest.find('{') {
-            f.write_str(&rest[..start])?;
-            let Some(end) = rest[start..].find('}') else {
-                return f.write_str(&rest[start..]);
-            };
-            let key = &rest[start + 1..start + end];
-            if let Some(value) = self.params.get(key) {
-                f.write_str(value)?;
-            } else {
-                write!(f, "{{{key}}}")?;
-            }
-            rest = &rest[start + end + 1..];
+        if self.params.is_empty() {
+            return f.write_str(template);
         }
-        f.write_str(rest)
+        let params: Vec<(&str, String)> = self
+            .params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        f.write_str(&crate::messages::format_text(template, &params))
     }
+}
+
+pub(crate) fn check_cancelled(stop: &std::sync::atomic::AtomicBool) -> anyhow::Result<()> {
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        anyhow::bail!(DomainError::new(ErrorCode::Cancelled));
+    }
+    Ok(())
 }
 impl std::error::Error for DomainError {}
 

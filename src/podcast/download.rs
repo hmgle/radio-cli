@@ -119,13 +119,33 @@ pub fn download(config: &Config, id: &str, stop: &Arc<AtomicBool>) -> Result<Dow
         download_ownership::stamp,
     )
 }
+pub(crate) fn enqueue(store: &Store, id: &str) -> Result<Download> {
+    store.podcast_download_transaction(id, |current| {
+        let episode = store.podcast_episode(id)?;
+        let mut d = current.unwrap_or_else(|| Download {
+            episode_id: id.into(),
+            ..Default::default()
+        });
+        if d.offline_path(&episode).is_none() {
+            d.generation = d.generation.saturating_add(1);
+            d.set_phase(DownloadState::Queued);
+            d.error = None;
+            d.retries = 0;
+            d.retry_at = None;
+            d.enqueued_at = Some(crate::timestamp::now());
+            store.podcast_save_download(&d)?;
+        }
+        Ok(d)
+    })
+}
+
 pub(super) fn foreground(
     config: &Config,
     store: &Store,
     id: &str,
     stop: &Arc<AtomicBool>,
 ) -> Result<Download> {
-    let mut current = Runtime::enqueue(store, id)?;
+    let mut current = enqueue(store, id)?;
     let generation = current.generation;
     loop {
         if stop.load(Ordering::Relaxed) {

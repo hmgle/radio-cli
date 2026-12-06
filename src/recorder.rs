@@ -158,10 +158,7 @@ pub fn format_for_codec(codec: &str) -> Result<(&'static str, &'static str)> {
 
 pub fn sidecar(record: &Recording) -> Result<()> {
     let path = PathBuf::from(format!("{}.json", record.path));
-    let temp = PathBuf::from(format!("{}.tmp", path.display()));
-    fs::write(&temp, serde_json::to_vec_pretty(record)?)?;
-    fs::rename(temp, path)?;
-    Ok(())
+    crate::files::write_atomic(&path, &serde_json::to_vec_pretty(record)?, None)
 }
 
 fn complete_finalization(store: &Store, record: &mut Recording) -> Result<()> {
@@ -272,6 +269,31 @@ fn required_space(
             (reserve.saturating_add(bytes), true)
         }
         (None, _) | (_, None) => (reserve, false),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use super::*;
+    pub(crate) fn filename_component(text: &str, max_chars: usize, max_bytes: usize) -> String {
+        super::filename_component(text, max_chars, max_bytes)
+    }
+    pub(crate) fn track_filename_component(text: &str, max_bytes: usize) -> String {
+        super::track_filename_component(text, max_bytes)
+    }
+    pub(crate) fn required_space(
+        reserve_mb: u64,
+        station_kbps: u32,
+        info: &Value,
+        duration: Option<Duration>,
+    ) -> (u64, bool) {
+        super::required_space(reserve_mb, station_kbps, info, duration)
+    }
+    pub(crate) fn append_error_tail(text: &mut String, line: &str) {
+        super::append_error_tail(text, line);
+    }
+    pub(crate) fn recording_progress(line: &str) -> bool {
+        super::recording_progress(line)
     }
 }
 

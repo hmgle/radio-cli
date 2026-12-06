@@ -48,6 +48,7 @@ impl Drop for BrowseTask {
     }
 }
 
+#[derive(Default)]
 pub struct Runtime {
     action: Option<Background<Value>>,
     retiring_action: Option<Background<Value>>,
@@ -63,37 +64,17 @@ pub struct Runtime {
     downloads: HashMap<String, Background<Download>>,
     refresh: Option<Background<Value>>,
     refresh_retry_at: Option<Instant>,
-    scan: Instant,
+    scan: Option<Instant>,
     scan_task: Option<Background<(Vec<Download>, Vec<Feed>)>>,
     cleanup: Option<Background<Value>>,
     cleanup_ids: Vec<String>,
 }
 
-impl Default for Runtime {
-    fn default() -> Self {
-        Self {
-            action: None,
-            retiring_action: None,
-            browse: None,
-            file_probe: Arc::default(),
-            events: Default::default(),
-            subtitle_job: None,
-            retiring_subtitles: vec![],
-            subtitle_episode: None,
-            subtitle_progress: None,
-            captions: None,
-            player: None,
-            downloads: HashMap::new(),
-            refresh: None,
-            refresh_retry_at: None,
-            scan_task: None,
-            cleanup: None,
-            cleanup_ids: Vec::new(),
-            scan: Instant::now() - Duration::from_secs(10),
-        }
-    }
-}
 impl Runtime {
+    fn subtitle_busy_for(&self, id: &str) -> bool {
+        (self.subtitle_job.is_some() && self.subtitle_episode.as_deref() == Some(id))
+            || self.retiring_subtitles.iter().any(|(key, _)| key == id)
+    }
     pub(crate) fn cleaning(&self, id: &str) -> bool {
         self.cleanup_ids.iter().any(|v| v == id)
     }
@@ -149,14 +130,12 @@ impl Runtime {
         ) {
             let mut target = action.clone();
             let id = target.episode_id_mut().unwrap();
-            if self.subtitle_job.is_some() && self.subtitle_episode.as_ref() == Some(id)
-                || self.retiring_subtitles.iter().any(|(key, _)| key == id)
-            {
+            if self.subtitle_busy_for(id) {
                 return Err(error(crate::t!("podcast_subtitle_busy")));
             }
         }
         if let Action::Subtitles { ref id, .. } = action
-            && self.cleaning(id)
+            && (self.cleaning(id) || self.downloads.contains_key(id))
         {
             return Err(error(crate::t!("podcast_download_busy")));
         }
@@ -235,7 +214,7 @@ impl Runtime {
                 action: DownloadAction::Resume { id },
             } = action
             {
-                let download = Self::enqueue(&store, &id)?;
+                let download = download::enqueue(&store, &id)?;
                 return Ok(serde_json::json!({"id":id,"state":download.state}));
             }
             manage(&config, &store, action, &stop)
@@ -382,8 +361,12 @@ impl Runtime {
                 .map(|_| Instant::now() + Duration::from_secs(300));
             self.events.push_back(result);
         }
-        if self.scan_task.is_none() && self.scan.elapsed() >= Duration::from_secs(5) {
-            self.scan = Instant::now();
+        if self.scan_task.is_none()
+            && self
+                .scan
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+        {
+            self.scan = Some(Instant::now());
             let config = config.clone();
             let lock = lock.clone();
             self.scan_task = Some(Background::start("radio-podcast-schedule", move |_| {
@@ -495,25 +478,6 @@ impl Runtime {
             })?);
         }
         Ok(())
-    }
-    pub(crate) fn enqueue(store: &Store, id: &str) -> Result<Download> {
-        store.podcast_download_transaction(id, |current| {
-            let episode = store.podcast_episode(id)?;
-            let mut d = current.unwrap_or_else(|| Download {
-                episode_id: id.into(),
-                ..Default::default()
-            });
-            if d.offline_path(&episode).is_none() {
-                d.generation = d.generation.saturating_add(1);
-                d.set_phase(DownloadState::Queued);
-                d.error = None;
-                d.retries = 0;
-                d.retry_at = None;
-                d.enqueued_at = Some(crate::timestamp::now());
-                store.podcast_save_download(&d)?;
-            }
-            Ok(d)
-        })
     }
 }
 
@@ -789,7 +753,7 @@ mod tests {
             .action(
                 &config,
                 Action::List {
-                    page: crate::cli::Page {
+                    page: crate::model::Page {
                         offset: 0,
                         limit: 100,
                         all: false,
@@ -886,7 +850,7 @@ mod tests {
             .podcast_subscribe(&preview, &preview.feed.url)
             .unwrap();
         let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
-        Runtime::enqueue(&store, &episode.id).unwrap();
+        super::download::enqueue(&store, &episode.id).unwrap();
         let snapshot = store.podcast_download(&episode.id).unwrap().unwrap();
         let finished = crate::podcast::download::scheduled(
             &config,
@@ -902,7 +866,7 @@ mod tests {
             store.podcast_download(&episode.id).unwrap(),
             Some(finished.clone())
         );
-        Runtime::enqueue(&store, &episode.id).unwrap();
+        super::download::enqueue(&store, &episode.id).unwrap();
         assert_eq!(
             store.podcast_download(&episode.id).unwrap(),
             Some(finished.clone())
@@ -911,7 +875,7 @@ mod tests {
         let mut refreshed = preview;
         refreshed.episodes[0].duration_ms = Some(8000);
         store.podcast_refresh_merge(&feed, Some(refreshed)).unwrap();
-        Runtime::enqueue(&store, &episode.id).unwrap();
+        super::download::enqueue(&store, &episode.id).unwrap();
         let queued = store.podcast_download(&episode.id).unwrap().unwrap();
         assert_eq!(queued.state, "queued");
         assert_eq!(queued.generation, finished.generation + 1);
@@ -950,7 +914,7 @@ mod tests {
             let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let result = if scheduled {
-                Runtime::enqueue(&store, &episode.id).unwrap();
+                super::download::enqueue(&store, &episode.id).unwrap();
                 let snapshot = store.podcast_download(&episode.id).unwrap().unwrap();
                 crate::podcast::download::scheduled(&config, &snapshot, &stop)
             } else {
@@ -966,7 +930,7 @@ mod tests {
             );
             assert_eq!(std::fs::read(&blocked).unwrap(), b"not a directory");
             let mut runtime = Runtime {
-                scan: Instant::now(),
+                scan: Some(Instant::now()),
                 scan_task: Some(
                     Background::start("test-podcast-scan", move |_| Ok((vec![failed], vec![])))
                         .unwrap(),
@@ -1016,7 +980,7 @@ mod tests {
                 .podcast_subscribe(&preview, &preview.feed.url)
                 .unwrap();
             let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
-            Runtime::enqueue(&store, &episode.id).unwrap();
+            super::download::enqueue(&store, &episode.id).unwrap();
             let snapshot = store.podcast_download(&episode.id).unwrap().unwrap();
             let mut current = snapshot.clone();
             current.state = state.into();
@@ -1026,7 +990,7 @@ mod tests {
             }
             store.podcast_save_download(&current).unwrap();
             let mut runtime = Runtime {
-                scan: Instant::now(),
+                scan: Some(Instant::now()),
                 scan_task: Some(
                     Background::start("test-podcast-scan", move |_| Ok((vec![snapshot], vec![])))
                         .unwrap(),

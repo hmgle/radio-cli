@@ -107,7 +107,7 @@ pub(super) fn picker(pending: &mut VecDeque<Event>) -> ImagePicker {
     )
 }
 
-fn tmux_font(report: &str) -> Option<FontSize> {
+pub(super) fn tmux_font(report: &str) -> Option<FontSize> {
     // A pane's DA1 says nothing about the attached terminal. Require the
     // server's build flag (tmux 3.6+) and the client's applied Sixel feature;
     // older servers cannot reliably report whether Sixel was compiled in.
@@ -128,7 +128,7 @@ fn tmux_font(report: &str) -> Option<FontSize> {
     Some(font)
 }
 
-fn query(
+pub(super) fn query(
     input: &mut impl AsRawFd,
     output: &mut (impl Write + AsRawFd),
     timeout: Duration,
@@ -154,15 +154,22 @@ fn query(
             .as_millis()
             .max(1)
             .min(i32::MAX as u128) as i32;
+        let check_syscall =
+            |ret: isize, sequence: &[u8], pending: &mut VecDeque<Event>| -> io::Result<bool> {
+                if ret >= 0 {
+                    return Ok(false);
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    return Ok(true);
+                }
+                replay(sequence, pending);
+                Err(error)
+            };
         // No other code reads stdin until this function has returned.
         let ready = unsafe { libc::poll(&raw mut descriptor, 1, millis) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            replay(&sequence, pending);
-            return Err(error);
+        if check_syscall(ready as isize, &sequence, pending)? {
+            continue;
         }
         if ready == 0 || descriptor.revents & libc::POLLIN == 0 {
             break;
@@ -174,13 +181,8 @@ fn query(
         // directly and would never see those buffered keys. Use an unbuffered
         // read on the same descriptor instead.
         let count = unsafe { libc::read(input.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
-        if count < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            replay(&sequence, pending);
-            return Err(error);
+        if check_syscall(count, &sequence, pending)? {
+            continue;
         }
         if count == 0 {
             break;

@@ -367,11 +367,19 @@ impl Config {
 }
 
 pub fn validate_url(value: &str) -> Result<()> {
-    let url = reqwest::Url::parse(value).context(DomainError::new(ErrorCode::InvalidUrl))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+    normalized_url(value).map(|_| ())
+}
+
+pub fn normalized_url(url: &str) -> Result<String> {
+    if url.bytes().any(|b| b.is_ascii_control()) {
         bail!(DomainError::new(ErrorCode::InvalidUrl));
     }
-    Ok(())
+    let mut parsed = reqwest::Url::parse(url).context(DomainError::new(ErrorCode::InvalidUrl))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        bail!(DomainError::new(ErrorCode::InvalidUrl));
+    }
+    parsed.set_fragment(None);
+    Ok(parsed.into())
 }
 
 #[cfg(test)]

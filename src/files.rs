@@ -1,5 +1,51 @@
-use anyhow::Result;
-use std::{fs, path::Path};
+use anyhow::{Context, Result};
+use std::{fs, io, io::Write, path::Path};
+
+/// Atomically write `data` to `path` via a unique temporary sibling, syncing
+/// before rename and cleaning up the temp file on any error.
+pub(crate) fn write_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> Result<()> {
+    let dir = path.parent().context("missing parent directory")?;
+    let temp = dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        if let Some(mode) = mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+/// Open an existing regular file without following symlinks or blocking on FIFOs.
+/// Returns `Ok(None)` when missing, inaccessible, a symlink (`ELOOP`), or a FIFO (`ENXIO`).
+pub(crate) fn open_nofollow_nonblock(path: &Path) -> io::Result<Option<fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) || matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
 
 pub(crate) fn open_private_directory(path: &Path) -> std::io::Result<fs::File> {
     use std::{

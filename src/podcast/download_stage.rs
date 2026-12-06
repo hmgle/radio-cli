@@ -79,21 +79,8 @@ impl Stage {
     // reservation UUID. A rollback leaves this proof available to the next
     // process even when the filesystem does not support extended attributes.
     fn has_reservation_token(&self, path: &Path) -> io::Result<bool> {
-        let file = match fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) || matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)) =>
-            {
-                return Ok(false);
-            }
-            Err(e) => return Err(e),
+        let Some(file) = crate::files::open_nofollow_nonblock(path)? else {
+            return Ok(false);
         };
         let meta = file.metadata()?;
         let mut bytes = [0; 16];

@@ -1,5 +1,5 @@
 //! A single catalog reader keeps SQLite work out of the media owner loop.
-use super::{LocatedStation, PagePhase, PageState, View};
+use super::{LocatedStation, PagePhase, PageRows, View};
 use crate::{
     model::{FacetKind, Filter, Recording, Sort, Station},
     store::{ListRevision, Store},
@@ -413,8 +413,7 @@ fn run(mut store: Store, shared: Arc<Shared>, view: Weak<Mutex<View>>) {
                     }
                     Err(error) => data.map_error = Some(format!("{error:#}")),
                 }
-                data.revision += 1;
-                data.immediate_revision += 1;
+                data.bump();
             }
 
             Request::Page(generation, page) => {
@@ -436,89 +435,59 @@ fn run(mut store: Store, shared: Arc<Shared>, view: Weak<Mutex<View>>) {
                     continue;
                 }
                 match result {
-                    Ok(rows) => {
+                    Ok(rows) => data.apply_page(
+                        page.filter.clone(),
+                        rows.filter,
                         if page.filter.recordings {
-                            data.recordings = Arc::new(rows.recordings);
-                            data.recordings_total = rows.total;
-                            data.recordings_revision += 1;
+                            PageRows::Recordings(rows.recordings)
                         } else {
-                            data.rows = Arc::new(rows.stations);
-                            data.total = rows.total;
-                            data.backups = Default::default();
-                            data.backups_errors = Default::default();
-                            data.rows_revision += 1;
-                        }
-                        data.filter = rows.filter;
-                        data.page = Some(PageState {
-                            generation,
-                            requested: page.filter,
-                            phase: PagePhase::Ready,
-                        });
-                        data.catalog_note = page.note;
-                        data.page_succeeded();
-                    }
-                    Err(error) => {
-                        data.fail_page(&page.filter, format!("{error:#}"));
-                    }
+                            PageRows::Stations(rows.stations)
+                        },
+                        rows.total,
+                        generation,
+                        page.note,
+                    ),
+                    Err(error) => data.fail_page(&page.filter, format!("{error:#}")),
                 }
-                data.revision += 1;
-                data.immediate_revision += 1;
             }
             Request::Locate(generation, uuid, request, limit, episode) => {
-                if episode {
-                    let result = cancellation.and_then(|()| {
-                        store.read_snapshot(|store| {
-                            let e = store.podcast_episode(&uuid)?;
-                            let position = store
-                                .podcast_episode_position(&e.feed_id, &e.id)?
-                                .ok_or_else(|| {
-                                    crate::podcast::error(crate::t!("podcast_not_found"))
-                                })?;
-                            let limit = limit.clamp(1, 1000);
-                            Ok((e.feed_id, position / limit * limit))
-                        })
-                    });
+                let publish = |apply: &mut dyn FnMut(&mut View)| -> bool {
                     let Some(view) = view.upgrade() else {
-                        return;
+                        return false;
                     };
                     let mut data = view.lock().unwrap();
-                    if shared.stop.load(Ordering::Acquire)
-                        || shared.pending.lock().unwrap().locate_generation != generation
+                    if !shared.stop.load(Ordering::Acquire)
+                        && shared.pending.lock().unwrap().locate_generation == generation
                     {
-                        continue;
+                        apply(&mut data);
+                        data.bump();
                     }
-                    data.located_episode = Some((request, result.map_err(|e| format!("{e:#}"))));
-                    data.revision += 1;
-                    data.immediate_revision += 1;
-                    continue;
-                }
-                let mut filter = Filter {
-                    limit: limit.clamp(1, 1000),
-                    ..Filter::default()
+                    true
                 };
-                let result = cancellation
-                    .and_then(|()| store.station_position(&uuid, &filter))
-                    .and_then(|position| {
-                        let position = position
-                            .ok_or_else(|| anyhow::anyhow!(crate::t!("jump_unavailable")))?;
-                        filter.offset = position / filter.limit * filter.limit;
-                        Ok(filter)
+                if episode {
+                    let result = cancellation.and_then(|()| {
+                        store.read_snapshot(|store| super::locate_episode_page(store, &uuid, limit))
                     });
-                let Some(view) = view.upgrade() else {
-                    return;
-                };
-                let mut data = view.lock().unwrap();
-                if shared.stop.load(Ordering::Acquire)
-                    || shared.pending.lock().unwrap().locate_generation != generation
-                {
+                    if !publish(&mut |data| {
+                        data.located_episode = Some((
+                            request,
+                            result.as_ref().cloned().map_err(|e| format!("{e:#}")),
+                        ));
+                    }) {
+                        return;
+                    }
                     continue;
                 }
-                data.located = Some(LocatedStation {
-                    request,
-                    filter: result.map_err(|e| format!("{e:#}")),
-                });
-                data.revision += 1;
-                data.immediate_revision += 1;
+                let result =
+                    cancellation.and_then(|()| super::locate_station_filter(&store, &uuid, limit));
+                if !publish(&mut |data| {
+                    data.located = Some(LocatedStation {
+                        request,
+                        filter: result.as_ref().cloned().map_err(|e| format!("{e:#}")),
+                    });
+                }) {
+                    return;
+                }
             }
             Request::Facets(generation, selected, prefix) => {
                 let kind = [FacetKind::Country, FacetKind::Language, FacetKind::Tag][selected];
@@ -542,8 +511,7 @@ fn run(mut store: Store, shared: Arc<Shared>, view: Weak<Mutex<View>>) {
                         data.facets_error = Some(message);
                     }
                 }
-                data.revision += 1;
-                data.immediate_revision += 1;
+                data.bump();
             }
         }
     }
@@ -552,6 +520,7 @@ fn run(mut store: Store, shared: Arc<Shared>, view: Weak<Mutex<View>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::worker::PageState;
     use crate::{
         engine::Engine,
         tui::{command::Command, worker},

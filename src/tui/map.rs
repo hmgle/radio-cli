@@ -117,24 +117,16 @@ impl State {
         }
         // Move by cells, whose widths can differ by one microdegree, instead
         // of accumulating a truncated distance that can leave the cursor behind.
-        let cell = self.bounds.cell(
+        self.cursor = self.cell_center(
             col.clamp(0, columns - 1) as usize,
             row.clamp(0, rows - 1) as usize,
-            self.size.0,
-            self.size.1,
-        );
-        self.cursor = (
-            (cell.x + cell.width / 2) % WORLD_WIDTH,
-            cell.y + cell.height / 2,
         );
     }
     pub fn point(&self, col: u16, row: u16) -> (i64, i64) {
-        let cell = self.bounds.cell(
-            (col - self.area.x) as usize,
-            (row - self.area.y) as usize,
-            self.size.0,
-            self.size.1,
-        );
+        self.cell_center((col - self.area.x) as usize, (row - self.area.y) as usize)
+    }
+    fn cell_center(&self, col: usize, row: usize) -> (i64, i64) {
+        let cell = self.bounds.cell(col, row, self.size.0, self.size.1);
         (
             (cell.x + cell.width / 2) % WORLD_WIDTH,
             cell.y + cell.height / 2,
@@ -142,19 +134,24 @@ impl State {
     }
 }
 
-/// Scanline even-odd fill of all polygon rings. Geometry stays in read-only
-/// binary storage; scratch space is bounded by vertex count and viewport size.
-pub(super) fn raster(bounds: GeoBounds, columns: usize, rows: usize) -> Vec<char> {
-    let data = include_bytes!("map/land.bin");
-    let width = columns * 2;
-    let height = rows * 4;
-    let mut masks = vec![0u8; columns * rows];
-    let mut crossings = Vec::with_capacity(256);
-    let bits = [[1u8, 8], [2, 16], [4, 32], [64, 128]];
-    for py in 0..height {
-        crossings.clear();
-        let lat = 90_000_000.0
-            - (bounds.y as f64 + (py as f64 + 0.5) * bounds.height as f64 / height as f64);
+struct LandEdge {
+    p0: (f64, f64),
+    p1: (f64, f64),
+    min_lat: f64,
+    max_lat: f64,
+}
+
+struct LandRing {
+    min_lat: f64,
+    max_lat: f64,
+    edges: Vec<LandEdge>,
+}
+
+fn land_rings() -> &'static [LandRing] {
+    static RINGS: std::sync::OnceLock<Vec<LandRing>> = std::sync::OnceLock::new();
+    RINGS.get_or_init(|| {
+        let data = include_bytes!("map/land.bin");
+        let mut rings = Vec::new();
         let mut offset = 0;
         while offset < data.len() {
             let count = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
@@ -166,35 +163,110 @@ pub(super) fn raster(bounds: GeoBounds, columns: usize, rows: usize) -> Vec<char
                     i32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) as f64,
                 )
             };
+            let mut min_lat = f64::INFINITY;
+            let mut max_lat = f64::NEG_INFINITY;
+            let mut edges = Vec::with_capacity(count);
             let mut previous = point(count - 1);
             for i in 0..count {
                 let current = point(i);
-                if (current.1 > lat) != (previous.1 > lat) {
-                    crossings.push(
-                        current.0
-                            + (lat - current.1) * (previous.0 - current.0)
-                                / (previous.1 - current.1),
-                    );
+                min_lat = min_lat.min(current.1);
+                max_lat = max_lat.max(current.1);
+                if current.1 != previous.1 {
+                    edges.push(LandEdge {
+                        p0: previous,
+                        p1: current,
+                        min_lat: previous.1.min(current.1),
+                        max_lat: previous.1.max(current.1),
+                    });
                 }
                 previous = current;
             }
+            rings.push(LandRing {
+                min_lat,
+                max_lat,
+                edges,
+            });
             offset += count * 8;
         }
+        rings
+    })
+}
+
+/// Scanline even-odd fill of all polygon rings using pre-decoded bounding-box
+/// culling and edge-major scanline bucketing for bit-identical Braille output.
+pub(super) fn raster(bounds: GeoBounds, columns: usize, rows: usize) -> Vec<char> {
+    let width = columns * 2;
+    let height = rows * 4;
+    let mut masks = vec![0u8; columns * rows];
+    if width == 0 || height == 0 {
+        return vec![' '; columns * rows];
+    }
+    let bh = bounds.height as f64;
+    let bw = bounds.width as f64;
+    let h_f = height as f64;
+    let w_f = width as f64;
+    let by = bounds.y as f64;
+    let bx = bounds.x as f64;
+    let lat_for = |py: usize| 90_000_000.0 - (by + (py as f64 + 0.5) * bh / h_f);
+    let top_lat = lat_for(0);
+    let bot_lat = lat_for(height - 1);
+    let inv_step = h_f / bh;
+    let mut scanlines: Vec<Vec<f64>> = vec![Vec::new(); height];
+
+    for ring in land_rings() {
+        if ring.max_lat < bot_lat || ring.min_lat > top_lat {
+            continue;
+        }
+        for edge in &ring.edges {
+            if edge.max_lat < bot_lat || edge.min_lat > top_lat {
+                continue;
+            }
+            // lat(py) = 90e6 - (by + (py + 0.5) * bh / height) decreases with py.
+            let py_f_lo = (90_000_000.0 - edge.max_lat - by) * inv_step - 0.5;
+            let py_f_hi = (90_000_000.0 - edge.min_lat - by) * inv_step - 0.5;
+            let py_start = (py_f_lo.floor() as isize - 1).max(0) as usize;
+            let py_end = (py_f_hi.ceil() as isize + 1).min(height as isize - 1);
+            if py_end < py_start as isize {
+                continue;
+            }
+            let previous = edge.p0;
+            let current = edge.p1;
+            let dx = previous.0 - current.0;
+            let dy = previous.1 - current.1;
+            for (py, bucket) in scanlines
+                .iter_mut()
+                .enumerate()
+                .take(py_end as usize + 1)
+                .skip(py_start)
+            {
+                let lat = lat_for(py);
+                if (current.1 > lat) != (previous.1 > lat) {
+                    bucket.push(current.0 + (lat - current.1) * dx / dy);
+                }
+            }
+        }
+    }
+
+    let bits = [[1u8, 8], [2, 16], [4, 32], [64, 128]];
+    for (py, crossings) in scanlines.iter_mut().enumerate() {
+        if crossings.is_empty() {
+            continue;
+        }
         crossings.sort_unstable_by(f64::total_cmp);
+        let row_base = (py / 4) * columns;
+        let row_bits = bits[py % 4];
         for span in crossings.as_chunks::<2>().0 {
             for wrap in [-1, 0, 1] {
-                let left =
-                    span[0] + 180_000_000.0 + wrap as f64 * WORLD_WIDTH as f64 - bounds.x as f64;
-                let right =
-                    span[1] + 180_000_000.0 + wrap as f64 * WORLD_WIDTH as f64 - bounds.x as f64;
-                let start = (left * width as f64 / bounds.width as f64 - 0.5)
-                    .ceil()
-                    .clamp(0.0, width as f64) as usize;
-                let end = (right * width as f64 / bounds.width as f64 - 0.5)
-                    .ceil()
-                    .clamp(0.0, width as f64) as usize;
+                let shift = 180_000_000.0 + wrap as f64 * WORLD_WIDTH as f64 - bx;
+                let left = span[0] + shift;
+                let right = span[1] + shift;
+                if right <= 0.0 || left >= bw {
+                    continue;
+                }
+                let start = (left * w_f / bw - 0.5).ceil().clamp(0.0, w_f) as usize;
+                let end = (right * w_f / bw - 0.5).ceil().clamp(0.0, w_f) as usize;
                 for px in start..end {
-                    masks[(py / 4) * columns + px / 2] |= bits[py % 4][px % 2];
+                    masks[row_base + px / 2] |= row_bits[px % 2];
                 }
             }
         }

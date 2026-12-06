@@ -1,4 +1,5 @@
 //! Finite episode captions use media time, never the live capture clock.
+pub use super::Transcript;
 use super::{Episode, EpisodeMedia, error};
 use crate::{
     config::Config,
@@ -11,7 +12,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -22,13 +23,6 @@ use std::{
 pub(crate) const DOWNLOADING: u64 = u64::MAX;
 
 const LIMIT: u64 = 10 * 1024 * 1024;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Transcript {
-    pub url: String,
-    pub mime: String,
-    pub language: Option<String>,
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Cache {
@@ -119,27 +113,16 @@ pub(super) fn save(
     {
         return Ok(existing);
     }
-    let tmp = p.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let data = serde_json::to_vec(&Cache {
-            version: 1,
-            media: episode.media(),
-            source,
-            segments: segments.clone(),
-        })?;
-        ensure!(data.len() as u64 <= LIMIT, invalid());
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
-        check(stop)?;
-        fs::rename(&tmp, &p)?;
-        Ok(segments)
-    })();
-    let _ = fs::remove_file(tmp);
-    result
+    let data = serde_json::to_vec(&Cache {
+        version: 1,
+        media: episode.media(),
+        source,
+        segments: segments.clone(),
+    })?;
+    ensure!(data.len() as u64 <= LIMIT, invalid());
+    check(stop)?;
+    crate::files::write_atomic(&p, &data, None)?;
+    Ok(segments)
 }
 
 /// SRT and WebVTT cues. Layout/style metadata is ignored; text is always plain.
@@ -164,12 +147,16 @@ pub fn parse(data: &[u8]) -> Result<Vec<Segment>> {
         let start_ms = timestamp(start.trim())?;
         let end_ms = timestamp(end.split_whitespace().next().ok_or_else(invalid)?)?;
         let body = lines[index + 1..].join("\n");
-        let body = scraper::Html::parse_fragment(&body)
-            .root_element()
-            .text()
-            .collect::<Vec<_>>()
-            .join("");
-        let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = if super::feed::is_plain_text(&body) {
+            super::feed::collapse_whitespace(&body)
+        } else {
+            let stripped = scraper::Html::parse_fragment(&body)
+                .root_element()
+                .text()
+                .collect::<Vec<_>>()
+                .join("");
+            super::feed::collapse_whitespace(&stripped)
+        };
         segments.push(Segment {
             epoch: 0,
             start_ms,
@@ -190,13 +177,20 @@ fn timestamp(s: &str) -> Result<u64> {
         let value = if i + 1 == fields.len() {
             let (whole, fraction) = part.split_once('.').ok_or_else(invalid)?;
             ensure!(
-                fraction.len() == 3 && fraction.bytes().all(|c| c.is_ascii_digit()),
+                !whole.is_empty()
+                    && whole.bytes().all(|c| c.is_ascii_digit())
+                    && fraction.len() == 3
+                    && fraction.bytes().all(|c| c.is_ascii_digit()),
                 invalid()
             );
             let seconds = whole.parse::<u64>().map_err(|_| invalid())?;
             ensure!(seconds < 60, invalid());
             seconds * 1000 + fraction.parse::<u64>().map_err(|_| invalid())?
         } else {
+            ensure!(
+                !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()),
+                invalid()
+            );
             let n = part.parse::<u64>().map_err(|_| invalid())?;
             ensure!(i == 0 && fields.len() == 3 || n < 60, invalid());
             n.checked_mul(1000).ok_or_else(invalid)?

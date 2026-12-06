@@ -81,10 +81,7 @@ impl Completions {
                     }
                 }
                 Err(error) => {
-                    let busy = error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
-                        matches!(e, rusqlite::Error::SqliteFailure(code, _)
-                            if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
-                    });
+                    let busy = Store::is_busy(&error);
                     let pending = self.pending.front_mut().unwrap();
                     pending.retry_at = Instant::now()
                         + if busy {

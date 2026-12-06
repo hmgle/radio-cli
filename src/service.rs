@@ -9,26 +9,33 @@ use anyhow::{Result, bail};
 mod diagnostics;
 pub(crate) use diagnostics::doctor_report;
 
-#[derive(Clone)]
+#[derive(Clone, clap::Subcommand)]
 pub enum StationCommand {
     Add {
         name: String,
         url: String,
+        #[arg(long = "backup-url")]
         backups: Vec<String>,
     },
     Edit {
         uuid: String,
+        #[arg(long)]
         name: Option<String>,
+        #[arg(long)]
         url: Option<String>,
+        #[arg(long = "backup-url")]
         backups: Vec<String>,
     },
     Remove {
         uuid: String,
+        #[arg(long)]
         keep_references: bool,
     },
     Backups {
         uuid: String,
+        #[arg(long)]
         add: Vec<String>,
+        #[arg(long)]
         remove: Vec<String>,
     },
 }
@@ -74,12 +81,7 @@ pub fn change_station(store: &mut Store, command: StationCommand) -> Result<Stat
     })
 }
 
-pub fn normalized_url(url: &str) -> Result<String> {
-    validate_url(url)?;
-    let mut parsed = reqwest::Url::parse(url)?;
-    parsed.set_fragment(None);
-    Ok(parsed.into())
-}
+pub use crate::config::normalized_url;
 
 pub fn add_station(
     store: &mut Store,

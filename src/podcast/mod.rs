@@ -3,7 +3,7 @@ mod commands;
 pub mod directory;
 mod extras;
 mod library;
-pub use extras::{Bookmark, Chapter, ShowSettings};
+pub use extras::Bookmark;
 pub use library::LibraryQuery;
 pub(crate) mod direct;
 mod download;
@@ -15,12 +15,38 @@ mod feed;
 mod storage;
 pub mod transcript;
 use crate::error::{DomainError, ErrorCode};
-pub use commands::{Action, DownloadAction, QueueAction, manage};
+pub use commands::{Action, DownloadAction, manage};
 pub(crate) use download::set_cli_progress;
 pub use download::{download, download_path};
 pub use feed::{Preview, discover, fetch, search};
 use serde::{Deserialize, Serialize};
-pub use transcript::Transcript;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transcript {
+    pub url: String,
+    pub mime: String,
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Chapter {
+    pub title: String,
+    pub position_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShowSettings {
+    pub speed: Option<f64>,
+    pub sort: Option<String>,
+    pub skip_back: Option<u32>,
+    pub skip_forward: Option<u32>,
+    pub skip_intro: u32,
+    pub skip_outro: u32,
+    pub completion_seconds: u32,
+    pub auto_download: bool,
+    pub auto_cleanup: bool,
+}
 
 pub(crate) fn error(detail: &str) -> anyhow::Error {
     DomainError::new(ErrorCode::PodcastFailed)
@@ -207,8 +233,94 @@ pub(crate) use storage::migrate_episode_order;
 pub(crate) use storage::migrate_library;
 pub(crate) use storage::register_functions;
 
-pub use commands::{parse_time, refresh, valid_speed};
+pub use commands::{parse_time, refresh};
 
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum QueueAction {
+    Start {
+        id: String,
+        #[arg(long)]
+        auto_next: bool,
+    },
+    Next {
+        id: String,
+        #[arg(skip)]
+        after: Option<String>,
+    },
+    List,
+    Add {
+        id: String,
+    },
+    Remove {
+        id: String,
+    },
+    Move {
+        id: String,
+        position: usize,
+    },
+    #[command(skip)]
+    MoveAdjacent {
+        id: String,
+        up: bool,
+    },
+    Clear,
+    Play {
+        #[arg(long)]
+        auto_next: bool,
+    },
+}
+
+pub fn valid_speed(rate: f64) -> anyhow::Result<f64> {
+    if !rate.is_finite() || !(0.5..=3.).contains(&rate) {
+        return Err(error(crate::t!("podcast_invalid_speed")));
+    }
+    Ok(rate)
+}
+
+pub(super) fn page_result<T: Serialize>(
+    items: &[T],
+    total: usize,
+    p: crate::model::Page,
+) -> serde_json::Value {
+    serde_json::json!({
+        "items": items,
+        "total": total,
+        "offset": p.offset,
+        "limit": if p.all { None } else { Some(p.limit) },
+        "has_more": p.offset.saturating_add(items.len()) < total,
+    })
+}
+
+pub(super) fn episode_details(
+    e: &Episode,
+    feed_title: &str,
+    author: &str,
+    saved: bool,
+    queued: bool,
+    download: Option<&Download>,
+    is_file: impl FnOnce(&str) -> bool,
+) -> serde_json::Value {
+    let mut value = serde_json::json!(e);
+    value["author"] = serde_json::json!(author);
+    value["feed_title"] = serde_json::json!(feed_title);
+    value["saved"] = serde_json::json!(saved);
+    value["queued"] = serde_json::json!(queued);
+    if let Some(d) = download {
+        value["download_state"] = serde_json::json!(if d.phase() == DownloadState::Complete
+            && d.offline_path_if(e, is_file).is_none()
+        {
+            "stale"
+        } else {
+            &d.state
+        });
+    }
+    value
+}
+
+#[cfg(test)]
+pub(crate) use commands::opml_for_test;
+#[cfg(test)]
+pub(crate) use feed::{parse as parse_feed_for_test, parse_reader_for_test};
 pub(crate) mod progressive;
 mod runtime;
 pub(crate) use runtime::{BrowsePage, BrowseSnapshot, Runtime};

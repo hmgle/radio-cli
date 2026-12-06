@@ -33,15 +33,14 @@ impl Store {
     /// only for the same database and filter; read rows in the same snapshot
     /// when coupling a key to cached query results.
     pub fn list_revision(&self, filter: &Filter) -> Result<ListRevision> {
-        let revisions = self.conn.query_row(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT
                 (SELECT n FROM content_revisions WHERE name='stations'),
                 (SELECT n FROM content_revisions WHERE name='favorites'),
                 (SELECT n FROM content_revisions WHERE name='history'),
                 (SELECT n FROM content_revisions WHERE name='recordings')",
-            [],
-            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
         )?;
+        let revisions = stmt.query_row([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))?;
         Ok(ListRevision(if filter.recordings {
             [0, 0, 0, revisions[3]]
         } else {
