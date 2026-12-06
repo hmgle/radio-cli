@@ -272,7 +272,8 @@ impl Engine {
         }
         let podcast_speed = store
             .meta("podcast_speed")?
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|&v| crate::podcast::valid_speed(v).is_ok())
             .unwrap_or(1.);
         let podcast_auto_next = store.meta("podcast_auto_next")?.as_deref() == Some("on");
         let recovery_warnings = recorder::recover(&store)?;
@@ -364,7 +365,11 @@ impl Engine {
     }
 
     pub fn play_episode(&mut self, id: &str, from_start: bool, speed: Option<f64>) -> Result<()> {
-        if self.podcast_runtime.cleaning(id) {
+        let resolved = self.store().podcast_episode_id(id).ok();
+        if self
+            .podcast_runtime
+            .cleaning(resolved.as_deref().unwrap_or(id))
+        {
             anyhow::bail!(crate::t!("podcast_download_busy"));
         }
         self.playback.play_episode(
@@ -393,7 +398,7 @@ impl Engine {
     pub fn podcast_speed(&mut self, rate: f64) -> Result<()> {
         crate::podcast::valid_speed(rate)?;
         if let Some(p) = self.playback.player.as_mut()
-            && self.playback.episode.is_some()
+            && (self.playback.episode.is_some() || self.playback.direct_episode.is_some())
         {
             p.request(serde_json::json!(["set_property", "speed", rate]))?;
         }
@@ -526,11 +531,14 @@ impl Engine {
             Action::Sleep { value } => self.playback.set_sleep(&mut self.session, &value),
             Action::Jump { id, time } => {
                 let target = crate::podcast::parse_time(&time)?;
-                if self.status().episode.as_ref().is_some_and(|e| e.id == id) {
+                if self.status().playing()
+                    && self.status().episode.as_ref().is_some_and(|e| e.id == id)
+                {
                     self.seek_episode(target)
                 } else {
                     self.play_episode(&id, false, None)?;
                     self.playback.episode.as_mut().unwrap().position_ms = target;
+                    self.session.status.episode = self.playback.episode.clone();
                     self.playback.seek = playback::EpisodeSeek::from_position(target);
                     Ok(())
                 }

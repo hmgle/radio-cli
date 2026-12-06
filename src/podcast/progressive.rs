@@ -20,6 +20,7 @@ use std::{
 
 const WINDOW: u64 = 15_000;
 const CONTEXT: u64 = 1_000;
+const MAX_WINDOW_INDEX: u64 = (u64::MAX - WINDOW - CONTEXT) / WINDOW;
 const CACHE_LIMIT: usize = 10 * 1024 * 1024;
 
 pub(crate) struct Captions {
@@ -105,14 +106,16 @@ struct Partial {
 }
 impl Partial {
     fn next(&self, position: u64) -> Option<u64> {
-        let from = position / WINDOW;
-        let limit = self.end_ms.map(|end| end.div_ceil(WINDOW));
+        let from = (position / WINDOW).min(MAX_WINDOW_INDEX);
+        let limit = self
+            .end_ms
+            .map(|end| end.div_ceil(WINDOW).min(MAX_WINDOW_INDEX + 1));
         if limit.is_none_or(|end| from < end) {
             let mut index = from;
-            while self.windows.contains(&index) {
+            while index <= MAX_WINDOW_INDEX && self.windows.contains(&index) {
                 index += 1;
             }
-            if limit.is_none_or(|end| index < end) {
+            if index <= MAX_WINDOW_INDEX && limit.is_none_or(|end| index < end) {
                 return Some(index);
             }
         }
@@ -165,7 +168,7 @@ fn read(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
         }
     }
     ensure!(
-        partial.windows.len() <= 100_000 && partial.windows.iter().all(|i| *i <= u64::MAX / WINDOW),
+        partial.windows.len() <= 100_000 && partial.windows.iter().all(|i| *i <= MAX_WINDOW_INDEX),
         error(crate::t!("podcast_subtitle_invalid"))
     );
     transcript::validate(&mut partial.segments)?;

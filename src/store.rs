@@ -282,7 +282,7 @@ impl Store {
             s.stationuuid,
             s.name,
             s.search_text(),
-            s.countrycode.to_uppercase(),
+            s.countrycode.trim().to_uppercase(),
             format!(",{languages},"),
             format!(",{},", normalize(&s.tags)),
             s.bitrate,
@@ -601,7 +601,7 @@ impl Store {
         }
         if let Some(country) = &filter.country {
             clauses.push("s.country=?".into());
-            args.push(country.to_uppercase().into());
+            args.push(country.trim().to_uppercase().into());
         }
         for (col, value) in [("languages", &filter.language), ("tags", &filter.tag)] {
             if let Some(value) = value {
@@ -751,10 +751,15 @@ impl Store {
         use crate::model::Sort;
         let (conditions, mut args, source) = self.conditions(filter);
         if !filter.history && matches!(filter.sort, Sort::Clickcount | Sort::Bitrate | Sort::Name) {
-            let tx = self.conn.unchecked_transaction()?;
+            let tx = self
+                .conn
+                .is_autocommit()
+                .then(|| self.conn.unchecked_transaction())
+                .transpose()?;
+            let conn = tx.as_deref().unwrap_or(&self.conn);
             let mut target_args = args.clone();
             target_args.push(uuid.to_owned().into());
-            let target = tx
+            let target = conn
                 .query_row(
                     &format!(
                         "SELECT s.popularity,s.bitrate,s.name FROM {source}
@@ -776,7 +781,7 @@ impl Store {
             let count = |predicate: &str, values: Vec<Value>| -> Result<usize> {
                 let mut values_with_filter = args.clone();
                 values_with_filter.extend(values);
-                Ok(tx
+                Ok(conn
                     .prepare_cached(&format!(
                         "SELECT count(*) FROM {source}
                     WHERE {conditions} AND ({predicate})"
@@ -803,7 +808,9 @@ impl Store {
                         vec![value.into(), name.into(), uuid.to_owned().into()],
                     )?
             };
-            tx.commit()?;
+            if let Some(tx) = tx {
+                tx.commit()?;
+            }
             return Ok(Some(position));
         }
         let order = Self::search_order(filter);

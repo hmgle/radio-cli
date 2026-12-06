@@ -122,7 +122,8 @@ impl PlaybackController {
             return Ok(());
         }
         let minutes: u64 = value
-            .trim_start_matches('+')
+            .strip_prefix('+')
+            .unwrap_or(value)
             .parse()
             .map_err(|_| crate::podcast::error(crate::t!("podcast_invalid_time")))?;
         if !(1..=1440).contains(&minutes) {
@@ -745,10 +746,10 @@ impl PlaybackController {
                                         .observed_duration_ms
                                         .or(self.episode.as_ref().unwrap().duration_ms);
                                     if advancing
+                                        && !self.episode.as_ref().unwrap().completed
                                         && duration.is_some_and(|d| {
                                             d > 0
-                                                && pos < d
-                                                && d - pos
+                                                && d.saturating_sub(pos)
                                                     <= u64::from(
                                                         self.show_settings.completion_seconds,
                                                     ) * 1000

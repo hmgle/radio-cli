@@ -156,7 +156,7 @@ impl Runtime {
             }
         }
         if let Action::Subtitles { ref id, .. } = action
-            && self.cleaning(id)
+            && (self.cleaning(id) || self.downloads.contains_key(id))
         {
             return Err(error(crate::t!("podcast_download_busy")));
         }

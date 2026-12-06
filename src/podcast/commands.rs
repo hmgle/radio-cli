@@ -731,12 +731,19 @@ pub(super) fn manage_with_files(
             let mut text = String::from(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><opml version=\"2.0\"><head><title>radio-cli</title></head><body>",
             );
+            let xml_safe = |value: &str| {
+                let cleaned: String = value
+                    .chars()
+                    .filter(|&c| c >= '\x20' || matches!(c, '\t' | '\n' | '\r'))
+                    .collect();
+                quick_xml::escape::escape(&cleaned).into_owned()
+            };
             for f in &feeds {
                 text.push_str(&format!(
                     "<outline type=\"rss\" text=\"{}\" xmlUrl=\"{}\" htmlUrl=\"{}\"/>",
-                    quick_xml::escape::escape(&f.title),
-                    quick_xml::escape::escape(&f.url),
-                    quick_xml::escape::escape(&f.website)
+                    xml_safe(&f.title),
+                    xml_safe(&f.url),
+                    xml_safe(&f.website)
                 ));
             }
             text.push_str("</body></opml>");

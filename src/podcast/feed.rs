@@ -256,11 +256,21 @@ fn notes(value: &str) -> String {
 // duration and chapter parsing independent of the interactive command grammar.
 fn duration(value: &str) -> Option<u64> {
     let mut seconds = 0f64;
+    let mut count = 0usize;
     for part in value.trim().split(':') {
-        seconds = seconds * 60. + part.parse::<f64>().ok()?;
+        count += 1;
+        if count > 3 {
+            return None;
+        }
+        let n = part.parse::<f64>().ok()?;
+        if !n.is_finite() || n < 0.0 {
+            return None;
+        }
+        seconds = seconds * 60. + n;
     }
-    (seconds.is_finite() && (0.0..=i64::MAX as f64 / 1000.).contains(&seconds))
-        .then_some((seconds * 1000.) as u64)
+    let ms = seconds * 1000.;
+    (ms.is_finite() && (0.0..=(i64::MAX as f64)).contains(&ms))
+        .then_some((ms as u64).min(i64::MAX as u64))
 }
 fn published(value: &str) -> Option<String> {
     let strict = |s: &str| {

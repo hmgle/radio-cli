@@ -1015,6 +1015,7 @@ impl App {
             if self.podcast_request.is_some() && !self.list_ready(view) {
                 return;
             }
+            let items = self.podcast_items(view);
             if view.podcast_page.as_ref().is_some_and(|action| {
                 super::podcast::page_matches(action, &self.podcast_feed, &self.filter)
                     || super::podcast::is_transient(action) && self.list_ready(view)
@@ -1022,17 +1023,17 @@ impl App {
             {
                 self.selected_id = Some(id.clone());
                 self.list
-                    .select(view.podcast_items.iter().position(|item| item.id == id));
+                    .select(items.iter().position(|item| item.id == id));
                 if self.message == crate::t!("jump_loading") {
                     self.message.clear();
                 }
             }
             if let Some(id) = self.selected_id.as_ref()
-                && let Some(index) = view.podcast_items.iter().position(|i| &i.id == id)
+                && let Some(index) = items.iter().position(|i| &i.id == id)
             {
                 self.list.select(Some(index));
             }
-            let len = self.length(view);
+            let len = items.len();
             self.list.select(if len == 0 {
                 None
             } else {
@@ -2382,8 +2383,12 @@ impl App {
                         self.cancel_jump();
                         filter.favorites = self.source == Source::Favorites;
                         filter.history = self.source == Source::History;
-                        if self.source == Source::Recordings {
+                        if self.source == Source::Recordings || self.source.is_podcast() {
                             self.source = Source::Stations;
+                            self.podcast_feed = None;
+                            self.podcast_collection = None;
+                            self.podcast_directory = None;
+                            self.opened_feed_view = OpenedFeedView::Hidden;
                         }
                         filter.geo = self.filter.geo;
                         self.filter = filter;
@@ -2446,6 +2451,7 @@ impl App {
                                     self.focus = Focus::List;
                                 }
                                 Action::List { .. }
+                                | Action::Add { .. }
                                 | Action::Search { .. }
                                 | Action::Browse { .. }
                                 | Action::Categories { .. }
@@ -3119,7 +3125,9 @@ impl App {
                 self.activate_podcast(view, sender);
                 return;
             }
-            if matches!(key.code, KeyCode::Char('f' | 'F' | 'r' | 'y' | 'Y')) {
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('f' | 'F' | 'r' | 'y' | 'Y'))
+            {
                 self.message = crate::t!("podcast_hint").into();
                 return;
             }
@@ -3330,32 +3338,6 @@ impl App {
                 self.recording_error_expanded = !self.recording_error_expanded;
                 self.focus = Focus::Details;
                 self.details_scroll = 0;
-            }
-            KeyCode::Char('F') if self.source.is_podcast() => {
-                self.mode = Mode::Command;
-                self.editor.begin(&format!(
-                    "podcast library all{} --status ",
-                    self.podcast_feed
-                        .as_ref()
-                        .map(|id| format!(" --feed {id}"))
-                        .unwrap_or_default()
-                ));
-            }
-            KeyCode::Char('f') if self.source.is_podcast() => {
-                if self.list_ready(view)
-                    && let Some(item) = self
-                        .podcast_items(view)
-                        .get(self.list.selected().unwrap_or(0))
-                    && matches!(item.kind.as_str(), "episode" | "download")
-                {
-                    self.send(
-                        sender,
-                        Command::Podcast(crate::podcast::Action::Save {
-                            id: item.id.clone(),
-                            remove: item.saved,
-                        }),
-                    );
-                }
             }
             KeyCode::Char('f') if self.source != Source::Recordings => {
                 if let Some(s) = self.selected(view) {

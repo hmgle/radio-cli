@@ -679,7 +679,7 @@ pub(super) fn execute(
         Command::CancelPodcastSubtitles(id) => engine.cancel_podcast_subtitles_for(&id)?,
         Command::Podcast(action) | Command::PodcastRequest { action, .. } => {
             let browse = super::podcast::is_browse(&action);
-            if browse {
+            let previous_browse = if browse {
                 let source = match &action {
                     Action::Downloads { .. } => "podcast_downloads",
                     Action::Queue { .. } => "podcast_queue",
@@ -687,6 +687,13 @@ pub(super) fn execute(
                 };
                 engine.save_preference("pref_source", source)?;
                 let mut data = view.lock().unwrap();
+                let previous = (
+                    data.podcast_browse,
+                    data.podcast_poll.clone(),
+                    data.podcast_pending.clone(),
+                    data.podcast_page.clone(),
+                    data.podcast_items.clone(),
+                );
                 data.podcast_browse = true;
                 data.podcast_poll = action.polls_browse().then(|| PodcastPoll {
                     action: action.clone(),
@@ -699,12 +706,19 @@ pub(super) fn execute(
                 data.podcast_items = Arc::new(vec![]);
                 data.revision += 1;
                 engine.cancel_podcast_browse();
-            }
+                Some(previous)
+            } else {
+                None
+            };
             if let Err(error) = engine.podcast_action(action) {
-                if browse {
+                if let Some((was_browse, poll, pending, page, items)) = previous_browse {
                     let mut data = view.lock().unwrap();
-                    data.podcast_pending = None;
-                    data.podcast_browse = false;
+                    data.podcast_browse = was_browse;
+                    data.podcast_poll = poll;
+                    data.podcast_pending = pending;
+                    data.podcast_page = page;
+                    data.podcast_items = items;
+                    data.revision += 1;
                 }
                 return Err(error);
             }

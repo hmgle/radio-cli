@@ -562,7 +562,10 @@ pub(super) fn completion_candidates(
     let Some(command) = words.first().map(String::as_str) else {
         return result;
     };
-    let start = text.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    let start = text
+        .char_indices()
+        .rfind(|&(_, c)| c.is_whitespace())
+        .map_or(0, |(i, c)| i + c.len_utf8());
     let base = &text[..start];
     let prefix = &text[start..];
     let mut values: Vec<String> = vec![];

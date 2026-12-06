@@ -809,11 +809,16 @@ fn run_processes_inner(
                         );
                         if event.lag_ms <= 30000 {
                             let text = crate::clean_text(&event.text);
-                            if !text.is_empty() {
+                            if !text.trim().is_empty() {
+                                let end_ms = if output.is_some() {
+                                    event.end_ms.max(event.start_ms.saturating_add(1))
+                                } else {
+                                    event.end_ms
+                                };
                                 let segment = Segment {
                                     epoch,
                                     start_ms: event.start_ms,
-                                    end_ms: event.end_ms,
+                                    end_ms,
                                     text,
                                 };
                                 if let Some(file) = &mut output {

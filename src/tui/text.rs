@@ -101,6 +101,11 @@ pub(super) fn wrap_words(text: &str, width: usize) -> Vec<&str> {
                     lines.push(&text[start..end]);
                     start = resume;
                     used = self::width(&text[start..index]);
+                    if used + size > width && index > start {
+                        lines.push(&text[start..index]);
+                        start = index;
+                        used = 0;
+                    }
                 }
                 None => {
                     lines.push(&text[start..index]);
@@ -117,30 +122,33 @@ pub(super) fn wrap_words(text: &str, width: usize) -> Vec<&str> {
 
 /// Prefer URL separators near the end of a line, retaining every byte so
 /// continuation lines can be joined back into the original address.
-pub(super) fn wrap_url(mut text: &str, width: usize) -> Vec<&str> {
+pub(super) fn wrap_url(text: &str, width: usize) -> Vec<&str> {
     let width = width.max(1);
     let mut lines = Vec::new();
-    while self::width(text) > width {
-        let head = prefix(text, width);
-        if head.is_empty() {
-            let end = next_boundary(text, 0);
-            lines.push(&text[..end]);
-            text = &text[end..];
-            continue;
+    let mut rest = text;
+    loop {
+        let mut used = 0;
+        let mut split_at = None;
+        let mut sep_end = None;
+        for (index, grapheme) in rest.grapheme_indices(true) {
+            let size = cells(grapheme);
+            if used + size > width {
+                split_at = Some(if index == 0 { grapheme.len() } else { index });
+                break;
+            }
+            if matches!(grapheme, "/" | "?" | "&" | "=" | "#" | "-") && used >= width / 2 {
+                sep_end = Some(index + grapheme.len());
+            }
+            used += size;
         }
-        let end = head
-            .char_indices()
-            .rev()
-            .find(|(at, c)| {
-                matches!(c, '/' | '?' | '&' | '=' | '#' | '-')
-                    && self::width(&head[..*at]) >= width / 2
-            })
-            .map_or(head.len(), |(at, c)| at + c.len_utf8());
-        lines.push(&text[..end]);
-        text = &text[end..];
+        let Some(limit) = split_at else {
+            lines.push(rest);
+            return lines;
+        };
+        let end = sep_end.unwrap_or(limit);
+        lines.push(&rest[..end]);
+        rest = &rest[end..];
     }
-    lines.push(text);
-    lines
 }
 
 /// Longest prefix of whole graphemes that fits in `limit` bytes.

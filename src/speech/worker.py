@@ -98,8 +98,10 @@ def run_file(source, vad, recognizer, emit, np, announce=True):
                 recognizer.decode_stream(stream)
                 text = stream.result.text.strip()
                 if text:
-                    emit("segment", start_ms=(start + cut) * 1000 // RATE,
-                         end_ms=(start + cut + len(chunk)) * 1000 // RATE,
+                    start_ms = (start + cut) * 1000 // RATE
+                    end_ms = max(start_ms + 1, (start + cut + len(chunk)) * 1000 // RATE)
+                    emit("segment", start_ms=start_ms,
+                         end_ms=end_ms,
                          text=text, lag_ms=0)
                 emit("listening")
 
@@ -132,7 +134,7 @@ def run_chunks(source, vad, recognizer, emit, np):
             raise ValueError("invalid chunk request")
         request = json.loads(line)
         path = request["path"]
-        if os.path.getsize(path) > 32 * RATE * 4:
+        if os.path.getsize(path) > 32 * RATE * 4 + 2048:
             raise ValueError("oversized PCM chunk")
         vad.reset()
         with open(path, "rb") as audio:

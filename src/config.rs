@@ -367,6 +367,9 @@ impl Config {
 }
 
 pub fn validate_url(value: &str) -> Result<()> {
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        bail!(DomainError::new(ErrorCode::InvalidUrl));
+    }
     let url = reqwest::Url::parse(value).context(DomainError::new(ErrorCode::InvalidUrl))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         bail!(DomainError::new(ErrorCode::InvalidUrl));

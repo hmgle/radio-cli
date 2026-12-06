@@ -190,13 +190,20 @@ fn timestamp(s: &str) -> Result<u64> {
         let value = if i + 1 == fields.len() {
             let (whole, fraction) = part.split_once('.').ok_or_else(invalid)?;
             ensure!(
-                fraction.len() == 3 && fraction.bytes().all(|c| c.is_ascii_digit()),
+                !whole.is_empty()
+                    && whole.bytes().all(|c| c.is_ascii_digit())
+                    && fraction.len() == 3
+                    && fraction.bytes().all(|c| c.is_ascii_digit()),
                 invalid()
             );
             let seconds = whole.parse::<u64>().map_err(|_| invalid())?;
             ensure!(seconds < 60, invalid());
             seconds * 1000 + fraction.parse::<u64>().map_err(|_| invalid())?
         } else {
+            ensure!(
+                !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()),
+                invalid()
+            );
             let n = part.parse::<u64>().map_err(|_| invalid())?;
             ensure!(i == 0 && fields.len() == 3 || n < 60, invalid());
             n.checked_mul(1000).ok_or_else(invalid)?

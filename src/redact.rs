@@ -16,71 +16,130 @@ const SECRET_WORDS: [&str; 7] = [
 ];
 const SECRET_NAMES: [&str; 4] = ["auth", "authorization", "pass", "pwd"];
 
-/// Whether a query parameter name usually carries a secret, such as `token`,
-/// `access_token`, `api-key` or `X-Amz-Signature`.
-fn secret_name(name: &str) -> bool {
-    // Query names may be percent-encoded. Decode through the URL parser while
-    // keeping the ranges below relative to the original, unmodified text.
-    let mut url = reqwest::Url::parse("http://localhost/").unwrap();
-    url.set_query(Some(name));
-    let name = url
-        .query_pairs()
-        .next()
-        .map(|(name, _)| name.into_owned())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .replace('-', "_");
-    SECRET_NAMES.contains(&name.as_str())
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_secret_normalized(name: &str) -> bool {
+    SECRET_NAMES.contains(&name)
         || name.ends_with("apikey")
         || SECRET_WORDS
             .iter()
             .any(|word| name == *word || name.strip_suffix(word).is_some_and(|p| p.ends_with('_')))
 }
 
+/// Whether a query parameter name usually carries a secret, such as `token`,
+/// `access_token`, `api-key` or `X-Amz-Signature`.
+fn secret_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    // Fast path: no percent-encoding or '+' -> normalize ASCII case and '-' -> '_' in place.
+    if !name.bytes().any(|b| b == b'%' || b == b'+') {
+        if name.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &src) in buf.iter_mut().zip(name.as_bytes()) {
+                *dst = match src {
+                    b'A'..=b'Z' => src + 32,
+                    b'-' => b'_',
+                    _ => src,
+                };
+            }
+            if let Ok(normalized) = std::str::from_utf8(&buf[..name.len()]) {
+                return is_secret_normalized(normalized);
+            }
+        }
+        let normalized = name.to_ascii_lowercase().replace('-', "_");
+        return is_secret_normalized(&normalized);
+    }
+    // Query names may be form-urlencoded (+ -> space, %XX -> byte).
+    let bytes = name.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                decoded.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) {
+                    decoded.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    decoded.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                decoded.push(b);
+                i += 1;
+            }
+        }
+    }
+    let normalized = String::from_utf8_lossy(&decoded)
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    is_secret_normalized(&normalized)
+}
+
 /// Byte ranges of the credentials inside every URL of `text`: the user info of
 /// the authority and the values of secret-looking query parameters.
 pub(crate) fn credential_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
-    let mut from = 0;
-    while let Some(found) = text[from..].find("://") {
-        let marker = from + found;
-        let start = marker + 3;
-        let end = text[start..]
-            .find(|c: char| {
-                c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | '<' | '>')
-            })
-            .map_or(text.len(), |i| start + i);
-        // Keep looking inside the token too: a redirect URL may carry a URL
-        // with its own credentials in a query parameter.
-        from = start;
-        if !text[..marker]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-        {
-            continue;
-        }
-        let url = &text[start..end];
-        let authority = url.find(['/', '?', '#']).unwrap_or(url.len());
-        if let Some(at) = url[..authority].rfind('@')
-            && at > 0
-        {
-            ranges.push(start..start + at);
-        }
-        let before_fragment = url.find('#').unwrap_or(url.len());
-        let Some(question) = url[..before_fragment].find('?') else {
-            continue;
-        };
-        let mut position = question + 1;
-        for pair in url[position..before_fragment].split('&') {
-            if let Some((name, value)) = pair.split_once('=')
-                && !value.is_empty()
-                && secret_name(name)
+    let mut work = vec![(0usize, text.len())];
+    while let Some((mut from, end)) = work.pop() {
+        while let Some(found) = text[from..end].find("://") {
+            let marker = from + found;
+            let start = marker + 3;
+            let url_end = text[start..end]
+                .find(|c: char| {
+                    c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | '<' | '>')
+                })
+                .map_or(end, |i| start + i);
+            if !text[..marker]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
             {
-                let value_start = start + position + name.len() + 1;
-                ranges.push(value_start..value_start + value.len());
+                from = start;
+                continue;
             }
-            position += pair.len() + 1;
+            let url = &text[start..url_end];
+            let authority = url.find(['/', '?', '#']).unwrap_or(url.len());
+            if let Some(at) = url[..authority].rfind('@')
+                && at > 0
+            {
+                ranges.push(start..start + at);
+            }
+            let before_fragment = url.find('#').unwrap_or(url.len());
+            let path_end = url[..before_fragment].find('?').unwrap_or(before_fragment);
+            if url[authority..path_end].contains("://") {
+                work.push((start + authority, start + path_end));
+            }
+            if path_end < before_fragment {
+                let mut position = path_end + 1;
+                for pair in url[position..before_fragment].split('&') {
+                    if let Some((name, value)) = pair.split_once('=') {
+                        let value_start = start + position + name.len() + 1;
+                        let value_end = value_start + value.len();
+                        if !value.is_empty() && secret_name(name) {
+                            ranges.push(value_start..value_end);
+                        } else if value.contains("://") {
+                            work.push((value_start, value_end));
+                        }
+                    } else if pair.contains("://") {
+                        work.push((start + position, start + position + pair.len()));
+                    }
+                    position += pair.len() + 1;
+                }
+            }
+            from = url_end;
         }
     }
     ranges

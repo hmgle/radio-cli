@@ -173,10 +173,16 @@ fn render_subtitle_details(frame: &mut Frame, app: &mut App, view: &View) {
                 .iter()
                 .position(|s| s == &cue)
                 .unwrap_or_else(|| {
-                    cache
-                        .history
-                        .partition_point(|s| s.start_ms < cue.start_ms)
-                        .min(cache.history.len().saturating_sub(1))
+                    if view.subtitles.timed {
+                        cache.history.partition_point(|s| s.start_ms < cue.start_ms)
+                    } else {
+                        cache
+                            .history
+                            .iter()
+                            .position(|s| s.epoch == cue.epoch && s.start_ms >= cue.start_ms)
+                            .unwrap_or(cache.history.len())
+                    }
+                    .min(cache.history.len().saturating_sub(1))
                 });
             let from = cache.starts.get(i).copied().unwrap_or(0);
             let end = cache
@@ -800,6 +806,7 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
         } else {
             app.source.label()
         };
+        let source_label = crate::clean_text(source_label);
         let title = crate::t!(
             "list_title",
             "prefix" => if layout.shared { crate::t!("list_shared") } else { "2" },
@@ -810,7 +817,7 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) -> Option<Rect> {
             } else {
                 view.total
             },
-            "page" => app.filter.offset / app.filter.limit.max(1) + 1
+            "page" => (app.filter.offset / app.filter.limit.max(1)).saturating_add(1)
         );
         let items: Vec<ListItem> = if app.source.is_podcast() {
             app.podcast_items(view)
@@ -1688,7 +1695,7 @@ pub(super) fn field_lines(content: &str, width: usize) -> Vec<Line<'static>> {
     let label_width = content
         .lines()
         .filter_map(|line| line.split_once('\t'))
-        .map(|(label, _)| super::text::width(label))
+        .map(|(label, _)| super::text::width(&crate::clean_text(label)))
         .max()
         .unwrap_or(0);
     let stacked = width < INLINE_MIN_CELLS || label_width + MIN_VALUE_CELLS >= width;
@@ -1730,7 +1737,10 @@ pub(super) fn field_lines(content: &str, width: usize) -> Vec<Line<'static>> {
         };
         for (index, value) in values.into_iter().enumerate() {
             let prefix = if !stacked && index == 0 {
-                format!("{label}{}", " ".repeat(indent - super::text::width(&label)))
+                format!(
+                    "{label}{}",
+                    " ".repeat(indent.saturating_sub(super::text::width(&label)))
+                )
             } else {
                 " ".repeat(indent)
             };
