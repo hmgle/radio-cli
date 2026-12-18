@@ -127,6 +127,29 @@ impl Drop for ResourceLock {
     }
 }
 
+/// Cross-process speech inference concurrency guard (default concurrency 1).
+#[derive(Debug)]
+pub struct InferenceLock(File);
+impl Drop for InferenceLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+pub fn acquire_inference(config: &Config) -> Result<InferenceLock> {
+    fs::create_dir_all(&config.runtime_dir)?;
+    let path = config.runtime_dir.join("speech-inference.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("cannot open speech inference lock {}", path.display()))?;
+    FileExt::try_lock_exclusive(&file).context(DomainError::new(ErrorCode::SubtitleBusy))?;
+    Ok(InferenceLock(file))
+}
+
 pub(super) fn lock(config: &Config, exclusive: bool) -> Result<ResourceLock> {
     let path = root(config).join("resources.lock");
     let create = || -> Result<File> {
@@ -1397,5 +1420,20 @@ mod tests {
         drop(reader);
         assert!(lock(&config, true).is_ok());
         assert!(required_models("../../outside").is_err());
+    }
+
+    #[test]
+    fn inference_lock_enforces_concurrency_one_independently_of_resource_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let _res = lock(&config, false).unwrap();
+        let first = acquire_inference(&config).unwrap();
+        let err = acquire_inference(&config).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<DomainError>().unwrap().code,
+            ErrorCode::SubtitleBusy
+        );
+        drop(first);
+        assert!(acquire_inference(&config).is_ok());
     }
 }

@@ -58,6 +58,8 @@ codes! {
     UntilExpired => ("until_expired", 1),
     RecordingExists => ("recording_exists", 1),
     RecordingIncomplete => ("recording_incomplete", 1),
+    RecordingNotTranscribable => ("recording_not_transcribable", 1),
+    RemoteSeekUnsupported => ("remote_seek_unsupported", 1),
     NoStream => ("no_stream", 1),
     RandomDisabled => ("random_disabled", 1),
     NoMatchingStation => ("no_matching_station", 1),

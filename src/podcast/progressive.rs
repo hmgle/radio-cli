@@ -122,6 +122,60 @@ impl Partial {
         // Once the end is reached, fill earlier gaps, including before resume.
         (0..limit.unwrap_or(from)).find(|i| !self.windows.contains(i))
     }
+
+    fn next_in_range(&self, start_win: u64, end_win: Option<u64>) -> Option<u64> {
+        let limit = self
+            .end_ms
+            .map(|end| end.div_ceil(WINDOW).min(MAX_WINDOW_INDEX + 1));
+        let effective_end = match (end_win, limit) {
+            (Some(e), Some(l)) => Some(e.min(l)),
+            (Some(e), None) => Some(e),
+            (None, Some(l)) => Some(l),
+            (None, None) => None,
+        };
+        let mut index = start_win.min(MAX_WINDOW_INDEX);
+        while index <= MAX_WINDOW_INDEX && effective_end.is_none_or(|end| index < end) {
+            if !self.windows.contains(&index) {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn is_complete(&self) -> bool {
+        let Some(end_ms) = self.end_ms else {
+            return false;
+        };
+        let total_windows = end_ms.div_ceil(WINDOW).min(MAX_WINDOW_INDEX + 1);
+        (0..total_windows).all(|i| self.windows.contains(&i))
+    }
+}
+
+struct PartialLock(fs::File);
+impl Drop for PartialLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+fn lock_partial(config: &Config, episode: &Episode, exclusive: bool) -> Result<PartialLock> {
+    let lock_path = transcript::path(config, episode).with_extension("partial.lock");
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    if exclusive {
+        fs2::FileExt::lock_exclusive(&file)?;
+    } else {
+        fs2::FileExt::lock_shared(&file)?;
+    }
+    Ok(PartialLock(file))
 }
 fn path(config: &Config, episode: &Episode) -> PathBuf {
     transcript::path(config, episode).with_extension("partial.json")
@@ -131,6 +185,15 @@ fn source(config: &Config) -> String {
     format!("{}:{}:{}", s.model, s.language, s.max_segment_secs)
 }
 fn read(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
+    let path = path(config, episode);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let _lock = lock_partial(config, episode, false)?;
+    read_unlocked(config, episode)
+}
+
+fn read_unlocked(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
     let path = path(config, episode);
     if !path.exists() {
         return Ok(None);
@@ -305,6 +368,132 @@ pub(crate) mod test_hooks {
     }
 }
 
+pub(crate) fn verify_remote_seekable(
+    config: &Config,
+    url: &str,
+    stop: &Arc<AtomicBool>,
+) -> Result<()> {
+    transcript::check(stop)?;
+    let parsed = super::feed::url(url, None)?;
+    let response = super::feed::client(config)?
+        .get(parsed)
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .send()
+        .map_err(super::feed::network_error)?;
+    transcript::check(stop)?;
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        anyhow::bail!(crate::error::DomainError::new(
+            crate::error::ErrorCode::RemoteSeekUnsupported
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn generate_range(
+    config: &Config,
+    store: &Store,
+    episode: &Episode,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    stop: &Arc<AtomicBool>,
+) -> Result<()> {
+    transcript::check(stop)?;
+    // Never overwrite existing complete or user-imported captions.
+    if transcript::has_complete_or_imported(config, episode)? {
+        return Ok(());
+    }
+    let _partial_lock = lock_partial(config, episode, true)?;
+    let mut partial = read_unlocked(config, episode)?
+        .filter(|p| p.source == source(config))
+        .unwrap_or_else(|| Partial {
+            version: 1,
+            media: episode.media(),
+            source: source(config),
+            ..Default::default()
+        });
+    let start_win = (from_ms.unwrap_or(0) / WINDOW).min(MAX_WINDOW_INDEX);
+    let end_win = to_ms.map(|t| t.div_ceil(WINDOW).min(MAX_WINDOW_INDEX + 1));
+    if partial.next_in_range(start_win, end_win).is_none() {
+        return Ok(());
+    }
+    let local = store
+        .podcast_download(&episode.id)?
+        .filter(|d| d.offline_path(episode).is_some());
+    let (input, is_local) = if let Some(d) = local {
+        (d.path, true)
+    } else {
+        let url = super::feed::url(&episode.url, None)?.to_string();
+        verify_remote_seekable(config, &url, stop)?;
+        (url, false)
+    };
+    let mut recognizer = ChunkRecognizer::start(config, stop)?;
+    partial.version = 2;
+    save(config, episode, &partial)?;
+    while let Some(index) = partial.next_in_range(start_win, end_win) {
+        transcript::check(stop)?;
+        ensure!(
+            partial.windows.len() < 100_000,
+            error(crate::t!("podcast_subtitle_invalid"))
+        );
+        ensure!(
+            store.podcast_episode(&episode.id)?.media() == episode.media(),
+            error(crate::t!("podcast_subtitle_changed"))
+        );
+        if is_local && !std::path::Path::new(&input).is_file() {
+            anyhow::bail!(error(crate::t!("podcast_subtitle_changed")));
+        }
+        let origin = index * WINDOW;
+        let start = origin.saturating_sub(CONTEXT);
+        let length = origin - start + WINDOW + CONTEXT;
+        let audio = decode_chunk(config, &input, start, length, stop).map_err(|e| {
+            if stop.load(Ordering::Relaxed) {
+                return e;
+            }
+            if is_local && !std::path::Path::new(&input).is_file() {
+                return error(crate::t!("podcast_subtitle_changed"));
+            }
+            e.context(crate::t!("podcast_subtitle_window_failed"))
+        })?;
+        if audio.duration_ms.saturating_add(2) < length {
+            let end = start + audio.duration_ms;
+            partial.end_ms = Some(partial.end_ms.map_or(end, |previous| previous.min(end)));
+        }
+        let mut received = vec![];
+        recognizer.recognize(&audio, stop, |mut segment| {
+            let midpoint = segment.start_ms + (segment.end_ms - segment.start_ms) / 2;
+            if (origin..origin + WINDOW).contains(&midpoint) {
+                segment.start_ms = segment.start_ms.max(origin);
+                segment.end_ms = segment.end_ms.min(origin + WINDOW);
+                transcript::validate(std::slice::from_mut(&mut segment))?;
+                ensure!(
+                    partial.segments.len() + received.len() < 100_000,
+                    error(crate::t!("podcast_subtitle_invalid"))
+                );
+                received.push(segment);
+            }
+            Ok(())
+        })?;
+        transcript::check(stop)?;
+        ensure!(
+            store.podcast_episode(&episode.id)?.media() == episode.media(),
+            error(crate::t!("podcast_subtitle_changed"))
+        );
+        save_window(config, episode, &mut partial, index, received)?;
+    }
+    if partial.is_complete() {
+        transcript::save_with_language(
+            config,
+            episode,
+            "local-asr".into(),
+            Some(config.settings.subtitles.language.clone()),
+            partial.segments.clone(),
+            stop,
+        )?;
+        let _ = fs::remove_file(path(config, episode));
+    }
+    Ok(())
+}
+
 pub(crate) fn generate(
     config: &Config,
     store: &Store,
@@ -313,7 +502,8 @@ pub(crate) fn generate(
     progress: &AtomicU64,
 ) -> Result<serde_json::Value> {
     let episode = &captions.episode;
-    let mut partial = read(config, episode)?
+    let _partial_lock = lock_partial(config, episode, true)?;
+    let mut partial = read_unlocked(config, episode)?
         .filter(|p| p.source == source(config))
         .unwrap_or_else(|| Partial {
             version: 1,
@@ -559,5 +749,71 @@ mod tests {
         assert!(!transcript::path(&config, &episode).exists());
         episode.url.push_str("?changed");
         assert!(load_partial(&config, &episode).unwrap().is_none());
+    }
+
+    #[test]
+    fn range_planner_and_remote_seek_guard_enforce_bounded_windows() {
+        let mut partial = Partial::default();
+        assert_eq!(partial.next_in_range(2, Some(4)), Some(2));
+        partial.windows.insert(2);
+        assert_eq!(partial.next_in_range(2, Some(4)), Some(3));
+        partial.windows.insert(3);
+        assert_eq!(partial.next_in_range(2, Some(4)), None);
+        assert!(!partial.is_complete());
+        partial.end_ms = Some(60_000);
+        partial.windows.extend([0, 1]);
+        assert!(partial.is_complete());
+
+        use crate::test_support::{Server, response};
+        use std::io::Write;
+        let server = Server::new(|req, stream| {
+            if req.contains("/range") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
+                );
+            } else {
+                response(stream, 200, "audio/mpeg", b"full-body");
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        verify_remote_seekable(&config, &format!("{}/range", server.url), &stop).unwrap();
+        let err = verify_remote_seekable(&config, &format!("{}/no-range", server.url), &stop)
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::error::DomainError>()
+                .unwrap()
+                .code,
+            crate::error::ErrorCode::RemoteSeekUnsupported
+        );
+    }
+
+    #[test]
+    fn windowed_generation_never_overwrites_imported_captions() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+        let episode = Episode {
+            id: "ep-imported".into(),
+            url: "http://127.0.0.1:1/unreachable.mp3".into(),
+            ..Default::default()
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        transcript::save(
+            &config,
+            &episode,
+            "import".into(),
+            vec![cue(1_000, "User imported")],
+            &stop,
+        )
+        .unwrap();
+        // Succeeds immediately without touching the unreachable audio or ASR runtime.
+        generate_range(&config, &store, &episode, Some(0), Some(15_000), &stop).unwrap();
+        let loaded = transcript::load_detailed(&config, &episode, &stop)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.source, "import");
+        assert_eq!(loaded.segments[0].text, "User imported");
     }
 }

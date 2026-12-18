@@ -339,7 +339,6 @@ pub(crate) fn load_recording_cache(
     }))
 }
 
-#[allow(dead_code)]
 pub(crate) fn save_recording_cache(
     config: &Config,
     record: &Recording,
@@ -374,6 +373,51 @@ pub(crate) fn save_recording_cache(
         "transcript cache too large"
     );
     crate::files::write_atomic(&path, &data, None)
+}
+
+pub(crate) fn transcribe_recording(
+    config: &Config,
+    store: &crate::store::Store,
+    id: &str,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Recording> {
+    let _rec_lock = crate::recorder::RecordingLock::try_acquire_shared(&config.runtime_dir, id)?
+        .ok_or_else(|| DomainError::new(ErrorCode::RecordingInUse))?;
+    let record = store.recording(id)?;
+    if matches!(record.status.as_str(), "recording" | "finalizing") || record.recovery_pending {
+        bail!(DomainError::new(ErrorCode::RecordingInUse));
+    }
+    if !matches!(record.status.as_str(), "complete" | "interrupted") {
+        bail!(
+            DomainError::new(ErrorCode::RecordingNotTranscribable)
+                .with("id", &record.id)
+                .with("status", &record.status)
+        );
+    }
+    let audio_path = Path::new(&record.path);
+    if !audio_path.is_file() || record.size_bytes == 0 {
+        bail!(
+            DomainError::new(ErrorCode::RecordingNotTranscribable)
+                .with("id", &record.id)
+                .with("status", "missing_audio")
+        );
+    }
+    if load_recording_cache(config, &record)?.is_some() {
+        return Ok(record);
+    }
+    let probe = crate::recorder::probe(config, &record.path, stop)?;
+    if probe["streams"][0]["codec_name"].as_str().is_none() {
+        bail!(DomainError::new(ErrorCode::NoAudio));
+    }
+    let segments = crate::speech::transcribe(config, audio_path, stop, None)?;
+    save_recording_cache(
+        config,
+        &record,
+        "local-asr",
+        Some(config.settings.subtitles.language.clone()),
+        segments,
+    )?;
+    Ok(record)
 }
 
 #[cfg(test)]
@@ -518,5 +562,53 @@ mod tests {
                 .code,
             ErrorCode::InvalidTimeRange
         );
+    }
+
+    #[test]
+    fn recording_transcript_cache_roundtrips_and_cleans_up_on_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let store = crate::store::Store::open(&config.data_dir.join("radio.db")).unwrap();
+        let audio = dir.path().join("clip.mp3");
+        fs::write(&audio, b"fake-audio-bytes").unwrap();
+        let rec = Recording {
+            id: "rec-cache-1".into(),
+            stationuuid: "st-1".into(),
+            station_name: "Radio".into(),
+            track: None,
+            source_url_resolved: "https://example.test/live".into(),
+            started_at: "2026-12-18T09:00:00+00:00".into(),
+            stopped_at: Some("2026-12-18T09:01:00+00:00".into()),
+            media_duration_ms: Some(10_000),
+            codec: "mp3".into(),
+            container: "mp3".into(),
+            path: audio.to_string_lossy().into(),
+            final_path: None,
+            size_bytes: 16,
+            status: "complete".into(),
+            error: None,
+            reconnects: 0,
+            recovery_pending: false,
+            requested_duration_ms: None,
+            requested_until: None,
+        };
+        store.save_recording(&rec).unwrap();
+        save_recording_cache(
+            &config,
+            &rec,
+            "local-asr",
+            Some("zh".into()),
+            vec![seg(1_000, 2_500, "新闻播报")],
+        )
+        .unwrap();
+        let cache_file = recording_cache_path(&config, &rec.id);
+        assert!(cache_file.exists());
+        let loaded = load_recording_cache(&config, &rec).unwrap().unwrap();
+        assert_eq!(loaded.source, "local-asr");
+        assert_eq!(loaded.language.as_deref(), Some("zh"));
+        assert_eq!(loaded.segments[0].text, "新闻播报");
+
+        crate::service::delete_recording_with_config(&config, &store, &rec.id, false).unwrap();
+        assert!(!cache_file.exists());
     }
 }

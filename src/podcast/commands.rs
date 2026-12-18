@@ -143,6 +143,9 @@ pub enum Action {
         id: String,
         #[command(flatten)]
         query: crate::transcript::TranscriptQuery,
+        /// Generate local offline captions for the requested window if missing.
+        #[arg(long)]
+        transcribe: bool,
     },
     Download {
         id: String,
@@ -567,8 +570,14 @@ pub(super) fn manage_with_files(
         } => {
             super::transcript::manage(config, store, &id, file.as_deref(), transcribe, stop, None)?
         }
-        Action::Transcript { id, query } => {
-            json!(super::transcript::query(config, store, &id, &query, stop)?)
+        Action::Transcript {
+            id,
+            query,
+            transcribe,
+        } => {
+            json!(super::transcript::query_or_transcribe(
+                config, store, &id, &query, transcribe, stop
+            )?)
         }
         Action::Download { id } => json!(super::download::foreground(config, store, &id, stop)?),
         Action::Downloads { action } => match action {

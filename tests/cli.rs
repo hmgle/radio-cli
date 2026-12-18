@@ -2100,3 +2100,217 @@ fn bounded_readonly_transcript_reads_coexist_with_media_lock_and_preserve_progre
     let rec_404_j: serde_json::Value = serde_json::from_slice(&rec_404.stdout).unwrap();
     assert_eq!(rec_404_j["error"]["code"], "recording_not_found");
 }
+
+#[test]
+fn decoupled_offline_asr_guards_concurrency_remote_seeking_and_recording_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = radio_cli::config::Config::load(None, Some(dir.path()), None).unwrap();
+    cfg.prepare().unwrap();
+    // Hold playback MediaLock (TUI open) — offline ASR must NOT fail with media_busy.
+    let _media_lock = radio_cli::process::MediaLock::acquire(&cfg.runtime_dir).unwrap();
+
+    let server = support::Server::new(|req, stream| {
+        if req.contains("/seekable.mp3") {
+            let _ = stream.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
+            );
+        } else {
+            support::response(stream, 200, "audio/mpeg", b"no-range-full-audio");
+        }
+    });
+
+    let store = Store::open(&dir.path().join("radio.db")).unwrap();
+    let preview = radio_cli::podcast::Preview {
+        feed: radio_cli::podcast::Feed {
+            url: format!("{}/rss.xml", server.url),
+            title: "ASR Show".into(),
+            ..Default::default()
+        },
+        episodes: vec![
+            radio_cli::podcast::Episode {
+                title: "No Range Episode".into(),
+                url: format!("{}/no-range.mp3", server.url),
+                duration_ms: Some(120_000),
+                ..Default::default()
+            },
+            radio_cli::podcast::Episode {
+                title: "Seekable Episode".into(),
+                url: format!("{}/seekable.mp3", server.url),
+                duration_ms: Some(120_000),
+                ..Default::default()
+            },
+        ],
+    };
+    let feed = store
+        .podcast_subscribe(&preview, &preview.feed.url)
+        .unwrap();
+    let eps = store.podcast_episodes(&feed.id).unwrap();
+    let ep_no_range = eps.iter().find(|e| e.title == "No Range Episode").unwrap();
+    let ep_seekable = eps.iter().find(|e| e.title == "Seekable Episode").unwrap();
+
+    // Non-seekable remote URL fails explicitly with remote_seek_unsupported instead of downloading whole file.
+    let no_range = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_no_range.id,
+            "--from",
+            "00:15",
+            "--to",
+            "00:30",
+            "--transcribe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(no_range.status.code(), Some(1));
+    let no_range_j: serde_json::Value = serde_json::from_slice(&no_range.stdout).unwrap();
+    assert_eq!(no_range_j["error"]["code"], "remote_seek_unsupported");
+
+    // Hold ASR InferenceLock -> both podcast & recording offline ASR return subtitle_busy (never media_busy).
+    let inference_lock = radio_cli::speech::acquire_inference(&cfg).unwrap();
+    let busy_pod = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_seekable.id,
+            "--from",
+            "00:00",
+            "--to",
+            "00:15",
+            "--transcribe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(busy_pod.status.code(), Some(1));
+    let busy_pod_j: serde_json::Value = serde_json::from_slice(&busy_pod.stdout).unwrap();
+    assert_eq!(busy_pod_j["error"]["code"], "subtitle_busy");
+
+    // Imported captions are never overwritten even when --transcribe is requested while ASR is busy.
+    let vtt_path = dir.path().join("imported.vtt");
+    fs::write(
+        &vtt_path,
+        "WEBVTT\n\n00:00:02.000 --> 00:00:04.000\nManual import\n",
+    )
+    .unwrap();
+    let imp = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "subtitles",
+            &ep_no_range.id,
+            "--file",
+            vtt_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(imp.status.success());
+    let preserved = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_no_range.id,
+            "--from",
+            "00:00",
+            "--to",
+            "00:15",
+            "--transcribe",
+        ])
+        .output()
+        .unwrap();
+    assert!(preserved.status.success());
+    let preserved_j: serde_json::Value = serde_json::from_slice(&preserved.stdout).unwrap();
+    assert_eq!(preserved_j["data"]["source"], "import");
+    assert_eq!(preserved_j["data"]["items"][0]["text"], "Manual import");
+
+    // Prepare valid, active, recovery_pending, and failed recordings to verify lifecycle guards.
+    let sample_mp3 = dir.path().join("valid.mp3");
+    fs::write(&sample_mp3, support::fixture("libmp3lame", "mp3")).unwrap();
+    let mp3_size = fs::metadata(&sample_mp3).unwrap().len();
+    let save_rec = |id: &str, status: &str, path: &std::path::Path, size: u64, pending: bool| {
+        let rec: radio_cli::model::Recording = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "stationuuid": "st-1",
+            "station_name": "Radio",
+            "source_url_resolved": "https://example.test/live",
+            "started_at": "2026-12-18T09:00:00+00:00",
+            "stopped_at": "2026-12-18T09:05:00+00:00",
+            "media_duration_ms": 1000,
+            "codec": "mp3",
+            "container": "mp3",
+            "path": path,
+            "size_bytes": size,
+            "status": status,
+            "error": null,
+            "recovery_pending": pending
+        }))
+        .unwrap();
+        store.save_recording(&rec).unwrap();
+    };
+    save_rec("rec-complete", "complete", &sample_mp3, mp3_size, false);
+    save_rec("rec-active", "recording", &sample_mp3, mp3_size, false);
+    save_rec("rec-pending", "interrupted", &sample_mp3, mp3_size, true);
+    save_rec("rec-failed", "failed", &sample_mp3, mp3_size, false);
+
+    // Valid stopped recording sees subtitle_busy when inference lock is held (and never media_busy).
+    let busy_rec = radio(dir.path())
+        .args([
+            "--json-v2",
+            "recordings",
+            "transcript",
+            "rec-complete",
+            "--transcribe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(busy_rec.status.code(), Some(1));
+    let busy_rec_j: serde_json::Value = serde_json::from_slice(&busy_rec.stdout).unwrap();
+    assert_eq!(busy_rec_j["error"]["code"], "subtitle_busy");
+    drop(inference_lock);
+
+    // Active and recovery_pending recordings are rejected with recording_in_use.
+    for id in ["rec-active", "rec-pending"] {
+        let out = radio(dir.path())
+            .args(["--json-v2", "recordings", "transcript", id, "--transcribe"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["error"]["code"], "recording_in_use", "{id}");
+    }
+
+    // Active lock on even a "complete" row rejects transcription with recording_in_use.
+    let rec_lock =
+        radio_cli::recorder::RecordingLock::acquire(&cfg.runtime_dir, "rec-complete").unwrap();
+    let locked_rec = radio(dir.path())
+        .args([
+            "--json-v2",
+            "recordings",
+            "transcript",
+            "rec-complete",
+            "--transcribe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(locked_rec.status.code(), Some(1));
+    let locked_j: serde_json::Value = serde_json::from_slice(&locked_rec.stdout).unwrap();
+    assert_eq!(locked_j["error"]["code"], "recording_in_use");
+    drop(rec_lock);
+
+    // Failed recording is rejected with recording_not_transcribable.
+    let failed_rec = radio(dir.path())
+        .args([
+            "--json-v2",
+            "recordings",
+            "transcript",
+            "rec-failed",
+            "--transcribe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(failed_rec.status.code(), Some(1));
+    let failed_j: serde_json::Value = serde_json::from_slice(&failed_rec.stdout).unwrap();
+    assert_eq!(failed_j["error"]["code"], "recording_not_transcribable");
+}

@@ -309,6 +309,9 @@ pub enum RecordingAction {
         id: String,
         #[command(flatten)]
         query: crate::transcript::TranscriptQuery,
+        /// Generate local offline captions for this stopped recording if missing.
+        #[arg(long)]
+        transcribe: bool,
     },
     Recover,
     Play {
@@ -441,8 +444,14 @@ fn run_inner(mut cli: Cli) -> Result<()> {
             } => {
                 run_playback(config, stop, |engine| engine.play_podcast_queue(auto_next))?;
             }
-            crate::podcast::Action::Transcript { id, query } => {
-                let page = crate::podcast::transcript::query(&config, &store, &id, &query, &stop)?;
+            crate::podcast::Action::Transcript {
+                id,
+                query,
+                transcribe,
+            } => {
+                let page = crate::podcast::transcript::query_or_transcribe(
+                    &config, &store, &id, &query, transcribe, &stop,
+                )?;
                 if cli.json {
                     emit(&page)?;
                 } else {
@@ -610,10 +619,19 @@ fn run_inner(mut cli: Cli) -> Result<()> {
             action: RecordingAction::Info { id },
         } => emit(&store.recording(&id)?)?,
         Action::Recordings {
-            action: RecordingAction::Transcript { id, query },
+            action:
+                RecordingAction::Transcript {
+                    id,
+                    query,
+                    transcribe,
+                },
         } => {
             query.validate()?;
-            let record = store.recording(&id)?;
+            let record = if transcribe {
+                crate::transcript::transcribe_recording(&config, &store, &id, &stop)?
+            } else {
+                store.recording(&id)?
+            };
             let loaded = crate::transcript::load_recording_cache(&config, &record)?;
             let page = crate::transcript::build_page(record.id, "recording", loaded, &query)?;
             if cli.json {

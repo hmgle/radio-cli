@@ -326,16 +326,24 @@ pub(crate) fn load_detailed(
     Ok(None)
 }
 
-pub(crate) fn query(
+pub(super) fn has_complete_or_imported(config: &Config, episode: &Episode) -> Result<bool> {
+    Ok(cached_detailed(config, episode)?.is_some())
+}
+
+pub(crate) fn query_or_transcribe(
     config: &Config,
     store: &Store,
     id: &str,
     query: &crate::transcript::TranscriptQuery,
+    transcribe: bool,
     stop: &Arc<AtomicBool>,
 ) -> Result<crate::transcript::TranscriptPage> {
     query.validate()?;
     let resolved_id = store.podcast_episode_id(id)?;
     let episode = store.podcast_episode(&resolved_id)?;
+    if transcribe {
+        super::progressive::generate_range(config, store, &episode, query.from, query.to, stop)?;
+    }
     let loaded = load_detailed(config, &episode, stop)?;
     crate::transcript::build_page(episode.id, "episode", loaded, query)
 }
