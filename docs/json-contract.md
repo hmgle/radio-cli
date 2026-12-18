@@ -187,8 +187,11 @@ runtime/model errors retain the subtitle codes. Cancellation retains
 
 Download-list objects additionally include nullable `title` for display; the
 `episode_id` remains their identity.
-`--transcribe` checks the local speech runtime/model, downloads missing audio,
-and then generates captions. TUI generation publishes partial captions while
+`--transcribe` checks the local speech runtime/model, reuses an existing
+matching local download without acquiring `media.lock` (coordinating with
+download removal and cleanup through a per-episode audio lock), acquires
+`media.lock` only while downloading missing audio, and then generates captions
+under the speech inference lock. TUI generation publishes partial captions while
 reading bounded audio windows; CLI output remains a single final result.
 CLI caption commands take an episode ID or the exact `Show::Episode` title.
 TUI commands with an omitted target inherit the playing episode.
@@ -197,13 +200,16 @@ TUI commands with an omitted target inherit the playing episode.
 and `recordings transcript ID [...]` read bounded caption slices without
 modifying playback progress (`position_ms` or `completed`) or acquiring
 `media.lock`. Pure reads never download audio or start ASR; missing transcripts
-return `coverage: "none"` and `status: "missing"`. Covered ASR windows with no
-detected speech return `status: "no_speech"`, uncovered partial windows return
+return `coverage: "none"` and `status: "missing"`, while corrupt cached files
+return explicit errors. Covered ASR windows with no detected speech return
+`status: "no_speech"`, uncovered partial or past-EOF windows return
 `status: "uncovered"`, and gaps in feed or imported captions return
 `status: "ok"` with empty `items` without claiming silence. With `--transcribe`,
-podcast windowed ASR reuses progressive checkpoints, never overwrites existing
-complete or imported captions, and rejects non-seekable remote URLs with
-`remote_seek_unsupported` instead of downloading the whole episode. Recording
+podcast windowed ASR acquires the inference lock before probing remote range
+support (`206` with valid `Content-Range`), reuses progressive checkpoints with
+nonblocking writer locks (allowing lock-free snapshot reads), never overwrites
+existing complete or imported captions, and rejects non-seekable remote URLs
+with `remote_seek_unsupported` instead of downloading the whole episode. Recording
 transcription accepts only stopped, decodable recordings (`complete` or
 recovered `interrupted`), rejects active or recovery-pending rows with
 `recording_in_use`, and caches transcripts under `data_dir`.

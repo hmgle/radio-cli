@@ -26,9 +26,11 @@ or paused state first; wait for a connecting stream to start. Direct temporary
 URLs cannot be recorded until saved as a custom station.
 
 `--duration` accepts plain seconds and values with `s`, `m`, or `h`, from 1
-second to 365 days. A duration is a stop deadline, not a promise that the source
-will supply that much audio. Cut points follow audio packet boundaries, so an
-exact song or program boundary is not guaranteed.
+second to 365 days, and stops FFmpeg after that much media duration. `--until`
+stops recording proactively at the specified absolute RFC 3339 wall-clock
+deadline even if the stream buffers or delivers audio slowly. Neither option
+guarantees that a source will stay online until the deadline, and cut points
+follow audio packet boundaries rather than exact song or program boundaries.
 
 Pausing playback does not pause recording. Switching stations in the TUI ends the
 current recording; press `r` again to record the new station.

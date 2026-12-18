@@ -162,19 +162,22 @@ OPML `import --dry-run` 返回 `{urls:[...]}`，导入返回逐源 `{id?,ok,erro
 字幕命令不输出转写流。
 
 下载列表对象额外包含可为 `null` 的 `title`，用于显示；身份仍由 `episode_id`
-确定。`--transcribe` 先检查本地语音运行时/模型，再按需下载音频并生成
-字幕。TUI 改为按片段读取并逐句显示，CLI 仍只输出一次最终结果。
+确定。`--transcribe` 先检查本地语音运行时/模型；若已有匹配的本地下载则直接复用且不占用
+`media.lock`（通过单集音频锁与下载删除和自动清理协调），仅在缺少本地音频需要下载时
+短暂获取 `media.lock`，随后在推理并发锁下生成字幕。TUI 改为按片段读取并逐句显示，
+CLI 仍只输出一次最终结果。
 CLI 字幕命令接受单集 ID 或精确的 `节目标题::单集标题`。TUI 命令省略目标时，
 使用正在播放的单集。
 
 `podcast transcript ID [--from TIME] [--to TIME] [--offset N] [--limit N] [--format text|srt|vtt] [--transcribe]`
 与 `recordings transcript ID [...]` 用于按时间窗和分页读取有界字幕切片，不修改播放进度
 （`position_ms` 或 `completed`），也不占用 `media.lock`。纯读取不会触发音频下载或本地 ASR；
-无字幕时返回 `coverage: "none"` 与 `status: "missing"`；已覆盖的 ASR 静音区间返回
-`status: "no_speech"`；局部覆盖未命中的区间返回 `status: "uncovered"`；源字幕或导入字幕
-中的空白区间返回 `status: "ok"` 与空 `items`，不会误判为静音。显式传入 `--transcribe` 时，
-播客分段转写复用增量窗口缓存，绝不覆盖已有完整或导入字幕，且远端不支持 HTTP Range 时返回
-`remote_seek_unsupported` 而不会静默下载整集。录音转写仅接受已停止且可解码的录音
+无字幕时返回 `coverage: "none"` 与 `status: "missing"`，损坏的缓存文件会显式报错而不伪装为缺失；
+已覆盖的 ASR 静音区间返回 `status: "no_speech"`；未覆盖的局部区间或超过音频结尾（EOF）的区间返回
+`status: "uncovered"`；源字幕或导入字幕中的空白区间返回 `status: "ok"` 与空 `items`，不会误判为静音。
+显式传入 `--transcribe` 时，播客分段转写会先获取推理并发锁再探测远端 HTTP Range
+（校验 `206` 与有效 `Content-Range`），对 `.partial.json` 采用非阻塞写锁与无锁快照读，
+绝不覆盖已有完整或并发导入字幕，且远端不支持 Range 定位时返回 `remote_seek_unsupported` 而不会静默下载整集。录音转写仅接受已停止且可解码的录音
 （`complete` 或已恢复的 `interrupted`），对活跃或待恢复录音返回 `recording_in_use`，
 并将结果缓存在 `data_dir` 下。
 

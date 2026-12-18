@@ -246,9 +246,11 @@ radio podcast transcript EPISODE_ID --from 05:00 --to 10:00 --transcribe --json-
 
 `podcast transcript` 按时间窗与分页读取有界字幕片段（支持文本、SRT、VTT 或 `--json-v2`），
 不修改播放进度（`position_ms`、`completed`），也不占用播放 `media.lock`，可在 TUI 运行期间
-安全调用。纯读取不会触发音频下载或本地 ASR。显式传入 `--transcribe` 时，分段转写复用增量
-窗口缓存，通过独立推理并发锁与 TUI 语音识别协调（冲突返回 `subtitle_busy`），绝不覆盖已有
-完整或导入字幕；远端音频不支持 HTTP Range 时返回 `remote_seek_unsupported`，不会静默下载整集。
+安全调用。纯读取不会触发音频下载或本地 ASR，且无锁快照读取已提交的增量窗口而不被活跃写者
+阻塞。显式传入 `--transcribe` 时，分段转写会先获取独立推理并发锁再探测远端 HTTP Range
+（校验 `206` 与有效 `Content-Range`），对同集写者使用非阻塞锁（冲突返回 `subtitle_busy`），
+绝不覆盖已有完整或并发导入字幕；远端不支持 Range 定位时返回 `remote_seek_unsupported`，
+不会静默下载整集。
 
 脚本可读取 `podcast episodes` 返回的 `items[].id`；节目 ID 来自 `podcast list`
 或 `podcast add`。日常交互优先使用上面的菜单和当前单集命令。
