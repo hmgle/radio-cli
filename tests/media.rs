@@ -1782,6 +1782,68 @@ fn local_recording_playback_rejects_active_or_pending_entries() {
 }
 
 #[test]
+fn playing_recording_holds_shared_lock_against_external_delete_until_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = support::config(dir.path());
+    let fake = support::fake_mpv(dir.path());
+    config.settings.mpv = fake.to_string_lossy().into();
+    let mut engine = Engine::new(config.clone(), Arc::new(AtomicBool::new(false))).unwrap();
+
+    let path1 = dir.path().join("playing.mp3");
+    let path2 = dir.path().join("other.mp3");
+    let path3 = dir.path().join("self-delete.mp3");
+    fs::write(&path1, b"audio-1").unwrap();
+    fs::write(&path2, b"audio-2").unwrap();
+    fs::write(&path3, b"audio-3").unwrap();
+
+    let mut rec1 = library_record(&path1);
+    rec1.id = "rec-playing".into();
+    let mut rec2 = library_record(&path2);
+    rec2.id = "rec-other".into();
+    let mut rec3 = library_record(&path3);
+    rec3.id = "rec-self".into();
+    for rec in [&rec1, &rec2, &rec3] {
+        engine.store().save_recording(rec).unwrap();
+    }
+
+    engine.play_recording(&rec1.id).unwrap();
+
+    // External delete of the same playing recording fails with recording_in_use and keeps file.
+    let ext_store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+    let err =
+        radio_cli::service::delete_recording_with_config(&config, &ext_store, &rec1.id, false)
+            .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<radio_cli::error::DomainError>()
+            .unwrap()
+            .code,
+        radio_cli::error::ErrorCode::RecordingInUse
+    );
+    assert!(path1.exists());
+
+    // External delete of a different recording still succeeds while rec1 is playing.
+    radio_cli::service::delete_recording_with_config(&config, &ext_store, &rec2.id, false).unwrap();
+    assert!(!path2.exists());
+
+    // Switching/stopping playback releases the shared lock so external delete now succeeds.
+    engine.stop_playback().unwrap();
+    radio_cli::service::delete_recording_with_config(&config, &ext_store, &rec1.id, false).unwrap();
+    assert!(!path1.exists());
+
+    // TUI's own delete_recording still stops active playback and deletes the recording cleanly.
+    engine.play_recording(&rec3.id).unwrap();
+    engine.delete_recording(rec3.id.clone(), false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && path3.exists() {
+        engine.tick().unwrap();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!path3.exists());
+    assert!(ext_store.recording(&rec3.id).is_err());
+    engine.shutdown().unwrap();
+}
+
+#[test]
 fn insufficient_disk_space_refuses_before_creating_partial_files() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = support::config(dir.path());
