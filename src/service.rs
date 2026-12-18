@@ -152,6 +152,28 @@ pub fn open_recordings(
 /// Delete files first and the index last. Missing files make retries idempotent;
 /// other filesystem errors retain the index for diagnosis and another attempt.
 pub fn delete_recording(store: &Store, id: &str, index_only: bool) -> Result<()> {
+    delete_recording_in(store, None, id, index_only)
+}
+
+pub fn delete_recording_with_config(
+    config: &crate::config::Config,
+    store: &Store,
+    id: &str,
+    index_only: bool,
+) -> Result<()> {
+    delete_recording_in(store, Some(&config.runtime_dir), id, index_only)
+}
+
+fn delete_recording_in(
+    store: &Store,
+    runtime_dir: Option<&std::path::Path>,
+    id: &str,
+    index_only: bool,
+) -> Result<()> {
+    let _lock = match runtime_dir {
+        Some(rt) => Some(crate::recorder::RecordingLock::acquire(rt, id)?),
+        None => None,
+    };
     let record = store.recording(id)?;
     if matches!(record.status.as_str(), "recording" | "finalizing") || record.recovery_pending {
         bail!(DomainError::new(ErrorCode::RecordingInUse));

@@ -1673,3 +1673,221 @@ fn podcast_json_pages_errors_and_help_keep_the_existing_contract() {
         assert!(help.contains(command));
     }
 }
+
+#[test]
+fn concurrent_standalone_recordings_coexist_with_media_lock_and_protect_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = radio_cli::config::Config::load(None, Some(dir.path()), None).unwrap();
+    cfg.prepare().unwrap();
+
+    // Hold playback MediaLock (simulating an open TUI session).
+    let _media_lock = radio_cli::process::MediaLock::acquire(&cfg.runtime_dir).unwrap();
+
+    // Streaming audio fixture that stays open for ~3 seconds.
+    let chunk = support::fixture("libmp3lame", "mp3");
+    let stream_chunk = chunk.clone();
+    let live_server = support::Server::new(move |_, stream| {
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n");
+        for _ in 0..12 {
+            if stream.write_all(&stream_chunk).is_err() {
+                break;
+            }
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(250));
+        }
+    });
+    // Prematurely ending stream: short valid MP3 (< 1s) with 30s target duration.
+    let short_chunk = chunk;
+    let short_server = support::Server::new(move |_, stream| {
+        support::response(stream, 200, "audio/mpeg", &short_chunk)
+    });
+
+    let add_station = |name: &str, url: &str| -> Station {
+        let out = radio(dir.path())
+            .args(["--json", "station", "add", name, url])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let s1 = add_station("Alpha", &format!("{}/alpha", live_server.url));
+    let s2 = add_station("Beta", &format!("{}/beta", live_server.url));
+    let s3 = add_station("GammaShort", &format!("{}/gamma", short_server.url));
+
+    // Expired --until fails cleanly before creating a recording row.
+    let past = (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(10)).to_string();
+    let expired = radio(dir.path())
+        .args(["--json-v2", "record", &s1.stationuuid, "--until", &past])
+        .output()
+        .unwrap();
+    assert_eq!(expired.status.code(), Some(1));
+    let expired_json: serde_json::Value = serde_json::from_slice(&expired.stdout).unwrap();
+    assert_eq!(expired_json["ok"], false);
+    assert_eq!(expired_json["error"]["code"], "until_expired");
+    assert!(
+        expired_json["error"]["params"]
+            .get("recording_id")
+            .is_none()
+    );
+
+    // Launch 3 concurrent recordings while MediaLock is held.
+    let id1 = "11111111-1111-4111-8111-111111111111";
+    let id2 = "22222222-2222-4222-8222-222222222222";
+    let id3 = "33333333-3333-4333-8333-333333333333";
+    let until = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(2)).to_string();
+
+    let c1 = radio(dir.path())
+        .args([
+            "--json-v2",
+            "record",
+            &s1.stationuuid,
+            "--until",
+            &until,
+            "--id",
+            id1,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c2 = radio(dir.path())
+        .args([
+            "--json",
+            "record",
+            &s2.stationuuid,
+            "--duration",
+            "1s",
+            "--id",
+            id2,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c3 = radio(dir.path())
+        .args([
+            "--json-v2",
+            "record",
+            &s3.stationuuid,
+            "--duration",
+            "30s",
+            "--id",
+            id3,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait briefly for id1 to become active, then test active lifecycle protection.
+    let store = Store::open(&dir.path().join("radio.db")).unwrap();
+    let active_wait = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < active_wait {
+        if store.recording(id1).is_ok_and(|r| r.status == "recording") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    if store.recording(id1).is_ok_and(|r| r.status == "recording") {
+        // Active recording must reject remove with recording_in_use.
+        let rm_active = radio(dir.path())
+            .args(["--json-v2", "recordings", "remove", id1])
+            .output()
+            .unwrap();
+        assert_eq!(rm_active.status.code(), Some(1));
+        let rm_json: serde_json::Value = serde_json::from_slice(&rm_active.stdout).unwrap();
+        assert_eq!(rm_json["error"]["code"], "recording_in_use");
+
+        // recordings recover must skip active recording and leave it recording.
+        let rec_out = radio(dir.path())
+            .args(["--json-v2", "recordings", "recover"])
+            .output()
+            .unwrap();
+        assert!(rec_out.status.success());
+        assert!(matches!(
+            store.recording(id1).unwrap().status.as_str(),
+            "recording" | "finalizing" | "complete"
+        ));
+    }
+
+    let o1 = c1.wait_with_output().unwrap();
+    let o2 = c2.wait_with_output().unwrap();
+    let o3 = c3.wait_with_output().unwrap();
+
+    assert!(
+        o1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    let j1: serde_json::Value = serde_json::from_slice(&o1.stdout).unwrap();
+    assert_eq!(j1["ok"], true);
+    assert_eq!(j1["data"].as_array().unwrap().len(), 1);
+    assert_eq!(j1["data"][0]["id"], id1);
+    assert_eq!(j1["data"][0]["status"], "complete");
+    assert!(j1["data"][0]["requested_until"].is_string());
+
+    // Legacy --json keeps array shape and returns its own recording_id.
+    assert!(
+        o2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
+    let j2: serde_json::Value = serde_json::from_slice(&o2.stdout).unwrap();
+    assert_eq!(j2.as_array().unwrap().len(), 1);
+    assert_eq!(j2[0]["id"], id2);
+    assert_eq!(j2[0]["status"], "complete");
+    assert_eq!(j2[0]["requested_duration_ms"], 1000);
+
+    // Premature stream failure emits single v2 error envelope with error.params.recording_id.
+    assert_eq!(o3.status.code(), Some(1));
+    let j3: serde_json::Value = serde_json::from_slice(&o3.stdout).unwrap();
+    assert_eq!(j3["ok"], false);
+    assert_eq!(j3["error"]["code"], "recording_incomplete");
+    assert_eq!(j3["error"]["params"]["recording_id"], id3);
+
+    // recordings info returns exact factual metadata for each recording.
+    let info1 = radio(dir.path())
+        .args(["--json-v2", "recordings", "info", id1])
+        .output()
+        .unwrap();
+    assert!(info1.status.success());
+    let info1_json: serde_json::Value = serde_json::from_slice(&info1.stdout).unwrap();
+    assert_eq!(info1_json["data"]["id"], id1);
+    assert_eq!(info1_json["data"]["status"], "complete");
+    assert!(info1_json["data"]["media_duration_ms"].is_u64());
+
+    // Duplicate --id is rejected before touching existing recording.
+    let dup = radio(dir.path())
+        .args([
+            "--json-v2",
+            "record",
+            &s1.stationuuid,
+            "--duration",
+            "1s",
+            "--id",
+            id1,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dup.status.code(), Some(1));
+    let dup_json: serde_json::Value = serde_json::from_slice(&dup.stdout).unwrap();
+    assert_eq!(dup_json["error"]["code"], "recording_exists");
+
+    // recordings remove succeeds on finished recordings even while MediaLock is held.
+    let rm_done = radio(dir.path())
+        .args(["--json-v2", "recordings", "remove", id2])
+        .output()
+        .unwrap();
+    assert!(
+        rm_done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rm_done.stderr)
+    );
+    let rm_done_json: serde_json::Value = serde_json::from_slice(&rm_done.stdout).unwrap();
+    assert_eq!(rm_done_json["data"]["removed"], true);
+}

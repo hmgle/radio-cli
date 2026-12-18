@@ -118,6 +118,8 @@ impl RecordingController {
                 recorder::RecordingMetadata {
                     station: &station,
                     track: Some(&track),
+                    id: None,
+                    requested_until: None,
                 },
                 target.url.to_owned(),
                 duration,
@@ -335,6 +337,8 @@ impl RecordingController {
                         recorder::RecordingMetadata {
                             station: &probe.station,
                             track: Some(&probe.track),
+                            id: None,
+                            requested_until: None,
                         },
                         &probe.url,
                         &probe.dir,

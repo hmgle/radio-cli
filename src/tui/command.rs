@@ -515,6 +515,8 @@ pub(super) fn parse(
         Some(Action::Record {
             uuid,
             duration,
+            until: None,
+            id: None,
             output_dir,
         }) => Parsed::Worker(Command::Record {
             uuid: (!current_record).then_some(uuid),

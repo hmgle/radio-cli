@@ -2,14 +2,16 @@ use crate::error::{DomainError, ErrorCode};
 use crate::{
     USER_AGENT,
     config::{Config, validate_url},
+    directory::Directory,
     model::{Recording, Station},
     process,
     store::Store,
 };
 use anyhow::{Context, Result, bail};
+use fs2::FileExt;
 use serde_json::Value;
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -20,6 +22,65 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+pub struct RecordingLock {
+    file: File,
+}
+
+impl RecordingLock {
+    fn path(runtime_dir: &Path, id: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let key = format!("{:x}", Sha256::digest(id.as_bytes()));
+        runtime_dir.join("recordings").join(format!("{key}.lock"))
+    }
+
+    pub fn acquire(runtime_dir: &Path, id: &str) -> Result<Self> {
+        Self::try_acquire(runtime_dir, id)?
+            .ok_or_else(|| DomainError::new(ErrorCode::RecordingInUse).into())
+    }
+
+    pub fn try_acquire(runtime_dir: &Path, id: &str) -> Result<Option<Self>> {
+        Self::try_lock(runtime_dir, id, true)
+    }
+
+    pub fn try_acquire_shared(runtime_dir: &Path, id: &str) -> Result<Option<Self>> {
+        Self::try_lock(runtime_dir, id, false)
+    }
+
+    fn try_lock(runtime_dir: &Path, id: &str, exclusive: bool) -> Result<Option<Self>> {
+        let path = Self::path(runtime_dir, id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        let locked = if exclusive {
+            FileExt::try_lock_exclusive(&file)
+        } else {
+            FileExt::try_lock_shared(&file)
+        };
+        match locked {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(error) if is_lock_contended(&error) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+fn is_lock_contended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
+impl Drop for RecordingLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
+}
 
 pub struct Recorder {
     pub space_estimated: bool,
@@ -37,11 +98,14 @@ pub struct Recorder {
     reconnects: Arc<AtomicU64>,
     finished: bool,
     stop_requested: bool,
+    _lock: RecordingLock,
 }
 
 pub struct RecordingMetadata<'a> {
     pub station: &'a Station,
     pub track: Option<&'a str>,
+    pub id: Option<&'a str>,
+    pub requested_until: Option<jiff::Timestamp>,
 }
 
 fn filename_component(text: &str, max_chars: usize, max_bytes: usize) -> String {
@@ -195,8 +259,29 @@ fn complete_finalization(store: &Store, record: &mut Recording) -> Result<()> {
 }
 
 pub fn recover(store: &Store) -> Result<Vec<String>> {
+    recover_in(store, None)
+}
+
+pub fn recover_in(store: &Store, runtime_dir: Option<&Path>) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
     for mut r in store.unfinished_recordings()? {
+        let _lock = if let Some(rt) = runtime_dir {
+            let Some(lock) = RecordingLock::try_acquire(rt, &r.id)? else {
+                continue;
+            };
+            let Ok(current) = store.recording(&r.id) else {
+                continue;
+            };
+            if !matches!(current.status.as_str(), "recording" | "finalizing")
+                && !current.recovery_pending
+            {
+                continue;
+            }
+            r = current;
+            Some(lock)
+        } else {
+            None
+        };
         let result = (|| -> Result<()> {
             if r.status == "finalizing" {
                 return complete_finalization(store, &mut r);
@@ -327,6 +412,8 @@ impl Recorder {
             RecordingMetadata {
                 station,
                 track: None,
+                id: None,
+                requested_until: None,
             },
             url,
             dir,
@@ -350,6 +437,25 @@ impl Recorder {
             .map(crate::clean_text)
             .map(|title| title.trim().to_owned())
             .filter(|title| !title.is_empty());
+        let id = match metadata.id {
+            Some(custom) => parse_recording_id(custom)?,
+            None => uuid::Uuid::new_v4().to_string(),
+        };
+        let lock = RecordingLock::acquire(&config.runtime_dir, &id)?;
+        if store.recording(&id).is_ok() {
+            bail!(DomainError::new(ErrorCode::RecordingExists).with("id", &id));
+        }
+        let (effective_duration, requested_duration_ms, requested_until) =
+            if let Some(until) = metadata.requested_until {
+                let remaining = remaining_until(until)?;
+                (Some(remaining), None, Some(crate::timestamp::format(until)))
+            } else {
+                (
+                    duration,
+                    duration.map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64),
+                    None,
+                )
+            };
         validate_url(url)?;
         let codec = info["streams"][0]["codec_name"]
             .as_str()
@@ -361,7 +467,7 @@ impl Recorder {
             config.settings.recording_min_free_mb,
             station.bitrate,
             &info,
-            duration,
+            effective_duration,
         );
         // A missing destination uses its nearest existing ancestor's filesystem.
         // Check before creating it so a rejected recording leaves no directories.
@@ -387,7 +493,6 @@ impl Recorder {
         }
         fs::create_dir_all(&dir)?;
         let dir = fs::canonicalize(dir)?;
-        let id = uuid::Uuid::new_v4().to_string();
         // Leave byte room for timestamps, suffixes, .part and .json.tmp even
         // when station and track names contain multibyte Unicode characters.
         let name = filename_component(&station.name, 60, 180);
@@ -440,7 +545,7 @@ impl Recorder {
             "-c:a",
             "copy",
         ]);
-        if let Some(duration) = duration {
+        if let Some(duration) = effective_duration {
             command.arg("-t").arg(duration.as_secs_f64().to_string());
         }
         command.args(["-progress", "pipe:2", "-f", muxer, "pipe:1"]);
@@ -512,16 +617,18 @@ impl Recorder {
             error: None,
             reconnects: 0,
             recovery_pending: false,
+            requested_duration_ms,
+            requested_until,
         };
         let recorder = Self {
             space_estimated,
             child,
             record,
             partial,
-            deadline: duration.map(|d| {
+            deadline: effective_duration.map(|d| {
                 Instant::now() + d + Duration::from_secs(config.settings.playback_timeout_secs)
             }),
-            target_duration: duration,
+            target_duration: effective_duration,
             ended_without_stop: false,
             timed_out: false,
             progress,
@@ -531,6 +638,7 @@ impl Recorder {
             reconnects,
             finished: false,
             stop_requested: false,
+            _lock: lock,
         };
         store.save_recording(&recorder.record)?;
         sidecar(&recorder.record)?;
@@ -715,6 +823,163 @@ pub fn parse_duration(value: &str) -> Result<Duration> {
     Ok(Duration::from_secs(secs))
 }
 
+pub fn parse_until(value: &str) -> Result<jiff::Timestamp> {
+    value
+        .trim()
+        .parse::<jiff::Timestamp>()
+        .context(DomainError::new(ErrorCode::InvalidUntil))
+}
+
+pub fn parse_recording_id(value: &str) -> Result<String> {
+    let parsed =
+        uuid::Uuid::parse_str(value.trim()).context(DomainError::new(ErrorCode::InvalidUuid))?;
+    Ok(parsed.to_string())
+}
+
+pub fn remaining_until(until: jiff::Timestamp) -> Result<Duration> {
+    let now = jiff::Timestamp::now();
+    if until <= now {
+        bail!(
+            DomainError::new(ErrorCode::UntilExpired)
+                .with("until", crate::timestamp::format(until))
+        );
+    }
+    let span = until.duration_since(now);
+    let secs = span.as_secs();
+    let nanos = span.subsec_nanos();
+    if secs < 0 || (secs == 0 && nanos <= 0) {
+        bail!(
+            DomainError::new(ErrorCode::UntilExpired)
+                .with("until", crate::timestamp::format(until))
+        );
+    }
+    let duration = Duration::new(secs as u64, nanos as u32);
+    if duration > Duration::from_secs(365 * 24 * 3600) {
+        bail!(DomainError::new(ErrorCode::DurationRange));
+    }
+    Ok(duration)
+}
+
+pub fn attach_recording_id(error: anyhow::Error, recording_id: &str) -> anyhow::Error {
+    let mut domain = error
+        .downcast_ref::<DomainError>()
+        .cloned()
+        .unwrap_or_else(|| DomainError::new(ErrorCode::RecordingIncomplete));
+    domain
+        .params
+        .entry("recording_id".into())
+        .or_insert_with(|| recording_id.to_owned());
+    error.context(domain)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn standalone_start(
+    config: &Config,
+    store: &Store,
+    directory: &mut Directory,
+    uuid: &str,
+    duration: Option<Duration>,
+    until: Option<jiff::Timestamp>,
+    id: Option<&str>,
+    dir: Option<&Path>,
+    stop: &Arc<AtomicBool>,
+) -> Result<Recorder> {
+    if let Some(until) = until {
+        remaining_until(until)?;
+    }
+    let validated_id = id.map(parse_recording_id).transpose()?;
+    if let Some(ref custom_id) = validated_id {
+        let _probe_lock = RecordingLock::acquire(&config.runtime_dir, custom_id)?;
+        if store.recording(custom_id).is_ok() {
+            bail!(DomainError::new(ErrorCode::RecordingExists).with("id", custom_id));
+        }
+    }
+    let mut station = store.station(uuid)?;
+    let mut tried = Vec::new();
+    let mut last = None;
+    let output_dir = dir.unwrap_or(&config.recording_dir);
+    for refresh in [false, true] {
+        if refresh {
+            if station.custom {
+                break;
+            }
+            if let Ok(Some(updated)) = directory.refresh(uuid) {
+                store.upsert(&updated)?;
+                station = updated;
+            }
+        }
+        for url in station.stream_candidates(&store.backups(uuid)?) {
+            if tried.contains(&url) {
+                continue;
+            }
+            tried.push(url.clone());
+            let probe_timeout = match until {
+                Some(ts) => {
+                    let remaining = remaining_until(ts)?;
+                    Duration::from_secs(config.settings.probe_timeout_secs).min(remaining)
+                }
+                None => Duration::from_secs(config.settings.probe_timeout_secs),
+            };
+            let result = probe_with_timeout(config, &url, stop, probe_timeout).and_then(|info| {
+                let codec = info["streams"][0]["codec_name"]
+                    .as_str()
+                    .context(DomainError::new(ErrorCode::NoAudio))?;
+                format_for_codec(codec)?;
+                Recorder::start_with_metadata(
+                    config,
+                    store,
+                    RecordingMetadata {
+                        station: &station,
+                        track: None,
+                        id: validated_id.as_deref(),
+                        requested_until: until,
+                    },
+                    &url,
+                    output_dir,
+                    duration,
+                    info,
+                )
+            });
+            match result {
+                Ok(recorder) => return Ok(recorder),
+                Err(error) => {
+                    let terminal_domain = error.downcast_ref::<DomainError>().is_some_and(|d| {
+                        matches!(
+                            d.code,
+                            ErrorCode::UntilExpired
+                                | ErrorCode::RecordingExists
+                                | ErrorCode::RecordingInUse
+                                | ErrorCode::InsufficientSpace
+                                | ErrorCode::MissingDependency
+                                | ErrorCode::Cancelled
+                        )
+                    });
+                    if terminal_domain
+                        || stop.load(Ordering::Relaxed)
+                        || error.chain().any(|cause| {
+                            cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                                matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::NotFound
+                                        | std::io::ErrorKind::PermissionDenied
+                                )
+                            })
+                        })
+                    {
+                        return Err(error);
+                    }
+                    if let Some(ts) = until {
+                        remaining_until(ts)?;
+                    }
+                    last = Some(error);
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!(DomainError::new(ErrorCode::NoRecordingStream))))
+        .context(DomainError::new(ErrorCode::RecordingSourcesFailed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,6 +1015,8 @@ mod tests {
             error: None,
             reconnects: 0,
             recovery_pending: false,
+            requested_duration_ms: None,
+            requested_until: None,
         }
     }
 
@@ -952,5 +1219,85 @@ mod tests {
             assert_eq!(fs::read(final_path).unwrap(), b"verified audio");
             assert_eq!(r.status, "finalizing");
         }
+    }
+
+    #[test]
+    fn until_and_recording_id_parsing_validate_bounds_and_formats() {
+        assert!(parse_until("2026-12-18T10:00:00Z").is_ok());
+        assert!(parse_until("2026-12-18T10:00:00+08:00").is_ok());
+        assert!(parse_until("not-a-timestamp").is_err());
+
+        let past = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+        assert_eq!(
+            remaining_until(past)
+                .unwrap_err()
+                .downcast_ref::<DomainError>()
+                .unwrap()
+                .code,
+            ErrorCode::UntilExpired
+        );
+        let future = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(10);
+        assert!(remaining_until(future).unwrap() > Duration::ZERO);
+        let too_far = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(400 * 24 * 3600);
+        assert_eq!(
+            remaining_until(too_far)
+                .unwrap_err()
+                .downcast_ref::<DomainError>()
+                .unwrap()
+                .code,
+            ErrorCode::DurationRange
+        );
+
+        let raw = "550E8400-E29B-41D4-A716-446655440000";
+        assert_eq!(
+            parse_recording_id(raw).unwrap(),
+            "550e8400-e29b-41d4-a716-446655440000"
+        );
+        assert!(parse_recording_id("not-a-uuid").is_err());
+    }
+
+    #[test]
+    fn recovery_skips_actively_locked_recordings_and_recovers_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("run");
+        let store = Store::open(&dir.path().join("radio.db")).unwrap();
+
+        let mut active = pending(dir.path());
+        active.id = uuid::Uuid::new_v4().to_string();
+        active.status = "recording".into();
+        let active_partial = dir.path().join("active.mp3.part");
+        fs::write(&active_partial, b"live bytes").unwrap();
+        active.path = active_partial.to_string_lossy().into();
+        active.final_path = Some(dir.path().join("active.mp3").to_string_lossy().into());
+        store.save_recording(&active).unwrap();
+
+        let mut orphan = pending(dir.path());
+        orphan.id = uuid::Uuid::new_v4().to_string();
+        orphan.status = "recording".into();
+        let orphan_partial = dir.path().join("orphan.mp3.part");
+        fs::write(&orphan_partial, b"crashed bytes").unwrap();
+        orphan.path = orphan_partial.to_string_lossy().into();
+        orphan.final_path = Some(dir.path().join("orphan.mp3").to_string_lossy().into());
+        store.save_recording(&orphan).unwrap();
+
+        let lock = RecordingLock::acquire(&runtime, &active.id).unwrap();
+        assert!(
+            RecordingLock::try_acquire(&runtime, &active.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            RecordingLock::try_acquire_shared(&runtime, &active.id)
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(recover_in(&store, Some(&runtime)).unwrap().is_empty());
+        assert_eq!(store.recording(&active.id).unwrap().status, "recording");
+        assert_eq!(store.recording(&orphan.id).unwrap().status, "interrupted");
+
+        drop(lock);
+        assert!(recover_in(&store, Some(&runtime)).unwrap().is_empty());
+        assert_eq!(store.recording(&active.id).unwrap().status, "interrupted");
     }
 }

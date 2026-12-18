@@ -1694,6 +1694,8 @@ mod tests {
                     error: None,
                     reconnects: 0,
                     recovery_pending: false,
+                    requested_duration_ms: None,
+                    requested_until: None,
                 })
                 .unwrap();
         }
