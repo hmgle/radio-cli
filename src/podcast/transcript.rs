@@ -72,6 +72,7 @@ pub(super) fn validate(segments: &mut [Segment]) -> Result<()> {
     segments.sort_by_key(|s| (s.start_ms, s.end_ms));
     Ok(())
 }
+#[cfg(test)]
 fn cached(config: &Config, episode: &Episode) -> Result<Option<Vec<Segment>>> {
     Ok(cached_detailed(config, episode)?.map(|c| c.segments))
 }
@@ -126,6 +127,16 @@ fn cached_detailed(
     }))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OverwritePolicy {
+    /// Always replace existing complete cache (explicit user import).
+    Replace,
+    /// Never overwrite an explicit user import that exists or arrived concurrently.
+    PreserveImport,
+    /// Never overwrite any existing complete cache (feed fetch / windowed ASR).
+    PreserveAny,
+}
+
 pub(super) fn save(
     config: &Config,
     episode: &Episode,
@@ -133,17 +144,25 @@ pub(super) fn save(
     segments: Vec<Segment>,
     stop: &AtomicBool,
 ) -> Result<Vec<Segment>> {
-    save_with_language(config, episode, source, None, segments, stop)
+    let policy = if source.starts_with("http") {
+        OverwritePolicy::PreserveAny
+    } else if source == "import" {
+        OverwritePolicy::Replace
+    } else {
+        OverwritePolicy::PreserveImport
+    };
+    Ok(save_detailed(config, episode, source, None, segments, policy, stop)?.segments)
 }
 
-pub(super) fn save_with_language(
+pub(super) fn save_detailed(
     config: &Config,
     episode: &Episode,
     source: String,
     language: Option<String>,
     mut segments: Vec<Segment>,
+    policy: OverwritePolicy,
     stop: &AtomicBool,
-) -> Result<Vec<Segment>> {
+) -> Result<crate::transcript::TranscriptInput> {
     check(stop)?;
     validate(&mut segments)?;
     let p = path(config, episode);
@@ -156,24 +175,45 @@ pub(super) fn save_with_language(
         .open(p.with_extension("lock"))?;
     lock.lock_exclusive()?;
     check(stop)?;
-    // A slow automatic fetch must never overwrite an explicit import or ASR
-    // result that finished while its request was in flight.
-    if source.starts_with("http")
-        && let Ok(Some(existing)) = cached(config, episode)
+    // Protect existing complete/imported captions under the exclusive cache lock
+    // so slow fetches or ASR runs never silently clobber concurrent imports.
+    if policy != OverwritePolicy::Replace
+        && let Ok(Some(existing)) = cached_detailed(config, episode)
+        && (policy == OverwritePolicy::PreserveAny || existing.source == "import")
     {
         return Ok(existing);
     }
+    let normalized_source: &'static str = if source.starts_with("http") {
+        "feed"
+    } else if source == "import" {
+        "import"
+    } else {
+        "local-asr"
+    };
+    let normalized_lang = normalize_language(language);
     let data = serde_json::to_vec(&Cache {
         version: 1,
         media: episode.media(),
         source,
-        language: normalize_language(language),
+        language: normalized_lang.clone(),
         segments: segments.clone(),
     })?;
     ensure!(data.len() as u64 <= LIMIT, invalid());
     check(stop)?;
     crate::files::write_atomic(&p, &data, None)?;
-    Ok(segments)
+    let end_ms = episode
+        .observed_duration_ms
+        .or(episode.duration_ms)
+        .or_else(|| segments.last().map(|s| s.end_ms));
+    let covered_ranges_ms = end_ms.map(|end| vec![[0, end]]).unwrap_or_default();
+    Ok(crate::transcript::TranscriptInput {
+        source: normalized_source,
+        language: normalized_lang,
+        coverage: "complete",
+        covered_ranges_ms,
+        end_ms,
+        segments,
+    })
 }
 
 /// SRT and WebVTT cues. Layout/style metadata is ignored; text is always plain.
@@ -290,27 +330,15 @@ pub(crate) fn load_detailed(
                 .send()
                 .map_err(super::feed::network_error)?;
             let (_, data) = super::feed::body(response, stop)?;
-            let segments = save_with_language(
+            save_detailed(
                 config,
                 episode,
                 t.url.clone(),
                 t.language.clone(),
                 parse(&data)?,
+                OverwritePolicy::PreserveAny,
                 stop,
-            )?;
-            let end_ms = episode
-                .observed_duration_ms
-                .or(episode.duration_ms)
-                .or_else(|| segments.last().map(|s| s.end_ms));
-            let covered_ranges_ms = end_ms.map(|end| vec![[0, end]]).unwrap_or_default();
-            Ok::<_, anyhow::Error>(crate::transcript::TranscriptInput {
-                source: "feed",
-                language: normalize_language(t.language.clone()),
-                coverage: "complete",
-                covered_ranges_ms,
-                end_ms,
-                segments,
-            })
+            )
         })();
         match result {
             Ok(loaded) => return Ok(Some(loaded)),
@@ -354,28 +382,54 @@ fn prepare_audio(
     episode: &Episode,
     stop: &Arc<AtomicBool>,
     progress: Option<&std::sync::atomic::AtomicU64>,
-) -> Result<super::Download> {
+) -> Result<(super::Download, super::download::EpisodeAudioLock)> {
+    if let Some(audio_lock) =
+        super::download::EpisodeAudioLock::try_acquire_shared(config, &episode.id)?
+        && let Some(download) = store
+            .podcast_download(&episode.id)?
+            .filter(|d| d.offline_path(episode).is_some())
+    {
+        ensure!(
+            download.matches_media(episode),
+            error(crate::t!("podcast_subtitle_changed"))
+        );
+        if let Some(progress) = progress {
+            progress.store(0, Ordering::Relaxed);
+        }
+        return Ok((download, audio_lock));
+    }
+    // Downloading missing audio coordinates with TUI download sessions via MediaLock,
+    // which is released before local ASR inference starts.
+    let download = {
+        let _media_lock = crate::process::MediaLock::acquire(&config.runtime_dir)?;
+        if let Some(download) = store
+            .podcast_download(&episode.id)?
+            .filter(|d| d.offline_path(episode).is_some())
+        {
+            download
+        } else {
+            if let Some(progress) = progress {
+                progress.store(DOWNLOADING, Ordering::Relaxed);
+            } else {
+                eprintln!("{}", crate::t!("podcast_subtitle_downloading"));
+            }
+            super::download(config, &episode.id, stop)?
+        }
+    };
+    let audio_lock = super::download::EpisodeAudioLock::try_acquire_shared(config, &episode.id)?
+        .ok_or_else(|| error(crate::t!("podcast_download_busy")))?;
     let download = store
         .podcast_download(&episode.id)?
-        .filter(|d| d.offline_path(episode).is_some());
-    let download = if let Some(download) = download {
-        download
-    } else {
-        if let Some(progress) = progress {
-            progress.store(DOWNLOADING, Ordering::Relaxed);
-        } else {
-            eprintln!("{}", crate::t!("podcast_subtitle_downloading"));
-        }
-        super::download(config, &episode.id, stop)?
-    };
+        .filter(|d| d.offline_path(episode).is_some())
+        .unwrap_or(download);
     ensure!(
-        download.matches_media(episode),
+        download.offline_path(episode).is_some() && download.matches_media(episode),
         error(crate::t!("podcast_subtitle_changed"))
     );
     if let Some(progress) = progress {
         progress.store(0, Ordering::Relaxed);
     }
-    Ok(download)
+    Ok((download, audio_lock))
 }
 
 pub(crate) fn manage(
@@ -398,7 +452,7 @@ pub(crate) fn manage(
         )?
     } else if transcribe {
         crate::speech::check_transcription(config, stop)?;
-        let download = prepare_audio(config, store, &episode, stop, progress)?;
+        let (download, _audio_lock) = prepare_audio(config, store, &episode, stop, progress)?;
         let segments =
             crate::speech::transcribe(config, Path::new(&download.path), stop, progress)?;
         // A refresh may have replaced the enclosure while inference was running.
@@ -406,14 +460,16 @@ pub(crate) fn manage(
             store.podcast_episode(id)?.media() == episode.media(),
             error(crate::t!("podcast_subtitle_changed"))
         );
-        save_with_language(
+        save_detailed(
             config,
             &episode,
             "local-asr".into(),
             Some(config.settings.subtitles.language.clone()),
             segments,
+            OverwritePolicy::PreserveImport,
             stop,
         )?
+        .segments
     } else {
         load(config, &episode, stop)?.ok_or_else(|| error(crate::t!("podcast_subtitle_missing")))?
     };
@@ -447,13 +503,51 @@ mod tests {
         let episode = store.podcast_episodes(&f.id).unwrap().remove(0);
         let stop = Arc::new(AtomicBool::new(false));
         let progress = std::sync::atomic::AtomicU64::new(99);
-        let d = prepare_audio(&config, &store, &episode, &stop, Some(&progress)).unwrap();
+        let (d, lock1) = prepare_audio(&config, &store, &episode, &stop, Some(&progress)).unwrap();
         assert_eq!(d.state, "complete");
         assert!(d.matches_media(&episode));
         assert_eq!(progress.load(Ordering::Relaxed), 0);
         drop(server);
-        let cached = prepare_audio(&config, &store, &episode, &stop, None).unwrap();
+        let (cached, lock2) = prepare_audio(&config, &store, &episode, &stop, None).unwrap();
         assert_eq!(d.path, cached.path, "reuse current downloads offline");
+
+        // With MediaLock held (TUI open), reusing an already-downloaded episode still succeeds
+        // without MediaLock, while blocking concurrent download removal via EpisodeAudioLock.
+        let _media_lock = crate::process::MediaLock::acquire(&config.runtime_dir).unwrap();
+        let (reused, audio_lock) = prepare_audio(&config, &store, &episode, &stop, None).unwrap();
+        assert_eq!(reused.path, d.path);
+        let mut dl_copy = reused.clone();
+        assert!(super::super::download::remove(&config, &store, &mut dl_copy).is_err());
+        drop((lock1, lock2, audio_lock));
+        assert!(super::super::download::remove(&config, &store, &mut dl_copy).is_ok());
+    }
+
+    #[test]
+    fn save_detailed_preserves_existing_import_and_returns_real_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let episode = Episode {
+            id: "race-ep".into(),
+            url: "https://example.test/audio.mp3".into(),
+            ..Default::default()
+        };
+        let stop = AtomicBool::new(false);
+        let imported = parse(b"00:00.000 --> 00:01.000\nImported line").unwrap();
+        save(&config, &episode, "import".into(), imported, &stop).unwrap();
+
+        let feed_cues = parse(b"00:00.000 --> 00:02.000\nSlow feed line").unwrap();
+        let res = save_detailed(
+            &config,
+            &episode,
+            "https://example.test/captions.vtt".into(),
+            Some("en".into()),
+            feed_cues,
+            OverwritePolicy::PreserveAny,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(res.source, "import");
+        assert_eq!(res.segments[0].text, "Imported line");
     }
 
     #[test]

@@ -464,10 +464,7 @@ fn run_inner(mut cli: Cli) -> Result<()> {
             action => {
                 let _lock = if matches!(
                     &action,
-                    crate::podcast::Action::Subtitles {
-                        transcribe: true,
-                        ..
-                    } | crate::podcast::Action::Download { .. }
+                    crate::podcast::Action::Download { .. }
                         | crate::podcast::Action::Downloads {
                             action: crate::podcast::DownloadAction::Resume { .. }
                                 | crate::podcast::DownloadAction::Remove { .. }

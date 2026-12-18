@@ -159,7 +159,7 @@ impl Drop for PartialLock {
     }
 }
 
-fn lock_partial(config: &Config, episode: &Episode, exclusive: bool) -> Result<PartialLock> {
+fn try_lock_partial(config: &Config, episode: &Episode) -> Result<PartialLock> {
     let lock_path = transcript::path(config, episode).with_extension("partial.lock");
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent)?;
@@ -170,11 +170,17 @@ fn lock_partial(config: &Config, episode: &Episode, exclusive: bool) -> Result<P
         .read(true)
         .write(true)
         .open(&lock_path)?;
-    if exclusive {
-        fs2::FileExt::lock_exclusive(&file)?;
-    } else {
-        fs2::FileExt::lock_shared(&file)?;
-    }
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::WouldBlock
+            || err.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+        {
+            anyhow::Error::new(crate::error::DomainError::new(
+                crate::error::ErrorCode::SubtitleBusy,
+            ))
+        } else {
+            anyhow::Error::new(err)
+        }
+    })?;
     Ok(PartialLock(file))
 }
 fn path(config: &Config, episode: &Episode) -> PathBuf {
@@ -185,15 +191,8 @@ fn source(config: &Config) -> String {
     format!("{}:{}:{}", s.model, s.language, s.max_segment_secs)
 }
 fn read(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
-    let path = path(config, episode);
-    if !path.exists() {
-        return Ok(None);
-    }
-    let _lock = lock_partial(config, episode, false)?;
-    read_unlocked(config, episode)
-}
-
-fn read_unlocked(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
+    // Lock-free atomic snapshot read: writers only replace via atomic rename or
+    // append newline-terminated records, and torn trailing lines are ignored.
     let path = path(config, episode);
     if !path.exists() {
         return Ok(None);
@@ -397,13 +396,37 @@ pub(crate) fn generate_range(
     to_ms: Option<u64>,
     stop: &Arc<AtomicBool>,
 ) -> Result<()> {
+    generate_range_with(
+        config,
+        store,
+        episode,
+        from_ms,
+        to_ms,
+        stop,
+        ChunkRecognizer::start_with_inference,
+    )
+}
+
+fn generate_range_with(
+    config: &Config,
+    store: &Store,
+    episode: &Episode,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    stop: &Arc<AtomicBool>,
+    start_recognizer: impl FnOnce(
+        &Config,
+        crate::speech::InferenceLock,
+        &Arc<AtomicBool>,
+    ) -> Result<ChunkRecognizer>,
+) -> Result<()> {
     transcript::check(stop)?;
     // Never overwrite existing complete or user-imported captions.
     if transcript::has_complete_or_imported(config, episode)? {
         return Ok(());
     }
-    let _partial_lock = lock_partial(config, episode, true)?;
-    let mut partial = read_unlocked(config, episode)?
+    let _partial_lock = try_lock_partial(config, episode)?;
+    let mut partial = read(config, episode)?
         .filter(|p| p.source == source(config))
         .unwrap_or_else(|| Partial {
             version: 1,
@@ -416,17 +439,22 @@ pub(crate) fn generate_range(
     if partial.next_in_range(start_win, end_win).is_none() {
         return Ok(());
     }
-    let local = store
-        .podcast_download(&episode.id)?
-        .filter(|d| d.offline_path(episode).is_some());
-    let (input, is_local) = if let Some(d) = local {
-        (d.path, true)
+    // Acquire global inference concurrency lock BEFORE any remote network probe
+    // so competing ASR jobs fail fast with subtitle_busy without extra traffic.
+    let inference = crate::speech::acquire_inference(config)?;
+    let (input, is_local, _audio_lock) = if let Some(audio_lock) =
+        super::download::EpisodeAudioLock::try_acquire_shared(config, &episode.id)?
+        && let Some(d) = store
+            .podcast_download(&episode.id)?
+            .filter(|d| d.offline_path(episode).is_some())
+    {
+        (d.path, true, Some(audio_lock))
     } else {
         let url = super::feed::url(&episode.url, None)?.to_string();
         verify_remote_seekable(config, &url, stop)?;
-        (url, false)
+        (url, false, None)
     };
-    let mut recognizer = ChunkRecognizer::start(config, stop)?;
+    let mut recognizer = start_recognizer(config, inference, stop)?;
     partial.version = 2;
     save(config, episode, &partial)?;
     while let Some(index) = partial.next_in_range(start_win, end_win) {
@@ -481,12 +509,13 @@ pub(crate) fn generate_range(
         save_window(config, episode, &mut partial, index, received)?;
     }
     if partial.is_complete() {
-        transcript::save_with_language(
+        transcript::save_detailed(
             config,
             episode,
             "local-asr".into(),
             Some(config.settings.subtitles.language.clone()),
             partial.segments.clone(),
+            transcript::OverwritePolicy::PreserveAny,
             stop,
         )?;
         let _ = fs::remove_file(path(config, episode));
@@ -502,8 +531,8 @@ pub(crate) fn generate(
     progress: &AtomicU64,
 ) -> Result<serde_json::Value> {
     let episode = &captions.episode;
-    let _partial_lock = lock_partial(config, episode, true)?;
-    let mut partial = read_unlocked(config, episode)?
+    let _partial_lock = try_lock_partial(config, episode)?;
+    let mut partial = read(config, episode)?
         .filter(|p| p.source == source(config))
         .unwrap_or_else(|| Partial {
             version: 1,
@@ -514,13 +543,15 @@ pub(crate) fn generate(
     if !partial.segments.is_empty() {
         captions.reset(&partial.segments);
     }
-    let local = store
-        .podcast_download(&episode.id)?
-        .filter(|d| d.offline_path(episode).is_some());
-    let input = if let Some(d) = local {
-        d.path
+    let (input, _audio_lock) = if let Some(audio_lock) =
+        super::download::EpisodeAudioLock::try_acquire_shared(config, &episode.id)?
+        && let Some(d) = store
+            .podcast_download(&episode.id)?
+            .filter(|d| d.offline_path(episode).is_some())
+    {
+        (d.path, Some(audio_lock))
     } else {
-        super::feed::url(&episode.url, None)?.to_string()
+        (super::feed::url(&episode.url, None)?.to_string(), None)
     };
     let mut recognizer = ChunkRecognizer::start(config, stop)?;
     partial.version = 2;
@@ -574,16 +605,17 @@ pub(crate) fn generate(
         save_window(config, episode, &mut partial, index, received)?;
         progress.store(origin + WINDOW, Ordering::Relaxed);
     }
-    transcript::save_with_language(
+    let saved = transcript::save_detailed(
         config,
         episode,
         "local-asr".into(),
         Some(config.settings.subtitles.language.clone()),
         partial.segments.clone(),
+        transcript::OverwritePolicy::PreserveImport,
         stop,
     )?;
     let _ = fs::remove_file(path(config, episode));
-    Ok(serde_json::json!({"id":episode.id,"segments":partial.segments.len(),"title":episode.title}))
+    Ok(serde_json::json!({"id":episode.id,"segments":saved.segments.len(),"title":episode.title}))
 }
 
 fn merge(history: &mut Vec<Segment>, mut received: Vec<Segment>) {
@@ -815,5 +847,212 @@ mod tests {
             .unwrap();
         assert_eq!(loaded.source, "import");
         assert_eq!(loaded.segments[0].text, "User imported");
+    }
+
+    #[test]
+    fn nonblocking_partial_lock_allows_snapshot_reads_and_blocks_inference_before_network() {
+        use std::sync::atomic::AtomicUsize;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let server = crate::test_support::Server::new(move |_, stream| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            crate::test_support::response(stream, 200, "audio/mpeg", b"body");
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+        let p = super::super::Preview {
+            feed: super::super::Feed {
+                url: format!("{}/rss", server.url),
+                ..Default::default()
+            },
+            episodes: vec![Episode {
+                title: "Ep".into(),
+                url: format!("{}/audio.mp3", server.url),
+                ..Default::default()
+            }],
+        };
+        let feed = store.podcast_subscribe(&p, &p.feed.url).unwrap();
+        let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // 1. Holding InferenceLock fails fast with subtitle_busy BEFORE any remote HTTP probe.
+        let inf = crate::speech::acquire_inference(&config).unwrap();
+        let err =
+            generate_range(&config, &store, &episode, Some(0), Some(15_000), &stop).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::error::DomainError>()
+                .unwrap()
+                .code,
+            crate::error::ErrorCode::SubtitleBusy
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        drop(inf);
+
+        // 2. Active partial writer returns subtitle_busy immediately to competing writer,
+        //    while readers still read committed snapshot windows without blocking.
+        let writer_lock = try_lock_partial(&config, &episode).unwrap();
+        let mut partial = Partial {
+            version: 2,
+            media: episode.media(),
+            source: source(&config),
+            ..Default::default()
+        };
+        save(&config, &episode, &partial).unwrap();
+        save_window(
+            &config,
+            &episode,
+            &mut partial,
+            0,
+            vec![cue(1_000, "Committed window 0")],
+        )
+        .unwrap();
+
+        let err2 = generate_range(&config, &store, &episode, Some(15_000), Some(30_000), &stop)
+            .unwrap_err();
+        assert_eq!(
+            err2.downcast_ref::<crate::error::DomainError>()
+                .unwrap()
+                .code,
+            crate::error::ErrorCode::SubtitleBusy
+        );
+        let snap = load_partial_detailed(&config, &episode).unwrap().unwrap();
+        assert_eq!(snap.segments.len(), 1);
+        assert_eq!(snap.segments[0].text, "Committed window 0");
+        drop(writer_lock);
+    }
+
+    #[test]
+    fn offline_windowed_asr_succeeds_and_preserves_concurrent_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+        let mp3 = crate::test_support::fixture("libmp3lame", "mp3");
+        let audio_file = dir.path().join("ep.mp3");
+        fs::write(&audio_file, &mp3).unwrap();
+        let server = crate::test_support::Server::new(move |_, stream| {
+            let _ = std::io::Write::write_all(
+                stream,
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                    mp3.len()
+                )
+                .as_bytes(),
+            );
+            let _ = std::io::Write::write_all(stream, &mp3[..1]);
+        });
+        let p = super::super::Preview {
+            feed: super::super::Feed {
+                url: format!("{}/rss", server.url),
+                ..Default::default()
+            },
+            episodes: vec![Episode {
+                title: "ASR Test".into(),
+                url: format!("{}/audio.mp3", server.url),
+                ..Default::default()
+            }],
+        };
+        let feed = store.podcast_subscribe(&p, &p.feed.url).unwrap();
+        let episode = store.podcast_episodes(&feed.id).unwrap().remove(0);
+
+        // Seed completed local download so decode_chunk reads local fixture reliably.
+        let dl_path = super::super::download_path(&config, &episode.id);
+        fs::create_dir_all(dl_path.parent().unwrap()).unwrap();
+        fs::copy(&audio_file, &dl_path).unwrap();
+        store
+            .podcast_save_download(&super::super::Download {
+                episode_id: episode.id.clone(),
+                state: "complete".into(),
+                url: episode.url.clone(),
+                media: Some(episode.media()),
+                path: dl_path.to_string_lossy().into(),
+                bytes: fs::metadata(&dl_path).unwrap().len(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let fake_worker_script = r#"
+import json, sys
+print(json.dumps({"v": 1, "epoch": 0, "type": "ready"}), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    print(json.dumps({"v": 1, "epoch": 0, "type": "segment", "start_ms": 100, "end_ms": 900, "text": "Recognized offline speech"}), flush=True)
+    print(json.dumps({"v": 1, "epoch": 0, "type": "done"}), flush=True)
+"#;
+        let stop = Arc::new(AtomicBool::new(false));
+        generate_range_with(
+            &config,
+            &store,
+            &episode,
+            Some(0),
+            Some(15_000),
+            &stop,
+            |cfg, inf, s| {
+                let mut cmd = std::process::Command::new("python3");
+                cmd.args(["-u", "-c", fake_worker_script])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                ChunkRecognizer::spawn_for_test(cfg, cmd, Some(inf), s)
+            },
+        )
+        .unwrap();
+
+        let loaded = transcript::load_detailed(&config, &episode, &stop)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.source, "local-asr");
+        assert_eq!(loaded.coverage, "complete");
+        assert_eq!(loaded.segments[0].text, "Recognized offline speech");
+
+        // Now test concurrent user import arriving DURING ASR run:
+        // Remove full cache, start ASR worker that sleeps briefly while main thread imports captions.
+        fs::remove_file(transcript::path(&config, &episode)).unwrap();
+        let cfg2 = config.clone();
+        let ep2 = episode.clone();
+        let stop2 = stop.clone();
+        let concurrent_script = r#"
+import json, sys, time
+print(json.dumps({"v": 1, "epoch": 0, "type": "ready"}), flush=True)
+for line in sys.stdin:
+    time.sleep(0.25)
+    print(json.dumps({"v": 1, "epoch": 0, "type": "segment", "start_ms": 100, "end_ms": 900, "text": "ASR should not clobber import"}), flush=True)
+    print(json.dumps({"v": 1, "epoch": 0, "type": "done"}), flush=True)
+"#;
+        let importer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            transcript::save(
+                &cfg2,
+                &ep2,
+                "import".into(),
+                vec![cue(200, "Concurrent user import")],
+                &stop2,
+            )
+            .unwrap();
+        });
+        generate_range_with(
+            &config,
+            &store,
+            &episode,
+            Some(0),
+            Some(15_000),
+            &stop,
+            |cfg, inf, s| {
+                let mut cmd = std::process::Command::new("python3");
+                cmd.args(["-u", "-c", concurrent_script])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                ChunkRecognizer::spawn_for_test(cfg, cmd, Some(inf), s)
+            },
+        )
+        .unwrap();
+        importer.join().unwrap();
+
+        let final_loaded = transcript::load_detailed(&config, &episode, &stop)
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_loaded.source, "import");
+        assert_eq!(final_loaded.segments[0].text, "Concurrent user import");
     }
 }

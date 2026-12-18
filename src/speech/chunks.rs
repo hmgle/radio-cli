@@ -49,6 +49,14 @@ impl Drop for ChunkRecognizer {
 impl ChunkRecognizer {
     pub fn start(config: &Config, stop: &Arc<AtomicBool>) -> Result<Self> {
         let inference = models::acquire_inference(config)?;
+        Self::start_with_inference(config, inference, stop)
+    }
+
+    pub fn start_with_inference(
+        config: &Config,
+        inference: models::InferenceLock,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<Self> {
         let lock = prepare_runtime(config, stop, None)?;
         Self::spawn_with_inference(
             worker_command_mode(config, 0, true, true),
@@ -61,6 +69,17 @@ impl ChunkRecognizer {
     #[cfg(test)]
     fn spawn(command: Command, lock: models::ResourceLock, stop: &AtomicBool) -> Result<Self> {
         Self::spawn_with_inference(command, lock, None, stop)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_for_test(
+        config: &Config,
+        command: Command,
+        inference: Option<models::InferenceLock>,
+        stop: &AtomicBool,
+    ) -> Result<Self> {
+        let lock = models::lock(config, false)?;
+        Self::spawn_with_inference(command, lock, inference, stop)
     }
 
     fn spawn_with_inference(

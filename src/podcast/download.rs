@@ -5,9 +5,10 @@ use super::{
 };
 use crate::{config::Config, store::Store};
 use anyhow::{Context, Result};
+use fs2::FileExt;
 use std::os::unix::fs::MetadataExt;
 use std::{
-    fs,
+    fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -16,6 +17,62 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// Coordinates local downloaded podcast audio reads (offline ASR) with removal/cleanup.
+pub(super) struct EpisodeAudioLock(File);
+
+impl Drop for EpisodeAudioLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+impl EpisodeAudioLock {
+    fn path(config: &Config, id: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let key = format!("{:x}", Sha256::digest(id.as_bytes()));
+        config
+            .runtime_dir
+            .join("podcast-audio")
+            .join(format!("{key}.lock"))
+    }
+
+    pub(super) fn try_acquire_shared(config: &Config, id: &str) -> Result<Option<Self>> {
+        Self::try_lock(config, id, false)
+    }
+
+    pub(super) fn try_acquire_exclusive(config: &Config, id: &str) -> Result<Option<Self>> {
+        Self::try_lock(config, id, true)
+    }
+
+    fn try_lock(config: &Config, id: &str, exclusive: bool) -> Result<Option<Self>> {
+        let path = Self::path(config, id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        let res = if exclusive {
+            FileExt::try_lock_exclusive(&file)
+        } else {
+            FileExt::try_lock_shared(&file)
+        };
+        match res {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+}
 pub fn download_path(config: &Config, id: &str) -> PathBuf {
     config
         .settings
@@ -55,6 +112,13 @@ fn remove_download(
     if download.phase() == DownloadState::Downloading {
         return Err(error(crate::t!("podcast_download_busy")));
     }
+    let Some(_audio_lock) = EpisodeAudioLock::try_acquire_exclusive(config, &download.episode_id)?
+    else {
+        if automatic {
+            return Ok(false);
+        }
+        return Err(error(crate::t!("podcast_subtitle_busy")));
+    };
     let path = if download.path.is_empty() {
         download_path(config, &download.episode_id)
     } else {
