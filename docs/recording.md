@@ -11,9 +11,15 @@ from the TUI or as a standalone CLI command.
 ```sh
 radio record <UUID>
 radio record <UUID> --duration 30m --output-dir ./recordings
+radio record <UUID> --until 2026-12-18T10:00:00+08:00 --id <RECORDING_UUID>
 ```
 
-The standalone command runs until `Ctrl-C` or the requested duration. Progress
+The standalone command runs until `Ctrl-C`, the requested duration, or the
+`--until` RFC 3339 stop deadline (`--until` conflicts with `--duration`). It does
+not acquire the playback `media.lock`, so multiple standalone recordings can run
+concurrently alongside an open TUI in the same `data_dir`. Optional `--id <UUID>`
+lets external schedulers correlate a recording with `recordings info <ID>` even
+if the recording process is killed abruptly; duplicate IDs are rejected. Progress
 and the output path are written to stderr. In the TUI, press `r` to start or stop
 recording the currently playing station. Playback must have reached the playing
 or paused state first; wait for a connecting stream to start. Direct temporary
@@ -73,20 +79,30 @@ and manage them:
 
 ```sh
 radio recordings list
+radio recordings info <ID>
+radio recordings transcript <ID> --from 00:00 --to 05:00 --transcribe
 radio recordings play <ID>
 radio recordings remove <ID>
 radio recordings remove <ID> --index-only
 radio recordings open
 ```
 
-`recordings remove` deletes the indexed media file and sidecar unless
-`--index-only` is used. `recordings open` opens the configured recording
-directory in the platform file manager.
+`recordings info` prints the recording's full JSON metadata (`started_at`,
+`stopped_at`, `media_duration_ms`, `reconnects`, `status`, and requested
+duration/deadline when set). `recordings transcript` reads cached captions or,
+with `--transcribe`, runs decoupled offline ASR on a stopped, decodable
+recording (`complete` or recovered `interrupted`) without blocking TUI playback;
+active or recovery-pending recordings are rejected with `recording_in_use`.
+`recordings remove` deletes the indexed media file, sidecar, and any cached
+recording transcript unless `--index-only` is used (and returns
+`recording_in_use` if the recording is active). `recordings open` opens the
+configured recording directory in the platform file manager.
 
 An interrupted or failed recording keeps its `.part` file and diagnostic state.
-`radio recordings recover` retries publication of recordings left in a pending
-finalization state. It does not turn an interrupted live capture into a complete
-recording.
+`radio recordings recover` (and TUI startup recovery) skips recordings whose
+per-recording active lock is held, and retries publication of orphaned
+recordings left in a pending finalization state. It does not turn an interrupted
+live capture into a complete recording.
 
 On macOS, publication requires a filesystem that supports hard links. If
 publication is interrupted, keep the files in place and run

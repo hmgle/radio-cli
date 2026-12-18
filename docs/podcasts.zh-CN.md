@@ -240,7 +240,15 @@ refresh_hours = 6
 radio podcast episodes FEED_ID --json-v2
 radio podcast subtitles EPISODE_ID --transcribe
 radio podcast subtitles EPISODE_ID --file episode.vtt
+radio podcast transcript EPISODE_ID --from 00:00 --to 05:00 --limit 100 --json-v2
+radio podcast transcript EPISODE_ID --from 05:00 --to 10:00 --transcribe --json-v2
 ```
+
+`podcast transcript` 按时间窗与分页读取有界字幕片段（支持文本、SRT、VTT 或 `--json-v2`），
+不修改播放进度（`position_ms`、`completed`），也不占用播放 `media.lock`，可在 TUI 运行期间
+安全调用。纯读取不会触发音频下载或本地 ASR。显式传入 `--transcribe` 时，分段转写复用增量
+窗口缓存，通过独立推理并发锁与 TUI 语音识别协调（冲突返回 `subtitle_busy`），绝不覆盖已有
+完整或导入字幕；远端音频不支持 HTTP Range 时返回 `remote_seek_unsupported`，不会静默下载整集。
 
 脚本可读取 `podcast episodes` 返回的 `items[].id`；节目 ID 来自 `podcast list`
 或 `podcast add`。日常交互优先使用上面的菜单和当前单集命令。

@@ -36,9 +36,11 @@ Legacy `--json` remains available. Its success shapes are:
 | `station remove` | `{stationuuid,removed,placeholder_kept}` |
 | `station backups` | URL array |
 | `sync` | `{stations,last_sync}` |
-| `record` | Array containing the most recent recording |
+| `record` | Array containing the created recording |
+| `recordings info` | Recording object; always produces JSON |
 | `recordings recover` | `{warnings}` |
 | `recordings remove` | `{id,removed,index_only}` |
+| `recordings transcript`, `podcast transcript` | Bounded transcript page object (`id`, `kind`, `source`, `language`, `coverage`, `status`, `requested_from_ms`, `requested_to_ms`, `covered_ranges_ms`, `items`, `total`, `offset`, `limit`, `has_more`) |
 | `devices` | Array of `{name,description}` from the configured mpv |
 | `doctor` | Object with `checks`, `config`, `database` |
 | `play`, `random`, `recordings play/open` | No legacy JSON result; v2 `data:null` |
@@ -71,12 +73,27 @@ directories or opens SQLite.
 Recording objects include `reconnects`, the number of HTTP retry attempts
 reported by FFmpeg. A positive count means live audio may have gaps even when
 `status` is `complete`; old metadata without this field reads as zero.
+`status: "complete"` confirms clean file finalization, not gap-free broadcast
+coverage. When `--duration` or `--until` is supplied, recording objects also
+record `requested_duration_ms` or `requested_until` respectively.
+
+Standalone `record`, `recordings info`, `recordings recover`, `recordings remove`,
+`recordings transcript`, and `podcast transcript` do not acquire the playback
+`media.lock` and can run concurrently alongside an open TUI. Active recordings
+hold per-recording locks so `Engine` startup and `recordings recover` skip live
+recordings, and `recordings remove` returns `recording_in_use` on active or
+pending recordings. `record` determines its output and exit code strictly from
+its own `recording_id`; if a recording fails after creation, `--json-v2` returns
+the recording ID in `error.params.recording_id` (for example with
+`recording_incomplete`). Additional recording codes are `invalid_until` (exit 2),
+`until_expired` (exit 1), `recording_exists` (exit 1), `recording_incomplete`
+(exit 1), and `recording_not_transcribable` (exit 1).
 
 Station objects include `favicon`, the catalog's optional station-logo URL.
 It defaults to an empty string for older stored rows and custom stations.
 Refresh the catalog with `sync` to populate existing catalog stations.
 
-`info`, `station edit/remove/backups`, and `recordings remove` always produce
+`info`, `station edit/remove/backups`, `recordings info`, and `recordings remove` always produce
 JSON, even without a JSON flag. For station removal, `removed:true` means the
 custom station was removed; `placeholder_kept:true` explicitly indicates that
 an inactive name-only row remains for references or `--keep-references`.
@@ -105,9 +122,12 @@ file types and sizes only, under a shared resource lock;
 stderr. Subtitle codes are `subtitle_settings`, `subtitle_model` (parameter
 `id`), `subtitle_integrity` (`id`, `path`), `subtitle_runtime`,
 `subtitle_platform` (`platform`), `subtitle_space` (`available`, `required`,
-in bytes including reserve), `subtitle_busy`, and `subtitle_failed` (`detail`),
-all exit 1. There is no CLI transcription
-stream in this version.
+in bytes including reserve), `subtitle_busy`, `subtitle_failed` (`detail`),
+`invalid_time_range` (exit 2), and `remote_seek_unsupported` (exit 1).
+All other subtitle codes exit 1. Speech inference across CLI offline ASR and
+TUI speech uses a dedicated concurrency lock (concurrency 1) independent of the
+model `resources.lock` and playback `media.lock`; competing inference returns
+`subtitle_busy`. There is no CLI transcription stream in this version.
 
 Station objects include nullable `geo_lat` and `geo_long` coordinates. Older records default to `null`; run `sync` to populate coordinates provided by the directory. The map uses complete, valid coordinate pairs without inferring locations.
 
@@ -172,6 +192,21 @@ and then generates captions. TUI generation publishes partial captions while
 reading bounded audio windows; CLI output remains a single final result.
 CLI caption commands take an episode ID or the exact `Show::Episode` title.
 TUI commands with an omitted target inherit the playing episode.
+
+`podcast transcript ID [--from TIME] [--to TIME] [--offset N] [--limit N] [--format text|srt|vtt] [--transcribe]`
+and `recordings transcript ID [...]` read bounded caption slices without
+modifying playback progress (`position_ms` or `completed`) or acquiring
+`media.lock`. Pure reads never download audio or start ASR; missing transcripts
+return `coverage: "none"` and `status: "missing"`. Covered ASR windows with no
+detected speech return `status: "no_speech"`, uncovered partial windows return
+`status: "uncovered"`, and gaps in feed or imported captions return
+`status: "ok"` with empty `items` without claiming silence. With `--transcribe`,
+podcast windowed ASR reuses progressive checkpoints, never overwrites existing
+complete or imported captions, and rejects non-seekable remote URLs with
+`remote_seek_unsupported` instead of downloading the whole episode. Recording
+transcription accepts only stopped, decodable recordings (`complete` or
+recovered `interrupted`), rejects active or recovery-pending rows with
+`recording_in_use`, and caches transcripts under `data_dir`.
 
 `podcast library` returns the same page shape as `episodes`, with decorated
 rows containing `author`, `feed_title`, `queued`, `saved` and optional
