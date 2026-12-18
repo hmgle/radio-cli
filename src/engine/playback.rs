@@ -89,6 +89,7 @@ pub(super) struct PlaybackController {
     pub(super) session_started: bool,
     pub(super) source_kind: SourceKind,
     pub(super) local_recording_id: Option<String>,
+    pub(super) local_recording_lock: Option<crate::recorder::RecordingLock>,
     pub(super) reconnect_attempts: usize,
     pub(super) reconnect_due: Option<Instant>,
     pub(super) reconnect_window: VecDeque<Instant>,
@@ -130,6 +131,7 @@ impl Default for PlaybackController {
             session_started: false,
             source_kind: SourceKind::Catalog,
             local_recording_id: None,
+            local_recording_lock: None,
             reconnect_attempts: 0,
             reconnect_due: None,
             reconnect_window: VecDeque::new(),
@@ -435,6 +437,9 @@ impl PlaybackController {
         recording: &mut RecordingController,
         id: &str,
     ) -> Result<()> {
+        let rec_lock =
+            crate::recorder::RecordingLock::try_acquire_shared(&session.config.runtime_dir, id)?
+                .ok_or_else(|| DomainError::new(ErrorCode::RecordingInUse))?;
         let record = session.store.recording(id)?;
         if matches!(record.status.as_str(), "recording" | "finalizing") || record.recovery_pending {
             bail!(DomainError::new(ErrorCode::RecordingInUse));
@@ -455,6 +460,7 @@ impl PlaybackController {
             SourceKind::Local,
         )?;
         self.local_recording_id = Some(id.into());
+        self.local_recording_lock = Some(rec_lock);
         Ok(())
     }
 
@@ -488,6 +494,7 @@ impl PlaybackController {
         self.resolving_url = None;
         self.direct_episode = None;
         self.local_recording_id = None;
+        self.local_recording_lock = None;
         self.reconnect_attempts = 0;
         self.reconnect_window.clear();
         self.reconnect_due = None;
@@ -1034,6 +1041,8 @@ impl PlaybackController {
         session.status.sleep_remaining = None;
         self.loaded = false;
         self.seek = EpisodeSeek::Idle;
+        self.local_recording_id = None;
+        self.local_recording_lock = None;
         session.status.seekable = false;
         session.subtitles.cancel();
         session.artwork.cancel();

@@ -29,6 +29,7 @@ pub(crate) struct ChunkRecognizer {
     reader: Option<JoinHandle<()>>,
     stderr: Option<JoinHandle<Vec<u8>>>,
     _lock: models::ResourceLock,
+    _inference: Option<models::InferenceLock>,
 }
 
 impl Drop for ChunkRecognizer {
@@ -47,11 +48,46 @@ impl Drop for ChunkRecognizer {
 
 impl ChunkRecognizer {
     pub fn start(config: &Config, stop: &Arc<AtomicBool>) -> Result<Self> {
-        let lock = prepare_runtime(config, stop, None)?;
-        Self::spawn(worker_command_mode(config, 0, true, true), lock, stop)
+        let inference = models::acquire_inference(config)?;
+        Self::start_with_inference(config, inference, stop)
     }
 
+    pub fn start_with_inference(
+        config: &Config,
+        inference: models::InferenceLock,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let lock = prepare_runtime(config, stop, None)?;
+        Self::spawn_with_inference(
+            worker_command_mode(config, 0, true, true),
+            lock,
+            Some(inference),
+            stop,
+        )
+    }
+
+    #[cfg(test)]
     fn spawn(command: Command, lock: models::ResourceLock, stop: &AtomicBool) -> Result<Self> {
+        Self::spawn_with_inference(command, lock, None, stop)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_for_test(
+        config: &Config,
+        command: Command,
+        inference: Option<models::InferenceLock>,
+        stop: &AtomicBool,
+    ) -> Result<Self> {
+        let lock = models::lock(config, false)?;
+        Self::spawn_with_inference(command, lock, inference, stop)
+    }
+
+    fn spawn_with_inference(
+        command: Command,
+        lock: models::ResourceLock,
+        inference: Option<models::InferenceLock>,
+        stop: &AtomicBool,
+    ) -> Result<Self> {
         let mut child = crate::process::spawn_owned(command)?;
         let stderr = crate::process::drain(child.stderr.take().unwrap(), 16384);
         let (events, reader) = spawn_event_reader(child.stdout.take().unwrap());
@@ -61,6 +97,7 @@ impl ChunkRecognizer {
             reader: Some(reader),
             stderr: Some(stderr),
             _lock: lock,
+            _inference: inference,
         };
         let event = session.event(stop, Instant::now() + Duration::from_secs(90))?;
         ensure!(event.kind == "ready", "speech worker is not ready");

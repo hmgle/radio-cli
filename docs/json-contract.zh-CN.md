@@ -34,9 +34,11 @@
 | `station remove` | `{stationuuid,removed,placeholder_kept}` |
 | `station backups` | URL 数组 |
 | `sync` | `{stations,last_sync}` |
-| `record` | 包含最近一条录音的数组 |
+| `record` | 包含本次所建录音的数组 |
+| `recordings info` | 录音对象；始终输出 JSON |
 | `recordings recover` | `{warnings}` |
 | `recordings remove` | `{id,removed,index_only}` |
+| `recordings transcript`、`podcast transcript` | 有界字幕分页对象（`id`、`kind`、`source`、`language`、`coverage`、`status`、`requested_from_ms`、`requested_to_ms`、`covered_ranges_ms`、`items`、`total`、`offset`、`limit`、`has_more`） |
 | `devices` | 配置的 mpv 返回的 `{name,description}` 数组 |
 | `doctor` | 包含 `checks`、`config`、`database` 的对象 |
 | `play`、`random`、`recordings play/open` | 无旧版 JSON 结果；v2 的 `data:null` |
@@ -66,11 +68,25 @@ radio --lang en --json-v2 info missing    # station_not_found；退出码 1
 
 录音对象包含 `reconnects`，即 FFmpeg 报告的 HTTP 重试次数。次数大于零表示即使
 `status` 为 `complete`，直播音频也可能存在缺口；缺少该字段的旧元数据按 0 处理。
+`status: "complete"` 仅表示文件合法收尾，不保证无断流的完整节目覆盖。指定
+`--duration` 或 `--until` 时，录音对象还会记录对应的 `requested_duration_ms`
+或 `requested_until`。
+
+独立 `record`、`recordings info`、`recordings recover`、`recordings remove`、
+`recordings transcript` 与 `podcast transcript` 均不占用播放 `media.lock`，
+可在 TUI 打开时并行运行。活跃录音（以及本地录音播放与录音转写）持有单录音锁，
+因此 `Engine` 启动与 `recordings recover` 会跳过进行中的录音，`recordings remove`
+对正在录制、播放、转写或待恢复的录音返回 `recording_in_use`。`record` 严格按本次
+创建的 `recording_id` 决定输出与退出码；建档后失败时，`--json-v2` 会在
+`error.params.recording_id` 中返回该 ID（例如 `recording_incomplete`）。非法格式的
+`--until` 参数由命令行解析直接返回 `usage_error`（退出码 2）；新增录音相关错误码包括
+`until_expired`（退出码 1）、`recording_exists`（退出码 1）、`recording_incomplete`
+（退出码 1）及 `recording_not_transcribable`（退出码 1）。
 
 电台对象包含 `favicon`，即可选的目录台标 URL。旧存储记录和自定义电台默认使用空字符串。
 运行 `sync` 可为已有目录电台补齐该字段。
 
-`info`、`station edit/remove/backups` 和 `recordings remove` 即使没有 JSON 参数也会输出 JSON。
+`info`、`station edit/remove/backups`、`recordings info` 和 `recordings remove` 即使没有 JSON 参数也会输出 JSON。
 对于电台删除，`removed:true` 表示自定义电台被删除；`placeholder_kept:true`
 明确表示仍保留一个仅含名称的失效记录，用于引用或 `--keep-references`。
 `--json-v2=true` 这类非法等号形式属于用法错误，也会收到 v2 错误封套（该选项是无值开关）。
@@ -93,8 +109,11 @@ radio --lang en --json-v2 info missing    # station_not_found；退出码 1
 字幕错误码为 `subtitle_settings`、`subtitle_model`（参数 `id`）、
 `subtitle_integrity`（`id`、`path`）、`subtitle_runtime`、
 `subtitle_platform`（`platform`）、`subtitle_space`（`available`、`required`，
-以字节为单位且包含预留空间）、`subtitle_busy`、
-`subtitle_failed`（`detail`），退出码均为 1。此版本不提供 CLI 转写数据流。
+以字节为单位且包含预留空间）、`subtitle_busy`、`subtitle_failed`（`detail`）、
+`invalid_time_range`（退出码 2）和 `remote_seek_unsupported`（退出码 1），其余退出码均为 1。
+CLI 离线 ASR 与 TUI 语音识别共用独立的跨进程推理并发锁（并发度 1），与模型文件锁
+`resources.lock` 和播放锁 `media.lock` 解耦；冲突时返回 `subtitle_busy`。
+此版本不提供 CLI 转写数据流。
 
 Station 对象新增可空的 `geo_lat`、`geo_long` 经纬度字段。旧数据缺失时为 `null`；运行 `sync` 可补齐上游提供的坐标。地图仅使用完整、有效的坐标对，不推测位置。
 
@@ -144,10 +163,24 @@ OPML `import --dry-run` 返回 `{urls:[...]}`，导入返回逐源 `{id?,ok,erro
 字幕命令不输出转写流。
 
 下载列表对象额外包含可为 `null` 的 `title`，用于显示；身份仍由 `episode_id`
-确定。`--transcribe` 先检查本地语音运行时/模型，再按需下载音频并生成
-字幕。TUI 改为按片段读取并逐句显示，CLI 仍只输出一次最终结果。
+确定。`--transcribe` 先检查本地语音运行时/模型；若已有匹配的本地下载则直接复用且不占用
+`media.lock`（通过单集音频锁与下载删除和自动清理协调），仅在缺少本地音频需要下载时
+短暂获取 `media.lock`，随后在推理并发锁下生成字幕。TUI 改为按片段读取并逐句显示，
+CLI 仍只输出一次最终结果。
 CLI 字幕命令接受单集 ID 或精确的 `节目标题::单集标题`。TUI 命令省略目标时，
 使用正在播放的单集。
+
+`podcast transcript ID [--from TIME] [--to TIME] [--offset N] [--limit N] [--format text|srt|vtt] [--transcribe]`
+与 `recordings transcript ID [...]` 用于按时间窗和分页读取有界字幕切片，不修改播放进度
+（`position_ms` 或 `completed`），也不占用 `media.lock`。纯读取不会触发音频下载或本地 ASR；
+无字幕时返回 `coverage: "none"` 与 `status: "missing"`，损坏的缓存文件会显式报错而不伪装为缺失；
+已覆盖的 ASR 静音区间返回 `status: "no_speech"`；未覆盖的局部区间或超过音频结尾（EOF）的区间返回
+`status: "uncovered"`；源字幕或导入字幕中的空白区间返回 `status: "ok"` 与空 `items`，不会误判为静音。
+显式传入 `--transcribe` 时，播客分段转写会先获取推理并发锁再探测远端 HTTP Range
+（校验 `206` 与有效 `Content-Range`），对 `.partial.json` 采用非阻塞写锁与无锁快照读，
+绝不覆盖已有完整或并发导入字幕，且远端不支持 Range 定位时返回 `remote_seek_unsupported` 而不会静默下载整集。录音转写仅接受已停止且可解码的录音
+（`complete` 或已恢复的 `interrupted`），对活跃或待恢复录音返回 `recording_in_use`，
+并将结果缓存在 `data_dir` 下。
 
 `podcast library` 返回与 `episodes` 相同的分页结构；行额外包含 `author`、
 `feed_title`、`queued`、`saved` 和可选的 `download_state`。`queue list` 也包含

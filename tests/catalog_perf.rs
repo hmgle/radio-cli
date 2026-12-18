@@ -86,6 +86,8 @@ fn recording_library_performance() {
                 error: None,
                 reconnects: 0,
                 recovery_pending: false,
+                requested_duration_ms: None,
+                requested_until: None,
             };
             insert
                 .execute(rusqlite::params![

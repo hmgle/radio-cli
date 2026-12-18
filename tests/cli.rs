@@ -1673,3 +1673,716 @@ fn podcast_json_pages_errors_and_help_keep_the_existing_contract() {
         assert!(help.contains(command));
     }
 }
+
+#[test]
+fn concurrent_standalone_recordings_coexist_with_media_lock_and_protect_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = radio_cli::config::Config::load(None, Some(dir.path()), None).unwrap();
+    cfg.prepare().unwrap();
+
+    // Hold playback MediaLock (simulating an open TUI session).
+    let _media_lock = radio_cli::process::MediaLock::acquire(&cfg.runtime_dir).unwrap();
+
+    // Streaming audio fixture that stays open for ~3 seconds.
+    let chunk = support::fixture("libmp3lame", "mp3");
+    let stream_chunk = chunk.clone();
+    let live_server = support::Server::new(move |_, stream| {
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n");
+        for _ in 0..12 {
+            if stream.write_all(&stream_chunk).is_err() {
+                break;
+            }
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(250));
+        }
+    });
+    // Prematurely ending stream: short valid MP3 (< 1s) with 30s target duration.
+    let short_chunk = chunk;
+    let short_server = support::Server::new(move |_, stream| {
+        support::response(stream, 200, "audio/mpeg", &short_chunk)
+    });
+
+    let add_station = |name: &str, url: &str| -> Station {
+        let out = radio(dir.path())
+            .args(["--json", "station", "add", name, url])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let s1 = add_station("Alpha", &format!("{}/alpha", live_server.url));
+    let s2 = add_station("Beta", &format!("{}/beta", live_server.url));
+    let s3 = add_station("GammaShort", &format!("{}/gamma", short_server.url));
+
+    // Expired --until fails cleanly before creating a recording row.
+    let past = (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(10)).to_string();
+    let expired = radio(dir.path())
+        .args(["--json-v2", "record", &s1.stationuuid, "--until", &past])
+        .output()
+        .unwrap();
+    assert_eq!(expired.status.code(), Some(1));
+    let expired_json: serde_json::Value = serde_json::from_slice(&expired.stdout).unwrap();
+    assert_eq!(expired_json["ok"], false);
+    assert_eq!(expired_json["error"]["code"], "until_expired");
+    assert!(
+        expired_json["error"]["params"]
+            .get("recording_id")
+            .is_none()
+    );
+
+    // Launch 3 concurrent recordings while MediaLock is held.
+    let id1 = "11111111-1111-4111-8111-111111111111";
+    let id2 = "22222222-2222-4222-8222-222222222222";
+    let id3 = "33333333-3333-4333-8333-333333333333";
+    let until = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(2)).to_string();
+
+    let c1 = radio(dir.path())
+        .args([
+            "--json-v2",
+            "record",
+            &s1.stationuuid,
+            "--until",
+            &until,
+            "--id",
+            id1,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c2 = radio(dir.path())
+        .args([
+            "--json",
+            "record",
+            &s2.stationuuid,
+            "--duration",
+            "1s",
+            "--id",
+            id2,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c3 = radio(dir.path())
+        .args([
+            "--json-v2",
+            "record",
+            &s3.stationuuid,
+            "--duration",
+            "30s",
+            "--id",
+            id3,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait briefly for id1 to become active, then test active lifecycle protection.
+    let store = Store::open(&dir.path().join("radio.db")).unwrap();
+    let active_wait = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < active_wait {
+        if store.recording(id1).is_ok_and(|r| r.status == "recording") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    if store.recording(id1).is_ok_and(|r| r.status == "recording") {
+        // Active recording must reject remove with recording_in_use.
+        let rm_active = radio(dir.path())
+            .args(["--json-v2", "recordings", "remove", id1])
+            .output()
+            .unwrap();
+        assert_eq!(rm_active.status.code(), Some(1));
+        let rm_json: serde_json::Value = serde_json::from_slice(&rm_active.stdout).unwrap();
+        assert_eq!(rm_json["error"]["code"], "recording_in_use");
+
+        // recordings recover must skip active recording and leave it recording.
+        let rec_out = radio(dir.path())
+            .args(["--json-v2", "recordings", "recover"])
+            .output()
+            .unwrap();
+        assert!(rec_out.status.success());
+        assert!(matches!(
+            store.recording(id1).unwrap().status.as_str(),
+            "recording" | "finalizing" | "complete"
+        ));
+    }
+
+    let o1 = c1.wait_with_output().unwrap();
+    let o2 = c2.wait_with_output().unwrap();
+    let o3 = c3.wait_with_output().unwrap();
+
+    assert!(
+        o1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    let j1: serde_json::Value = serde_json::from_slice(&o1.stdout).unwrap();
+    assert_eq!(j1["ok"], true);
+    assert_eq!(j1["data"].as_array().unwrap().len(), 1);
+    assert_eq!(j1["data"][0]["id"], id1);
+    assert_eq!(j1["data"][0]["status"], "complete");
+    assert!(j1["data"][0]["requested_until"].is_string());
+
+    // Legacy --json keeps array shape and returns its own recording_id.
+    assert!(
+        o2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
+    let j2: serde_json::Value = serde_json::from_slice(&o2.stdout).unwrap();
+    assert_eq!(j2.as_array().unwrap().len(), 1);
+    assert_eq!(j2[0]["id"], id2);
+    assert_eq!(j2[0]["status"], "complete");
+    assert_eq!(j2[0]["requested_duration_ms"], 1000);
+
+    // Premature stream failure emits single v2 error envelope with error.params.recording_id.
+    assert_eq!(o3.status.code(), Some(1));
+    let j3: serde_json::Value = serde_json::from_slice(&o3.stdout).unwrap();
+    assert_eq!(j3["ok"], false);
+    assert_eq!(j3["error"]["code"], "recording_incomplete");
+    assert_eq!(j3["error"]["params"]["recording_id"], id3);
+
+    // recordings info returns exact factual metadata for each recording.
+    let info1 = radio(dir.path())
+        .args(["--json-v2", "recordings", "info", id1])
+        .output()
+        .unwrap();
+    assert!(info1.status.success());
+    let info1_json: serde_json::Value = serde_json::from_slice(&info1.stdout).unwrap();
+    assert_eq!(info1_json["data"]["id"], id1);
+    assert_eq!(info1_json["data"]["status"], "complete");
+    assert!(info1_json["data"]["media_duration_ms"].is_u64());
+
+    // Duplicate --id is rejected before touching existing recording.
+    let dup = radio(dir.path())
+        .args([
+            "--json-v2",
+            "record",
+            &s1.stationuuid,
+            "--duration",
+            "1s",
+            "--id",
+            id1,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dup.status.code(), Some(1));
+    let dup_json: serde_json::Value = serde_json::from_slice(&dup.stdout).unwrap();
+    assert_eq!(dup_json["error"]["code"], "recording_exists");
+
+    // recordings remove succeeds on finished recordings even while MediaLock is held.
+    let rm_done = radio(dir.path())
+        .args(["--json-v2", "recordings", "remove", id2])
+        .output()
+        .unwrap();
+    assert!(
+        rm_done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rm_done.stderr)
+    );
+    let rm_done_json: serde_json::Value = serde_json::from_slice(&rm_done.stdout).unwrap();
+    assert_eq!(rm_done_json["data"]["removed"], true);
+}
+
+#[test]
+fn bounded_readonly_transcript_reads_coexist_with_media_lock_and_preserve_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = radio_cli::config::Config::load(None, Some(dir.path()), None).unwrap();
+    cfg.prepare().unwrap();
+    let _media_lock = radio_cli::process::MediaLock::acquire(&cfg.runtime_dir).unwrap();
+
+    let vtt = b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nFirst cue\n\n00:00:10.000 --> 00:00:12.500\nSecond cue\n\n00:00:25.000 --> 00:00:28.000\nThird cue\n";
+    let server = support::Server::new(move |req, stream| {
+        if req.contains("/captions.vtt") {
+            support::response(stream, 200, "text/vtt", vtt);
+        } else {
+            support::response(stream, 404, "text/plain", b"not found");
+        }
+    });
+
+    let store = Store::open(&dir.path().join("radio.db")).unwrap();
+    let preview = radio_cli::podcast::Preview {
+        feed: radio_cli::podcast::Feed {
+            url: format!("{}/feed.xml", server.url),
+            title: "Research Show".into(),
+            ..Default::default()
+        },
+        episodes: vec![
+            radio_cli::podcast::Episode {
+                title: "With Feed Captions".into(),
+                url: format!("{}/ep1.mp3", server.url),
+                duration_ms: Some(60_000),
+                position_ms: 42_000,
+                completed: false,
+                transcripts: vec![radio_cli::podcast::Transcript {
+                    url: format!("{}/captions.vtt", server.url),
+                    mime: "text/vtt".into(),
+                    language: Some("en".into()),
+                }],
+                ..Default::default()
+            },
+            radio_cli::podcast::Episode {
+                title: "No Captions".into(),
+                url: format!("{}/ep2.mp3", server.url),
+                duration_ms: Some(30_000),
+                position_ms: 7_000,
+                completed: true,
+                ..Default::default()
+            },
+        ],
+    };
+    let feed = store
+        .podcast_subscribe(&preview, &preview.feed.url)
+        .unwrap();
+    let episodes = store.podcast_episodes(&feed.id).unwrap();
+    let ep_with = episodes
+        .iter()
+        .find(|e| e.title == "With Feed Captions")
+        .unwrap();
+    let ep_without = episodes.iter().find(|e| e.title == "No Captions").unwrap();
+
+    // Verify initial user progress stays untouched across transcript reads.
+    let before = store.podcast_episode(&ep_with.id).unwrap();
+
+    // Bounded pagination + time window on feed captions.
+    let out = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_with.id,
+            "--from",
+            "00:05",
+            "--to",
+            "00:30",
+            "--limit",
+            "1",
+            "--offset",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["data"]["kind"], "episode");
+    assert_eq!(j["data"]["source"], "feed");
+    assert_eq!(j["data"]["language"], "en");
+    assert_eq!(j["data"]["coverage"], "complete");
+    assert_eq!(j["data"]["status"], "ok");
+    assert_eq!(j["data"]["total"], 2);
+    assert_eq!(j["data"]["has_more"], true);
+    assert_eq!(j["data"]["items"][0]["text"], "Second cue");
+
+    // Feed caption gap does NOT falsely claim silence (status stays "ok", not "no_speech").
+    let gap = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_with.id,
+            "--from",
+            "00:04",
+            "--to",
+            "00:09",
+        ])
+        .output()
+        .unwrap();
+    assert!(gap.status.success());
+    let gap_j: serde_json::Value = serde_json::from_slice(&gap.stdout).unwrap();
+    assert_eq!(gap_j["data"]["status"], "ok");
+    assert_eq!(gap_j["data"]["items"], serde_json::json!([]));
+
+    // Plain text, SRT, and VTT formats.
+    let srt = radio(dir.path())
+        .args([
+            "podcast",
+            "transcript",
+            &ep_with.id,
+            "--format",
+            "srt",
+            "--limit",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(srt.status.success());
+    assert!(String::from_utf8_lossy(&srt.stdout).contains("00:00:01,000 --> 00:00:03,000"));
+
+    // Legacy podcast subtitles count contract remains intact.
+    let count = radio(dir.path())
+        .args(["--json-v2", "podcast", "subtitles", &ep_with.id])
+        .output()
+        .unwrap();
+    assert!(count.status.success());
+    let count_j: serde_json::Value = serde_json::from_slice(&count.stdout).unwrap();
+    assert_eq!(count_j["data"]["segments"], 3);
+
+    // Episode without captions reports coverage=none, status=missing without audio download/ASR.
+    let missing = radio(dir.path())
+        .args(["--json-v2", "podcast", "transcript", &ep_without.id])
+        .output()
+        .unwrap();
+    assert!(missing.status.success());
+    let miss_j: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(miss_j["data"]["coverage"], "none");
+    assert_eq!(miss_j["data"]["status"], "missing");
+    assert!(miss_j["data"]["source"].is_null());
+
+    // User playback progress must be completely untouched.
+    let after = store.podcast_episode(&ep_with.id).unwrap();
+    assert_eq!(after.position_ms, before.position_ms);
+    assert_eq!(after.completed, before.completed);
+
+    // Invalid time range returns exit code 2 (invalid_time_range).
+    let bad = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_with.id,
+            "--from",
+            "00:20",
+            "--to",
+            "00:10",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    let bad_j: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(bad_j["error"]["code"], "invalid_time_range");
+
+    // Recordings transcript pure read returns missing when uncached and recording_not_found for unknown ID.
+    let rec: radio_cli::model::Recording = serde_json::from_value(serde_json::json!({
+        "id": "rec-ro",
+        "stationuuid": "st-1",
+        "station_name": "News",
+        "source_url_resolved": "https://example.test/live",
+        "started_at": "2026-12-18T09:00:00+00:00",
+        "stopped_at": "2026-12-18T10:00:00+00:00",
+        "media_duration_ms": 60000,
+        "codec": "mp3",
+        "container": "mp3",
+        "path": dir.path().join("news.mp3"),
+        "size_bytes": 1234,
+        "status": "complete",
+        "error": null
+    }))
+    .unwrap();
+    store.save_recording(&rec).unwrap();
+    let rec_miss = radio(dir.path())
+        .args(["--json-v2", "recordings", "transcript", "rec-ro"])
+        .output()
+        .unwrap();
+    assert!(rec_miss.status.success());
+    let rec_j: serde_json::Value = serde_json::from_slice(&rec_miss.stdout).unwrap();
+    assert_eq!(rec_j["data"]["kind"], "recording");
+    assert_eq!(rec_j["data"]["coverage"], "none");
+    assert_eq!(rec_j["data"]["status"], "missing");
+
+    let rec_404 = radio(dir.path())
+        .args(["--json-v2", "recordings", "transcript", "absent"])
+        .output()
+        .unwrap();
+    assert_eq!(rec_404.status.code(), Some(1));
+    let rec_404_j: serde_json::Value = serde_json::from_slice(&rec_404.stdout).unwrap();
+    assert_eq!(rec_404_j["error"]["code"], "recording_not_found");
+}
+
+#[test]
+fn decoupled_offline_asr_guards_concurrency_remote_seeking_and_recording_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = radio_cli::config::Config::load(None, Some(dir.path()), None).unwrap();
+    cfg.prepare().unwrap();
+    // Hold playback MediaLock (TUI open) — offline ASR must NOT fail with media_busy.
+    let _media_lock = radio_cli::process::MediaLock::acquire(&cfg.runtime_dir).unwrap();
+
+    let server = support::Server::new(|req, stream| {
+        if req.contains("/seekable.mp3") {
+            let _ = stream.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
+            );
+        } else {
+            support::response(stream, 200, "audio/mpeg", b"no-range-full-audio");
+        }
+    });
+
+    let store = Store::open(&dir.path().join("radio.db")).unwrap();
+    let preview = radio_cli::podcast::Preview {
+        feed: radio_cli::podcast::Feed {
+            url: format!("{}/rss.xml", server.url),
+            title: "ASR Show".into(),
+            ..Default::default()
+        },
+        episodes: vec![
+            radio_cli::podcast::Episode {
+                title: "No Range Episode".into(),
+                url: format!("{}/no-range.mp3", server.url),
+                duration_ms: Some(120_000),
+                ..Default::default()
+            },
+            radio_cli::podcast::Episode {
+                title: "Seekable Episode".into(),
+                url: format!("{}/seekable.mp3", server.url),
+                duration_ms: Some(120_000),
+                ..Default::default()
+            },
+        ],
+    };
+    let feed = store
+        .podcast_subscribe(&preview, &preview.feed.url)
+        .unwrap();
+    let eps = store.podcast_episodes(&feed.id).unwrap();
+    let ep_no_range = eps.iter().find(|e| e.title == "No Range Episode").unwrap();
+    let ep_seekable = eps.iter().find(|e| e.title == "Seekable Episode").unwrap();
+
+    // Non-seekable remote URL fails explicitly with remote_seek_unsupported instead of downloading whole file.
+    let no_range = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_no_range.id,
+            "--from",
+            "00:15",
+            "--to",
+            "00:30",
+            "--transcribe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(no_range.status.code(), Some(1));
+    let no_range_j: serde_json::Value = serde_json::from_slice(&no_range.stdout).unwrap();
+    assert_eq!(no_range_j["error"]["code"], "remote_seek_unsupported");
+
+    // Hold ASR InferenceLock -> both podcast & recording offline ASR return subtitle_busy (never media_busy).
+    let inference_lock = radio_cli::speech::acquire_inference(&cfg).unwrap();
+    let busy_pod = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_seekable.id,
+            "--from",
+            "00:00",
+            "--to",
+            "00:15",
+            "--transcribe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(busy_pod.status.code(), Some(1));
+    let busy_pod_j: serde_json::Value = serde_json::from_slice(&busy_pod.stdout).unwrap();
+    assert_eq!(busy_pod_j["error"]["code"], "subtitle_busy");
+
+    // Imported captions are never overwritten even when --transcribe is requested while ASR is busy.
+    let vtt_path = dir.path().join("imported.vtt");
+    fs::write(
+        &vtt_path,
+        "WEBVTT\n\n00:00:02.000 --> 00:00:04.000\nManual import\n",
+    )
+    .unwrap();
+    let imp = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "subtitles",
+            &ep_no_range.id,
+            "--file",
+            vtt_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(imp.status.success());
+    let preserved = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_no_range.id,
+            "--from",
+            "00:00",
+            "--to",
+            "00:15",
+            "--transcribe",
+        ])
+        .output()
+        .unwrap();
+    assert!(preserved.status.success());
+    let preserved_j: serde_json::Value = serde_json::from_slice(&preserved.stdout).unwrap();
+    assert_eq!(preserved_j["data"]["source"], "import");
+    assert_eq!(preserved_j["data"]["items"][0]["text"], "Manual import");
+
+    // Prepare valid, active, recovery_pending, and failed recordings to verify lifecycle guards.
+    let sample_mp3 = dir.path().join("valid.mp3");
+    fs::write(&sample_mp3, support::fixture("libmp3lame", "mp3")).unwrap();
+    let mp3_size = fs::metadata(&sample_mp3).unwrap().len();
+    let save_rec = |id: &str, status: &str, path: &std::path::Path, size: u64, pending: bool| {
+        let rec: radio_cli::model::Recording = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "stationuuid": "st-1",
+            "station_name": "Radio",
+            "source_url_resolved": "https://example.test/live",
+            "started_at": "2026-12-18T09:00:00+00:00",
+            "stopped_at": "2026-12-18T09:05:00+00:00",
+            "media_duration_ms": 1000,
+            "codec": "mp3",
+            "container": "mp3",
+            "path": path,
+            "size_bytes": size,
+            "status": status,
+            "error": null,
+            "recovery_pending": pending
+        }))
+        .unwrap();
+        store.save_recording(&rec).unwrap();
+    };
+    save_rec("rec-complete", "complete", &sample_mp3, mp3_size, false);
+    save_rec("rec-active", "recording", &sample_mp3, mp3_size, false);
+    save_rec("rec-pending", "interrupted", &sample_mp3, mp3_size, true);
+    save_rec("rec-failed", "failed", &sample_mp3, mp3_size, false);
+
+    // Valid stopped recording sees subtitle_busy when inference lock is held (and never media_busy).
+    let busy_rec = radio(dir.path())
+        .args([
+            "--json-v2",
+            "recordings",
+            "transcript",
+            "rec-complete",
+            "--transcribe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(busy_rec.status.code(), Some(1));
+    let busy_rec_j: serde_json::Value = serde_json::from_slice(&busy_rec.stdout).unwrap();
+    assert_eq!(busy_rec_j["error"]["code"], "subtitle_busy");
+    drop(inference_lock);
+
+    // Active and recovery_pending recordings are rejected with recording_in_use.
+    for id in ["rec-active", "rec-pending"] {
+        let out = radio(dir.path())
+            .args(["--json-v2", "recordings", "transcript", id, "--transcribe"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["error"]["code"], "recording_in_use", "{id}");
+    }
+
+    // Active lock on even a "complete" row rejects transcription with recording_in_use.
+    let rec_lock =
+        radio_cli::recorder::RecordingLock::acquire(&cfg.runtime_dir, "rec-complete").unwrap();
+    let locked_rec = radio(dir.path())
+        .args([
+            "--json-v2",
+            "recordings",
+            "transcript",
+            "rec-complete",
+            "--transcribe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(locked_rec.status.code(), Some(1));
+    let locked_j: serde_json::Value = serde_json::from_slice(&locked_rec.stdout).unwrap();
+    assert_eq!(locked_j["error"]["code"], "recording_in_use");
+    drop(rec_lock);
+
+    // Failed recording is rejected with recording_not_transcribable.
+    let failed_rec = radio(dir.path())
+        .args([
+            "--json-v2",
+            "recordings",
+            "transcript",
+            "rec-failed",
+            "--transcribe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(failed_rec.status.code(), Some(1));
+    let failed_j: serde_json::Value = serde_json::from_slice(&failed_rec.stdout).unwrap();
+    assert_eq!(failed_j["error"]["code"], "recording_not_transcribable");
+}
+
+#[test]
+fn until_stops_slow_buffering_stream_at_wall_clock_deadline_as_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("slow.toml");
+    // Large playback_timeout_secs ensures wall-clock --until does NOT rely on
+    // duration + playback_timeout_secs stall timeout.
+    fs::write(&cfg_path, "playback_timeout_secs = 20\n").unwrap();
+
+    let chunk = support::fixture("libmp3lame", "mp3");
+    let slow_server = support::Server::new(move |req, stream| {
+        if req.contains("/probe-fast") {
+            support::response(stream, 200, "audio/mpeg", &chunk);
+            return;
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n");
+        // Send an initial valid MP3 burst, then stall/trickle slowly across the --until wall clock.
+        let _ = stream.write_all(&chunk);
+        let _ = stream.flush();
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(600));
+            if stream.write_all(&chunk).is_err() {
+                break;
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let add = radio_with(dir.path(), &cfg_path)
+        .args([
+            "--json",
+            "station",
+            "add",
+            "SlowStream",
+            &format!("{}/slow", slow_server.url),
+        ])
+        .output()
+        .unwrap();
+    assert!(add.status.success());
+    let station: Station = serde_json::from_slice(&add.stdout).unwrap();
+
+    let until = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(2)).to_string();
+    let started = Instant::now();
+    let out = radio_with(dir.path(), &cfg_path)
+        .args([
+            "--json-v2",
+            "record",
+            &station.stationuuid,
+            "--until",
+            &until,
+        ])
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "slow stream should stop near wall-clock --until, took {elapsed:?}"
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["data"][0]["status"], "complete");
+    assert!(j["data"][0]["requested_until"].is_string());
+    assert!(j["data"][0]["requested_duration_ms"].is_null());
+}

@@ -276,7 +276,7 @@ impl Engine {
             .filter(|&v| crate::podcast::valid_speed(v).is_ok())
             .unwrap_or(1.);
         let podcast_auto_next = store.meta("podcast_auto_next")?.as_deref() == Some("on");
-        let recovery_warnings = recorder::recover(&store)?;
+        let recovery_warnings = recorder::recover_in(&store, Some(&config.runtime_dir))?;
         let directory = Directory::new(&config, stop.clone())?;
         let status = Status {
             skip_back: 15,
@@ -873,6 +873,7 @@ impl Engine {
             self.stop_playback()?;
         }
         let path = self.session.config.data_dir.join("radio.db");
+        let config = self.session.config.clone();
         let lock = self.session._lock.clone();
         self.session.library_task = Some(Background::start(
             "radio-recording-delete",
@@ -881,7 +882,12 @@ impl Engine {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     bail!(DomainError::new(ErrorCode::Cancelled));
                 }
-                crate::service::delete_recording(&Store::open(&path)?, &id, index_only)?;
+                crate::service::delete_recording_with_config(
+                    &config,
+                    &Store::open(&path)?,
+                    &id,
+                    index_only,
+                )?;
                 Ok(crate::t!("recording_deleted", "id" => id))
             },
         )?);

@@ -523,6 +523,7 @@ struct OwnedChildren {
     worker: Child,
     ffmpeg: Option<Child>,
     _lock: models::ResourceLock,
+    _inference: Option<models::InferenceLock>,
 }
 impl Drop for OwnedChildren {
     fn drop(&mut self) {
@@ -617,9 +618,19 @@ fn run(
     sender: SyncSender<Notice>,
     verification: &Mutex<models::VerificationCache>,
 ) -> Result<bool> {
+    let inference = models::acquire_inference(config)?;
     let lock = prepare_runtime(config, cancel, Some(verification))?;
     let command = worker_command_mode(config, epoch, false, false);
-    run_processes_inner(config, (url, epoch), cancel, sender, command, lock, None)
+    run_processes_with_inference(
+        config,
+        (url, epoch),
+        cancel,
+        sender,
+        command,
+        lock,
+        Some(inference),
+        None,
+    )
 }
 
 pub(super) fn worker_command_mode(
@@ -651,11 +662,12 @@ pub(crate) fn transcribe(
     stop: &Arc<AtomicBool>,
     progress: Option<&AtomicU64>,
 ) -> Result<Vec<Segment>> {
+    let inference = models::acquire_inference(config)?;
     let lock = prepare_runtime(config, stop, None)?;
     let command = worker_command_mode(config, 0, true, false);
     let (sender, _events) = mpsc::sync_channel(1);
     let mut segments = Vec::new();
-    run_processes_inner(
+    run_processes_with_inference(
         config,
         (
             file.to_str()
@@ -666,6 +678,7 @@ pub(crate) fn transcribe(
         sender,
         command,
         lock,
+        Some(inference),
         Some(FileOutput {
             segments: &mut segments,
             progress,
@@ -680,6 +693,7 @@ struct FileOutput<'a> {
     progress: Option<&'a AtomicU64>,
 }
 
+#[cfg(test)]
 fn run_processes_inner(
     config: &Config,
     input: (&str, u64),
@@ -687,6 +701,20 @@ fn run_processes_inner(
     sender: SyncSender<Notice>,
     command: Command,
     lock: models::ResourceLock,
+    output: Option<FileOutput<'_>>,
+) -> Result<bool> {
+    run_processes_with_inference(config, input, cancel, sender, command, lock, None, output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_processes_with_inference(
+    config: &Config,
+    input: (&str, u64),
+    cancel: &Arc<AtomicBool>,
+    sender: SyncSender<Notice>,
+    command: Command,
+    lock: models::ResourceLock,
+    inference: Option<models::InferenceLock>,
     mut output: Option<FileOutput<'_>>,
 ) -> Result<bool> {
     let (url, epoch) = input;
@@ -696,6 +724,7 @@ fn run_processes_inner(
         worker,
         ffmpeg: None,
         _lock: lock,
+        _inference: inference,
     };
     let stderr = crate::process::drain(children.worker.stderr.take().unwrap(), 16384);
     let (receiver, reader) = spawn_event_reader(children.worker.stdout.take().unwrap());

@@ -10,14 +10,20 @@ radio-cli 使用 FFmpeg 以流拷贝方式录制选中的音频流，不重新�
 ```sh
 radio record <UUID>
 radio record <UUID> --duration 30m --output-dir ./recordings
+radio record <UUID> --until 2026-12-18T10:00:00+08:00 --id <RECORDING_UUID>
 ```
 
-独立命令会一直运行，直到按 `Ctrl-C` 或达到指定时长。进度和输出路径写入 stderr。
+独立命令会一直运行，直到按 `Ctrl-C`、达到 `--duration` 时长或到达 `--until`
+指定的 RFC 3339 截止时间（`--until` 与 `--duration` 互斥）。独立录音不占用播放
+`media.lock`，可在同一 `data_dir` 中多路并录并与打开的 TUI 共存。可选 `--id <UUID>`
+便于外部调度在进程异常中止后仍通过 `recordings info <ID>` 关联记录（重复 ID 会报错）。
+进度和输出路径写入 stderr。
 在 TUI 中按 `r` 开始或停止录制当前播放电台。播放必须已进入播放或暂停状态；
 若仍在连接，请等待起播。临时直接 URL 需先保存为自定义电台才能录音。
 
-`--duration` 接受纯秒数以及带 `s`、`m`、`h` 的值，范围为 1 秒至 365 天。
-时长只是停止期限，不保证源站会提供足量音频。切点以音频包为单位，
+`--duration` 接受纯秒数以及带 `s`、`m`、`h` 的值，范围为 1 秒至 365 天，按媒体时长
+停止 FFmpeg；`--until` 则按绝对 RFC 3339 墙钟截止时间主动正常收尾，即使流缓冲或
+传输偏慢也不会超时误判。两者均不保证源站持续在线到截止点；切点以音频包为单位，
 无法保证落在精确的歌曲或节目边界。
 
 暂停播放不会暂停录音。TUI 中切换电台会结束当前录音；要录制新电台需再次按 `r`。
@@ -59,17 +65,26 @@ radio-cli 在启动 FFmpeg 前用 ffprobe 探测实际音轨，不会盲信目�
 
 ```sh
 radio recordings list
+radio recordings info <ID>
+radio recordings transcript <ID> --from 00:00 --to 05:00 --transcribe
 radio recordings play <ID>
 radio recordings remove <ID>
 radio recordings remove <ID> --index-only
 radio recordings open
 ```
 
-`recordings remove` 默认删除索引对应的媒体文件和 sidecar；`--index-only` 只删除索引。
+`recordings info` 输出单条录音的完整 JSON 元数据（含 `started_at`、`stopped_at`、
+`media_duration_ms`、`reconnects`、`status` 及请求时长/截止时间）。`recordings transcript`
+读取已缓存字幕；显式传入 `--transcribe` 时可对已停止且可解码的录音（`complete` 或
+已恢复的 `interrupted`）执行离线 ASR，且不阻塞 TUI 播放；活跃或待恢复录音会返回
+`recording_in_use`。`recordings remove` 默认删除索引对应的媒体文件与 sidecar，`--index-only`
+保留媒体文件与 sidecar 仅删索引；两种模式均会清理 `data_dir` 下的派生录音字幕缓存
+（录音处于录制、播放、转写或待恢复状态时返回 `recording_in_use`）。
 `recordings open` 使用平台文件管理器打开配置的录音目录。
 
-中断或失败的录音会保留 `.part` 文件和诊断状态。`radio recordings recover`
-重试处于待收尾状态的录音发布，但不会把中断的直播采集变成完整录音。
+中断或失败的录音会保留 `.part` 文件和诊断状态。`radio recordings recover`（以及 TUI
+启动自动恢复）会跳过持有单录音活跃锁的进行中录音，仅恢复遗留或待收尾的录音发布，
+但不会把中断的直播采集变成完整录音。
 
 macOS 上的发布要求文件系统支持硬链接。发布中断时请保留文件并先运行
 `radio recordings recover`，不要提前手动清理。

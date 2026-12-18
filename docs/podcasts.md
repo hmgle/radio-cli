@@ -312,7 +312,20 @@ the TUI.
 radio podcast episodes FEED_ID --json-v2
 radio podcast subtitles EPISODE_ID --transcribe
 radio podcast subtitles EPISODE_ID --file episode.vtt
+radio podcast transcript EPISODE_ID --from 00:00 --to 05:00 --limit 100 --json-v2
+radio podcast transcript EPISODE_ID --from 05:00 --to 10:00 --transcribe --json-v2
 ```
+
+`podcast transcript` reads bounded caption slices (text, SRT, VTT, or `--json-v2`)
+without modifying playback progress (`position_ms` or `completed`) or acquiring
+the playback `media.lock`, so it can run while the TUI is open. Pure reads never
+download audio or start ASR, and snapshot-read committed progressive windows
+without blocking on an active writer. With `--transcribe`, windowed ASR acquires
+the dedicated inference lock before probing remote HTTP range support (`206`
+with valid `Content-Range`), uses nonblocking per-episode writer locks
+(returning `subtitle_busy` on contention), never overwrites existing complete or
+concurrently imported captions, and rejects non-seekable remote audio URLs with
+`remote_seek_unsupported` rather than downloading the full episode.
 
 Use the `items[].id` field from `podcast episodes` for scripts. Feed IDs come
 from `podcast list` or `podcast add`. Interactive use should prefer the menus

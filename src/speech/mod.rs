@@ -4,7 +4,7 @@ mod live;
 mod models;
 pub use live::{Controller, Segment, Snapshot};
 pub(crate) use models::validate_model;
-pub use models::{Action, manage};
+pub use models::{Action, InferenceLock, acquire_inference, manage};
 
 pub(crate) use live::transcribe;
 

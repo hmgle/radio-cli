@@ -1006,6 +1006,8 @@ fn prop_recorder_crash_recovery_idempotence() {
                 error: Some("arbitrary localized error text".into()),
                 reconnects: 2,
                 recovery_pending: false,
+                requested_duration_ms: None,
+                requested_until: None,
             };
             store.save_recording(&rec).unwrap();
 

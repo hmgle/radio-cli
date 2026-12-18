@@ -247,8 +247,14 @@ pub enum Action {
     },
     Record {
         uuid: String,
-        #[arg(long, value_parser=recorder::parse_duration)]
+        #[arg(long, value_parser=recorder::parse_duration, conflicts_with = "until")]
         duration: Option<Duration>,
+        /// Stop recording at an RFC 3339 wall-clock timestamp (e.g. 2026-12-18T10:00:00+08:00).
+        #[arg(long, value_parser=recorder::parse_until, conflicts_with = "duration")]
+        until: Option<jiff::Timestamp>,
+        /// Optional caller-supplied UUID for recording correlation.
+        #[arg(long, value_parser=recorder::parse_recording_id)]
+        id: Option<String>,
         #[arg(long)]
         output_dir: Option<PathBuf>,
     },
@@ -295,6 +301,18 @@ impl StationAction {
 #[derive(Subcommand)]
 pub enum RecordingAction {
     List(Page),
+    Info {
+        id: String,
+    },
+    /// Read recording transcript cues in bounded pages or time windows.
+    Transcript {
+        id: String,
+        #[command(flatten)]
+        query: crate::transcript::TranscriptQuery,
+        /// Generate local offline captions for this stopped recording if missing.
+        #[arg(long)]
+        transcribe: bool,
+    },
     Recover,
     Play {
         id: String,
@@ -426,13 +444,27 @@ fn run_inner(mut cli: Cli) -> Result<()> {
             } => {
                 run_playback(config, stop, |engine| engine.play_podcast_queue(auto_next))?;
             }
+            crate::podcast::Action::Transcript {
+                id,
+                query,
+                transcribe,
+            } => {
+                let page = crate::podcast::transcript::query_or_transcribe(
+                    &config, &store, &id, &query, transcribe, &stop,
+                )?;
+                if cli.json {
+                    emit(&page)?;
+                } else {
+                    let text = crate::transcript::format_page(&page, query.format);
+                    if !text.is_empty() {
+                        println!("{text}");
+                    }
+                }
+            }
             action => {
                 let _lock = if matches!(
                     &action,
-                    crate::podcast::Action::Subtitles {
-                        transcribe: true,
-                        ..
-                    } | crate::podcast::Action::Download { .. }
+                    crate::podcast::Action::Download { .. }
                         | crate::podcast::Action::Downloads {
                             action: crate::podcast::DownloadAction::Resume { .. }
                                 | crate::podcast::DownloadAction::Remove { .. }
@@ -581,6 +613,34 @@ fn run_inner(mut cli: Cli) -> Result<()> {
             }
         },
         Action::Recordings {
+            action: RecordingAction::Info { id },
+        } => emit(&store.recording(&id)?)?,
+        Action::Recordings {
+            action:
+                RecordingAction::Transcript {
+                    id,
+                    query,
+                    transcribe,
+                },
+        } => {
+            query.validate()?;
+            let record = if transcribe {
+                crate::transcript::transcribe_recording(&config, &store, &id, &stop)?
+            } else {
+                store.recording(&id)?
+            };
+            let loaded = crate::transcript::load_recording_cache(&config, &record)?;
+            let page = crate::transcript::build_page(record.id, "recording", loaded, &query)?;
+            if cli.json {
+                emit(&page)?;
+            } else {
+                let text = crate::transcript::format_page(&page, query.format);
+                if !text.is_empty() {
+                    println!("{text}");
+                }
+            }
+        }
+        Action::Recordings {
             action: RecordingAction::Play { id },
         } => {
             drop(store);
@@ -589,8 +649,7 @@ fn run_inner(mut cli: Cli) -> Result<()> {
         Action::Recordings {
             action: RecordingAction::Remove { id, index_only },
         } => {
-            let _lock = crate::process::MediaLock::acquire(&config.runtime_dir)?;
-            crate::service::delete_recording(&store, &id, index_only)?;
+            crate::service::delete_recording_with_config(&config, &store, &id, index_only)?;
             emit(&serde_json::json!({"id":id,"removed":true,"index_only":index_only}))?;
         }
         Action::Recordings {
@@ -601,8 +660,7 @@ fn run_inner(mut cli: Cli) -> Result<()> {
         Action::Recordings {
             action: RecordingAction::Recover,
         } => {
-            let _lock = crate::process::MediaLock::acquire(&config.runtime_dir)?;
-            let warnings = recorder::recover(&store)?;
+            let warnings = recorder::recover_in(&store, Some(&config.runtime_dir))?;
             if cli.json {
                 emit(&serde_json::json!({"warnings": warnings}))?;
             } else if warnings.is_empty() {
@@ -677,34 +735,78 @@ fn run_inner(mut cli: Cli) -> Result<()> {
         Action::Record {
             uuid,
             duration,
+            until,
+            id,
             output_dir,
         } => {
-            drop(store);
-            let mut engine = Engine::new(config, stop.clone())?;
+            let mut directory = Directory::new(&config, stop.clone())?;
             eprintln!("{}", crate::t!("cli_probe"));
-            engine.standalone_record(&uuid, duration, output_dir.as_deref())?;
-            eprintln!(
-                "{} · Ctrl-C: {}",
-                engine.status().message,
-                engine.status().recording_path
-            );
-            while !stop.load(Ordering::Relaxed) && engine.status().recording() {
-                engine.tick()?;
-                thread::sleep(Duration::from_millis(100));
-            }
-            engine.shutdown()?;
-            if cli.json {
-                emit(&engine.store().recordings(1)?)?;
+            let mut rec = recorder::standalone_start(
+                &config,
+                &store,
+                &mut directory,
+                &uuid,
+                duration,
+                until,
+                id.as_deref(),
+                output_dir.as_deref(),
+                &stop,
+            )?;
+            let recording_id = rec.record.id.clone();
+            let start_msg = if rec.space_estimated {
+                crate::t!("recording_started")
             } else {
-                println!("{}", crate::clean_text(&engine.status().message));
+                crate::t!("recording_space_unestimated")
+            };
+            eprintln!("{start_msg} · Ctrl-C: {}", rec.record.path);
+            let mut poll_error = None;
+            while !stop.load(Ordering::Relaxed) {
+                match rec.poll() {
+                    Ok(true) => break,
+                    Ok(false) => thread::sleep(Duration::from_millis(100)),
+                    Err(error) => {
+                        poll_error = Some(error);
+                        break;
+                    }
+                }
             }
-            if engine
-                .store()
-                .recordings(1)?
-                .first()
-                .is_some_and(|r| r.status != "complete")
-            {
-                bail!("{}", crate::t!("cli_recording_incomplete"));
+            let finish_stop = Arc::new(AtomicBool::new(false));
+            if let Some(error) = poll_error {
+                let _ = rec.finish_cancellable(&config, &store, Some("poll failed"), &finish_stop);
+                return Err(recorder::attach_recording_id(error, &recording_id));
+            }
+            let record = match rec.finish_cancellable(&config, &store, None, &finish_stop) {
+                Ok(record) => record,
+                Err(error) => {
+                    return Err(recorder::attach_recording_id(error, &recording_id));
+                }
+            };
+            if cli.json {
+                emit(&vec![record.clone()])?;
+            } else {
+                let mut summary = crate::t!(
+                    "recording_result",
+                    "status" => &record.status,
+                    "path" => &record.path
+                );
+                if record.reconnects > 0 {
+                    summary.push_str(&format!(
+                        " · {}",
+                        crate::t!("recording_reconnected", "count" => record.reconnects)
+                    ));
+                }
+                if record.status != "complete"
+                    && let Some(err) = &record.error
+                {
+                    summary.push_str(&format!(" ({err})"));
+                }
+                println!("{}", crate::clean_text(&summary));
+            }
+            if record.status != "complete" {
+                bail!(
+                    crate::error::DomainError::new(crate::error::ErrorCode::RecordingIncomplete)
+                        .with("recording_id", &record.id)
+                );
             }
         }
     }

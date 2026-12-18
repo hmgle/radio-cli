@@ -143,6 +143,12 @@ pub struct Recording {
     pub reconnects: u64,
     #[serde(default)]
     pub recovery_pending: bool,
+    /// Requested duration in milliseconds when --duration was provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_duration_ms: Option<u64>,
+    /// Requested RFC 3339 stop deadline when --until was provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_until: Option<String>,
 }
 
 // Bad geographic metadata must not discard an otherwise usable station.
