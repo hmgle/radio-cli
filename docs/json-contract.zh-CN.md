@@ -74,11 +74,12 @@ radio --lang en --json-v2 info missing    # station_not_found；退出码 1
 
 独立 `record`、`recordings info`、`recordings recover`、`recordings remove`、
 `recordings transcript` 与 `podcast transcript` 均不占用播放 `media.lock`，
-可在 TUI 打开时并行运行。每个活跃录音持有独立的单录音锁，因此 `Engine` 启动与
-`recordings recover` 会跳过进行中的录音，`recordings remove` 对活跃或待恢复录音
-返回 `recording_in_use`。`record` 严格按本次创建的 `recording_id` 决定输出与退出码；
-建档后失败时，`--json-v2` 会在 `error.params.recording_id` 中返回该 ID（例如
-`recording_incomplete`）。新增录音相关错误码包括 `invalid_until`（退出码 2）、
+可在 TUI 打开时并行运行。活跃录音（以及本地录音播放与录音转写）持有单录音锁，
+因此 `Engine` 启动与 `recordings recover` 会跳过进行中的录音，`recordings remove`
+对正在录制、播放、转写或待恢复的录音返回 `recording_in_use`。`record` 严格按本次
+创建的 `recording_id` 决定输出与退出码；建档后失败时，`--json-v2` 会在
+`error.params.recording_id` 中返回该 ID（例如 `recording_incomplete`）。非法格式的
+`--until` 参数由命令行解析直接返回 `usage_error`（退出码 2）；新增录音相关错误码包括
 `until_expired`（退出码 1）、`recording_exists`（退出码 1）、`recording_incomplete`
 （退出码 1）及 `recording_not_transcribable`（退出码 1）。
 

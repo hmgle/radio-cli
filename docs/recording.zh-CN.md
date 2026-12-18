@@ -77,8 +77,9 @@ radio recordings open
 `media_duration_ms`、`reconnects`、`status` 及请求时长/截止时间）。`recordings transcript`
 读取已缓存字幕；显式传入 `--transcribe` 时可对已停止且可解码的录音（`complete` 或
 已恢复的 `interrupted`）执行离线 ASR，且不阻塞 TUI 播放；活跃或待恢复录音会返回
-`recording_in_use`。`recordings remove` 默认删除索引对应的媒体文件、sidecar 与
-缓存字幕，`--index-only` 只删除索引（活跃录音返回 `recording_in_use`）。
+`recording_in_use`。`recordings remove` 默认删除索引对应的媒体文件与 sidecar，`--index-only`
+保留媒体文件与 sidecar 仅删索引；两种模式均会清理 `data_dir` 下的派生录音字幕缓存
+（录音处于录制、播放、转写或待恢复状态时返回 `recording_in_use`）。
 `recordings open` 使用平台文件管理器打开配置的录音目录。
 
 中断或失败的录音会保留 `.part` 文件和诊断状态。`radio recordings recover`（以及 TUI

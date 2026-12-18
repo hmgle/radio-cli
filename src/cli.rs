@@ -763,12 +763,7 @@ fn run_inner(mut cli: Cli) -> Result<()> {
             while !stop.load(Ordering::Relaxed) {
                 match rec.poll() {
                     Ok(true) => break,
-                    Ok(false) => {
-                        let wait = rec.poll_sleep_budget();
-                        if !wait.is_zero() {
-                            thread::sleep(wait);
-                        }
-                    }
+                    Ok(false) => thread::sleep(Duration::from_millis(100)),
                     Err(error) => {
                         poll_error = Some(error);
                         break;

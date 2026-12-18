@@ -80,12 +80,14 @@ record `requested_duration_ms` or `requested_until` respectively.
 Standalone `record`, `recordings info`, `recordings recover`, `recordings remove`,
 `recordings transcript`, and `podcast transcript` do not acquire the playback
 `media.lock` and can run concurrently alongside an open TUI. Active recordings
-hold per-recording locks so `Engine` startup and `recordings recover` skip live
-recordings, and `recordings remove` returns `recording_in_use` on active or
-pending recordings. `record` determines its output and exit code strictly from
-its own `recording_id`; if a recording fails after creation, `--json-v2` returns
-the recording ID in `error.params.recording_id` (for example with
-`recording_incomplete`). Additional recording codes are `invalid_until` (exit 2),
+(and local recording playback or recording transcription) hold per-recording
+locks so `Engine` startup and `recordings recover` skip live recordings, and
+`recordings remove` returns `recording_in_use` while a recording is active,
+playing, transcribing, or awaiting recovery. `record` determines its output and
+exit code strictly from its own `recording_id`; if a recording fails after
+creation, `--json-v2` returns the recording ID in `error.params.recording_id`
+(for example with `recording_incomplete`). Malformed `--until` timestamps fail
+CLI argument parsing with `usage_error` (exit 2); additional recording codes are
 `until_expired` (exit 1), `recording_exists` (exit 1), `recording_incomplete`
 (exit 1), and `recording_not_transcribable` (exit 1).
 

@@ -91,7 +91,6 @@ pub struct Recorder {
     until: Option<jiff::Timestamp>,
     target_duration: Option<Duration>,
     ended_without_stop: bool,
-    reached_until: bool,
     timed_out: bool,
     progress: Arc<AtomicU64>,
     duration_ms: u64,
@@ -447,13 +446,12 @@ impl Recorder {
         if store.recording_exists(&id)? {
             bail!(DomainError::new(ErrorCode::RecordingExists).with("id", &id));
         }
-        let (space_duration, ffmpeg_duration, until_ts, requested_duration_ms, requested_until) =
-            if let Some(until) = metadata.requested_until {
-                let remaining = remaining_until(until)?;
+        let until_ts = metadata.requested_until;
+        let (space_duration, ffmpeg_duration, requested_duration_ms, requested_until) =
+            if let Some(until) = until_ts {
                 (
-                    Some(remaining),
+                    Some(remaining_until(until)?),
                     None,
-                    Some(until),
                     None,
                     Some(crate::timestamp::format(until)),
                 )
@@ -461,7 +459,6 @@ impl Recorder {
                 (
                     duration,
                     duration,
-                    None,
                     duration.map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64),
                     None,
                 )
@@ -641,7 +638,6 @@ impl Recorder {
             until: until_ts,
             target_duration: ffmpeg_duration,
             ended_without_stop: false,
-            reached_until: false,
             timed_out: false,
             progress,
             duration_ms: 0,
@@ -666,20 +662,12 @@ impl Recorder {
     pub fn poll(&mut self) -> Result<bool> {
         self.duration_ms = self.progress.load(Ordering::Relaxed);
         self.ended_without_stop = self.child.try_wait()?.is_some();
-        self.reached_until =
+        let reached_until =
             !self.ended_without_stop && self.until.is_some_and(|u| jiff::Timestamp::now() >= u);
         self.timed_out = !self.ended_without_stop
-            && !self.reached_until
+            && !reached_until
             && self.deadline.is_some_and(|d| Instant::now() >= d);
-        Ok(self.ended_without_stop || self.reached_until || self.timed_out)
-    }
-
-    pub fn poll_sleep_budget(&self) -> Duration {
-        let cap = Duration::from_millis(100);
-        match self.until {
-            Some(until) => remaining_until(until).unwrap_or(Duration::ZERO).min(cap),
-            None => cap,
-        }
+        Ok(self.ended_without_stop || reached_until || self.timed_out)
     }
 
     pub fn elapsed_ms(&self) -> u64 {

@@ -95,10 +95,11 @@ duration/deadline when set). `recordings transcript` reads cached captions or,
 with `--transcribe`, runs decoupled offline ASR on a stopped, decodable
 recording (`complete` or recovered `interrupted`) without blocking TUI playback;
 active or recovery-pending recordings are rejected with `recording_in_use`.
-`recordings remove` deletes the indexed media file, sidecar, and any cached
-recording transcript unless `--index-only` is used (and returns
-`recording_in_use` if the recording is active). `recordings open` opens the
-configured recording directory in the platform file manager.
+`recordings remove` deletes the indexed media file and sidecar unless
+`--index-only` is used, and clears any derived recording transcript cache under
+`data_dir` in both modes (returning `recording_in_use` if the recording is
+active, playing, transcribing, or awaiting recovery). `recordings open` opens
+the configured recording directory in the platform file manager.
 
 An interrupted or failed recording keeps its `.part` file and diagnostic state.
 `radio recordings recover` (and TUI startup recovery) skips recordings whose
