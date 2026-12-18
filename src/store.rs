@@ -1579,6 +1579,34 @@ impl Store {
         Ok(())
     }
 
+    pub fn insert_recording(&self, recording: &Recording) -> Result<()> {
+        match self.conn.execute(
+            "INSERT INTO recordings (id,status,json,recovery_pending) VALUES (?1,?2,?3,?4)",
+            params![
+                recording.id,
+                recording.status,
+                serde_json::to_string(recording)?,
+                recording.recovery_pending
+            ],
+        ) {
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                bail!(DomainError::new(ErrorCode::RecordingExists).with("id", &recording.id))
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub fn recording_exists(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM recordings WHERE id=?1)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn search_count(&self, filter: &Filter) -> Result<usize> {
         let (conditions, args, source) = self.conditions(filter);
         Ok(self

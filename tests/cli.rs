@@ -2314,3 +2314,75 @@ fn decoupled_offline_asr_guards_concurrency_remote_seeking_and_recording_lifecyc
     let failed_j: serde_json::Value = serde_json::from_slice(&failed_rec.stdout).unwrap();
     assert_eq!(failed_j["error"]["code"], "recording_not_transcribable");
 }
+
+#[test]
+fn until_stops_slow_buffering_stream_at_wall_clock_deadline_as_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("slow.toml");
+    // Large playback_timeout_secs ensures wall-clock --until does NOT rely on
+    // duration + playback_timeout_secs stall timeout.
+    fs::write(&cfg_path, "playback_timeout_secs = 20\n").unwrap();
+
+    let chunk = support::fixture("libmp3lame", "mp3");
+    let slow_server = support::Server::new(move |req, stream| {
+        if req.contains("/probe-fast") {
+            support::response(stream, 200, "audio/mpeg", &chunk);
+            return;
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n");
+        // Send an initial valid MP3 burst, then stall/trickle slowly across the --until wall clock.
+        let _ = stream.write_all(&chunk);
+        let _ = stream.flush();
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(600));
+            if stream.write_all(&chunk).is_err() {
+                break;
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let add = radio_with(dir.path(), &cfg_path)
+        .args([
+            "--json",
+            "station",
+            "add",
+            "SlowStream",
+            &format!("{}/slow", slow_server.url),
+        ])
+        .output()
+        .unwrap();
+    assert!(add.status.success());
+    let station: Station = serde_json::from_slice(&add.stdout).unwrap();
+
+    let until = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(2)).to_string();
+    let started = Instant::now();
+    let out = radio_with(dir.path(), &cfg_path)
+        .args([
+            "--json-v2",
+            "record",
+            &station.stationuuid,
+            "--until",
+            &until,
+        ])
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "slow stream should stop near wall-clock --until, took {elapsed:?}"
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["data"][0]["status"], "complete");
+    assert!(j["data"][0]["requested_until"].is_string());
+    assert!(j["data"][0]["requested_duration_ms"].is_null());
+}

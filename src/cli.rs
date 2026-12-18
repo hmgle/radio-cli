@@ -762,10 +762,27 @@ fn run_inner(mut cli: Cli) -> Result<()> {
                 crate::t!("recording_space_unestimated")
             };
             eprintln!("{start_msg} · Ctrl-C: {}", rec.record.path);
-            while !stop.load(Ordering::Relaxed) && !rec.poll()? {
-                thread::sleep(Duration::from_millis(100));
+            let mut poll_error = None;
+            while !stop.load(Ordering::Relaxed) {
+                match rec.poll() {
+                    Ok(true) => break,
+                    Ok(false) => {
+                        let wait = rec.poll_sleep_budget();
+                        if !wait.is_zero() {
+                            thread::sleep(wait);
+                        }
+                    }
+                    Err(error) => {
+                        poll_error = Some(error);
+                        break;
+                    }
+                }
             }
             let finish_stop = Arc::new(AtomicBool::new(false));
+            if let Some(error) = poll_error {
+                let _ = rec.finish_cancellable(&config, &store, Some("poll failed"), &finish_stop);
+                return Err(recorder::attach_recording_id(error, &recording_id));
+            }
             let record = match rec.finish_cancellable(&config, &store, None, &finish_stop) {
                 Ok(record) => record,
                 Err(error) => {
