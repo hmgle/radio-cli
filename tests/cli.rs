@@ -1891,3 +1891,212 @@ fn concurrent_standalone_recordings_coexist_with_media_lock_and_protect_lifecycl
     let rm_done_json: serde_json::Value = serde_json::from_slice(&rm_done.stdout).unwrap();
     assert_eq!(rm_done_json["data"]["removed"], true);
 }
+
+#[test]
+fn bounded_readonly_transcript_reads_coexist_with_media_lock_and_preserve_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = radio_cli::config::Config::load(None, Some(dir.path()), None).unwrap();
+    cfg.prepare().unwrap();
+    let _media_lock = radio_cli::process::MediaLock::acquire(&cfg.runtime_dir).unwrap();
+
+    let vtt = b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nFirst cue\n\n00:00:10.000 --> 00:00:12.500\nSecond cue\n\n00:00:25.000 --> 00:00:28.000\nThird cue\n";
+    let server = support::Server::new(move |req, stream| {
+        if req.contains("/captions.vtt") {
+            support::response(stream, 200, "text/vtt", vtt);
+        } else {
+            support::response(stream, 404, "text/plain", b"not found");
+        }
+    });
+
+    let store = Store::open(&dir.path().join("radio.db")).unwrap();
+    let preview = radio_cli::podcast::Preview {
+        feed: radio_cli::podcast::Feed {
+            url: format!("{}/feed.xml", server.url),
+            title: "Research Show".into(),
+            ..Default::default()
+        },
+        episodes: vec![
+            radio_cli::podcast::Episode {
+                title: "With Feed Captions".into(),
+                url: format!("{}/ep1.mp3", server.url),
+                duration_ms: Some(60_000),
+                position_ms: 42_000,
+                completed: false,
+                transcripts: vec![radio_cli::podcast::Transcript {
+                    url: format!("{}/captions.vtt", server.url),
+                    mime: "text/vtt".into(),
+                    language: Some("en".into()),
+                }],
+                ..Default::default()
+            },
+            radio_cli::podcast::Episode {
+                title: "No Captions".into(),
+                url: format!("{}/ep2.mp3", server.url),
+                duration_ms: Some(30_000),
+                position_ms: 7_000,
+                completed: true,
+                ..Default::default()
+            },
+        ],
+    };
+    let feed = store
+        .podcast_subscribe(&preview, &preview.feed.url)
+        .unwrap();
+    let episodes = store.podcast_episodes(&feed.id).unwrap();
+    let ep_with = episodes
+        .iter()
+        .find(|e| e.title == "With Feed Captions")
+        .unwrap();
+    let ep_without = episodes.iter().find(|e| e.title == "No Captions").unwrap();
+
+    // Verify initial user progress stays untouched across transcript reads.
+    let before = store.podcast_episode(&ep_with.id).unwrap();
+
+    // Bounded pagination + time window on feed captions.
+    let out = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_with.id,
+            "--from",
+            "00:05",
+            "--to",
+            "00:30",
+            "--limit",
+            "1",
+            "--offset",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["data"]["kind"], "episode");
+    assert_eq!(j["data"]["source"], "feed");
+    assert_eq!(j["data"]["language"], "en");
+    assert_eq!(j["data"]["coverage"], "complete");
+    assert_eq!(j["data"]["status"], "ok");
+    assert_eq!(j["data"]["total"], 2);
+    assert_eq!(j["data"]["has_more"], true);
+    assert_eq!(j["data"]["items"][0]["text"], "Second cue");
+
+    // Feed caption gap does NOT falsely claim silence (status stays "ok", not "no_speech").
+    let gap = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_with.id,
+            "--from",
+            "00:04",
+            "--to",
+            "00:09",
+        ])
+        .output()
+        .unwrap();
+    assert!(gap.status.success());
+    let gap_j: serde_json::Value = serde_json::from_slice(&gap.stdout).unwrap();
+    assert_eq!(gap_j["data"]["status"], "ok");
+    assert_eq!(gap_j["data"]["items"], serde_json::json!([]));
+
+    // Plain text, SRT, and VTT formats.
+    let srt = radio(dir.path())
+        .args([
+            "podcast",
+            "transcript",
+            &ep_with.id,
+            "--format",
+            "srt",
+            "--limit",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(srt.status.success());
+    assert!(String::from_utf8_lossy(&srt.stdout).contains("00:00:01,000 --> 00:00:03,000"));
+
+    // Legacy podcast subtitles count contract remains intact.
+    let count = radio(dir.path())
+        .args(["--json-v2", "podcast", "subtitles", &ep_with.id])
+        .output()
+        .unwrap();
+    assert!(count.status.success());
+    let count_j: serde_json::Value = serde_json::from_slice(&count.stdout).unwrap();
+    assert_eq!(count_j["data"]["segments"], 3);
+
+    // Episode without captions reports coverage=none, status=missing without audio download/ASR.
+    let missing = radio(dir.path())
+        .args(["--json-v2", "podcast", "transcript", &ep_without.id])
+        .output()
+        .unwrap();
+    assert!(missing.status.success());
+    let miss_j: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(miss_j["data"]["coverage"], "none");
+    assert_eq!(miss_j["data"]["status"], "missing");
+    assert!(miss_j["data"]["source"].is_null());
+
+    // User playback progress must be completely untouched.
+    let after = store.podcast_episode(&ep_with.id).unwrap();
+    assert_eq!(after.position_ms, before.position_ms);
+    assert_eq!(after.completed, before.completed);
+
+    // Invalid time range returns exit code 2 (invalid_time_range).
+    let bad = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_with.id,
+            "--from",
+            "00:20",
+            "--to",
+            "00:10",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    let bad_j: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(bad_j["error"]["code"], "invalid_time_range");
+
+    // Recordings transcript pure read returns missing when uncached and recording_not_found for unknown ID.
+    let rec: radio_cli::model::Recording = serde_json::from_value(serde_json::json!({
+        "id": "rec-ro",
+        "stationuuid": "st-1",
+        "station_name": "News",
+        "source_url_resolved": "https://example.test/live",
+        "started_at": "2026-12-18T09:00:00+00:00",
+        "stopped_at": "2026-12-18T10:00:00+00:00",
+        "media_duration_ms": 60000,
+        "codec": "mp3",
+        "container": "mp3",
+        "path": dir.path().join("news.mp3"),
+        "size_bytes": 1234,
+        "status": "complete",
+        "error": null
+    }))
+    .unwrap();
+    store.save_recording(&rec).unwrap();
+    let rec_miss = radio(dir.path())
+        .args(["--json-v2", "recordings", "transcript", "rec-ro"])
+        .output()
+        .unwrap();
+    assert!(rec_miss.status.success());
+    let rec_j: serde_json::Value = serde_json::from_slice(&rec_miss.stdout).unwrap();
+    assert_eq!(rec_j["data"]["kind"], "recording");
+    assert_eq!(rec_j["data"]["coverage"], "none");
+    assert_eq!(rec_j["data"]["status"], "missing");
+
+    let rec_404 = radio(dir.path())
+        .args(["--json-v2", "recordings", "transcript", "absent"])
+        .output()
+        .unwrap();
+    assert_eq!(rec_404.status.code(), Some(1));
+    let rec_404_j: serde_json::Value = serde_json::from_slice(&rec_404.stdout).unwrap();
+    assert_eq!(rec_404_j["error"]["code"], "recording_not_found");
+}

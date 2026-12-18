@@ -54,6 +54,7 @@ codes! {
     DurationOverflow => ("duration_overflow", 2),
     DurationRange => ("duration_range", 2),
     InvalidUntil => ("invalid_until", 2),
+    InvalidTimeRange => ("invalid_time_range", 2),
     UntilExpired => ("until_expired", 1),
     RecordingExists => ("recording_exists", 1),
     RecordingIncomplete => ("recording_incomplete", 1),

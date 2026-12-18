@@ -174,8 +174,58 @@ fn read(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
     transcript::validate(&mut partial.segments)?;
     Ok(Some(partial))
 }
+#[cfg(test)]
 pub(super) fn load_partial(config: &Config, episode: &Episode) -> Result<Option<Vec<Segment>>> {
     Ok(read(config, episode)?.map(|p| p.segments))
+}
+
+pub(crate) fn window_ranges_ms(windows: &BTreeSet<u64>, end_ms: Option<u64>) -> Vec<[u64; 2]> {
+    let mut ranges: Vec<[u64; 2]> = Vec::new();
+    for &index in windows {
+        let start = index.saturating_mul(WINDOW);
+        let mut end = index.saturating_add(1).saturating_mul(WINDOW);
+        if let Some(limit) = end_ms {
+            if start >= limit {
+                continue;
+            }
+            end = end.min(limit);
+        }
+        if let Some(last) = ranges.last_mut()
+            && last[1] >= start
+        {
+            last[1] = last[1].max(end);
+        } else {
+            ranges.push([start, end]);
+        }
+    }
+    ranges
+}
+
+pub(crate) fn parse_asr_language(source: &str) -> Option<String> {
+    let lang = source.split(':').nth(1)?.trim();
+    (!lang.is_empty() && !lang.eq_ignore_ascii_case("auto")).then(|| lang.to_owned())
+}
+
+pub(super) fn load_partial_detailed(
+    config: &Config,
+    episode: &Episode,
+) -> Result<Option<crate::transcript::TranscriptInput>> {
+    let Some(partial) = read(config, episode)? else {
+        return Ok(None);
+    };
+    let end_ms = partial
+        .end_ms
+        .or(episode.observed_duration_ms)
+        .or(episode.duration_ms);
+    let covered_ranges_ms = window_ranges_ms(&partial.windows, end_ms);
+    Ok(Some(crate::transcript::TranscriptInput {
+        source: "local-asr",
+        language: parse_asr_language(&partial.source),
+        coverage: "partial",
+        covered_ranges_ms,
+        end_ms,
+        segments: partial.segments,
+    }))
 }
 fn save(config: &Config, episode: &Episode, partial: &Partial) -> Result<()> {
     let path = path(config, episode);
@@ -334,10 +384,11 @@ pub(crate) fn generate(
         save_window(config, episode, &mut partial, index, received)?;
         progress.store(origin + WINDOW, Ordering::Relaxed);
     }
-    transcript::save(
+    transcript::save_with_language(
         config,
         episode,
         "local-asr".into(),
+        Some(config.settings.subtitles.language.clone()),
         partial.segments.clone(),
         stop,
     )?;

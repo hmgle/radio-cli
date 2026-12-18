@@ -304,6 +304,12 @@ pub enum RecordingAction {
     Info {
         id: String,
     },
+    /// Read recording transcript cues in bounded pages or time windows.
+    Transcript {
+        id: String,
+        #[command(flatten)]
+        query: crate::transcript::TranscriptQuery,
+    },
     Recover,
     Play {
         id: String,
@@ -434,6 +440,17 @@ fn run_inner(mut cli: Cli) -> Result<()> {
                 action: crate::podcast::QueueAction::Play { auto_next },
             } => {
                 run_playback(config, stop, |engine| engine.play_podcast_queue(auto_next))?;
+            }
+            crate::podcast::Action::Transcript { id, query } => {
+                let page = crate::podcast::transcript::query(&config, &store, &id, &query, &stop)?;
+                if cli.json {
+                    emit(&page)?;
+                } else {
+                    let text = crate::transcript::format_page(&page, query.format);
+                    if !text.is_empty() {
+                        println!("{text}");
+                    }
+                }
             }
             action => {
                 let _lock = if matches!(
@@ -592,6 +609,22 @@ fn run_inner(mut cli: Cli) -> Result<()> {
         Action::Recordings {
             action: RecordingAction::Info { id },
         } => emit(&store.recording(&id)?)?,
+        Action::Recordings {
+            action: RecordingAction::Transcript { id, query },
+        } => {
+            query.validate()?;
+            let record = store.recording(&id)?;
+            let loaded = crate::transcript::load_recording_cache(&config, &record)?;
+            let page = crate::transcript::build_page(record.id, "recording", loaded, &query)?;
+            if cli.json {
+                emit(&page)?;
+            } else {
+                let text = crate::transcript::format_page(&page, query.format);
+                if !text.is_empty() {
+                    println!("{text}");
+                }
+            }
+        }
         Action::Recordings {
             action: RecordingAction::Play { id },
         } => {

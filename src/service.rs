@@ -161,17 +161,20 @@ pub fn delete_recording_with_config(
     id: &str,
     index_only: bool,
 ) -> Result<()> {
-    delete_recording_in(store, Some(&config.runtime_dir), id, index_only)
+    delete_recording_in(store, Some(config), id, index_only)
 }
 
 fn delete_recording_in(
     store: &Store,
-    runtime_dir: Option<&std::path::Path>,
+    config: Option<&crate::config::Config>,
     id: &str,
     index_only: bool,
 ) -> Result<()> {
-    let _lock = match runtime_dir {
-        Some(rt) => Some(crate::recorder::RecordingLock::acquire(rt, id)?),
+    let _lock = match config {
+        Some(cfg) => Some(crate::recorder::RecordingLock::acquire(
+            &cfg.runtime_dir,
+            id,
+        )?),
         None => None,
     };
     let record = store.recording(id)?;
@@ -193,6 +196,9 @@ fn delete_recording_in(
                 }
             }
         }
+    }
+    if let Some(cfg) = config {
+        crate::transcript::remove_recording_cache(cfg, id);
     }
     store.remove_recording_index(id)
 }

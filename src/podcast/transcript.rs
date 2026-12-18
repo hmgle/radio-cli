@@ -29,6 +29,8 @@ struct Cache {
     version: u8,
     media: EpisodeMedia,
     source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
     segments: Vec<Segment>,
 }
 
@@ -71,6 +73,18 @@ pub(super) fn validate(segments: &mut [Segment]) -> Result<()> {
     Ok(())
 }
 fn cached(config: &Config, episode: &Episode) -> Result<Option<Vec<Segment>>> {
+    Ok(cached_detailed(config, episode)?.map(|c| c.segments))
+}
+
+fn normalize_language(lang: Option<String>) -> Option<String> {
+    lang.map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+}
+
+fn cached_detailed(
+    config: &Config,
+    episode: &Episode,
+) -> Result<Option<crate::transcript::TranscriptInput>> {
     let p = path(config, episode);
     if !p.exists() {
         return Ok(None);
@@ -85,12 +99,48 @@ fn cached(config: &Config, episode: &Episode) -> Result<Option<Vec<Segment>>> {
         return Ok(None);
     }
     validate(&mut c.segments)?;
-    Ok(Some(c.segments))
+    let (source, fallback_lang): (&'static str, Option<String>) = if c.source.starts_with("http") {
+        let lang = episode
+            .transcripts
+            .iter()
+            .find(|t| t.url == c.source)
+            .and_then(|t| t.language.clone());
+        ("feed", lang)
+    } else if c.source == "import" {
+        ("import", None)
+    } else {
+        ("local-asr", None)
+    };
+    let end_ms = episode
+        .observed_duration_ms
+        .or(episode.duration_ms)
+        .or_else(|| c.segments.last().map(|s| s.end_ms));
+    let covered_ranges_ms = end_ms.map(|end| vec![[0, end]]).unwrap_or_default();
+    Ok(Some(crate::transcript::TranscriptInput {
+        source,
+        language: normalize_language(c.language.or(fallback_lang)),
+        coverage: "complete",
+        covered_ranges_ms,
+        end_ms,
+        segments: c.segments,
+    }))
 }
+
 pub(super) fn save(
     config: &Config,
     episode: &Episode,
     source: String,
+    segments: Vec<Segment>,
+    stop: &AtomicBool,
+) -> Result<Vec<Segment>> {
+    save_with_language(config, episode, source, None, segments, stop)
+}
+
+pub(super) fn save_with_language(
+    config: &Config,
+    episode: &Episode,
+    source: String,
+    language: Option<String>,
     mut segments: Vec<Segment>,
     stop: &AtomicBool,
 ) -> Result<Vec<Segment>> {
@@ -117,6 +167,7 @@ pub(super) fn save(
         version: 1,
         media: episode.media(),
         source,
+        language: normalize_language(language),
         segments: segments.clone(),
     })?;
     ensure!(data.len() as u64 <= LIMIT, invalid());
@@ -208,12 +259,20 @@ pub(crate) fn load(
     episode: &Episode,
     stop: &Arc<AtomicBool>,
 ) -> Result<Option<Vec<Segment>>> {
+    Ok(load_detailed(config, episode, stop)?.map(|loaded| loaded.segments))
+}
+
+pub(crate) fn load_detailed(
+    config: &Config,
+    episode: &Episode,
+    stop: &Arc<AtomicBool>,
+) -> Result<Option<crate::transcript::TranscriptInput>> {
     check(stop)?;
-    if let Ok(Some(segments)) = cached(config, episode) {
-        return Ok(Some(segments));
+    if let Ok(Some(loaded)) = cached_detailed(config, episode) {
+        return Ok(Some(loaded));
     }
-    if let Ok(Some(segments)) = super::progressive::load_partial(config, episode) {
-        return Ok(Some(segments));
+    if let Ok(Some(loaded)) = super::progressive::load_partial_detailed(config, episode) {
+        return Ok(Some(loaded));
     }
     let mut last_error = None;
     for t in &episode.transcripts {
@@ -231,10 +290,30 @@ pub(crate) fn load(
                 .send()
                 .map_err(super::feed::network_error)?;
             let (_, data) = super::feed::body(response, stop)?;
-            save(config, episode, t.url.clone(), parse(&data)?, stop)
+            let segments = save_with_language(
+                config,
+                episode,
+                t.url.clone(),
+                t.language.clone(),
+                parse(&data)?,
+                stop,
+            )?;
+            let end_ms = episode
+                .observed_duration_ms
+                .or(episode.duration_ms)
+                .or_else(|| segments.last().map(|s| s.end_ms));
+            let covered_ranges_ms = end_ms.map(|end| vec![[0, end]]).unwrap_or_default();
+            Ok::<_, anyhow::Error>(crate::transcript::TranscriptInput {
+                source: "feed",
+                language: normalize_language(t.language.clone()),
+                coverage: "complete",
+                covered_ranges_ms,
+                end_ms,
+                segments,
+            })
         })();
         match result {
-            Ok(s) => return Ok(Some(s)),
+            Ok(loaded) => return Ok(Some(loaded)),
             Err(e) => {
                 check(stop)?;
                 last_error = Some(e);
@@ -245,6 +324,20 @@ pub(crate) fn load(
         return Err(e);
     }
     Ok(None)
+}
+
+pub(crate) fn query(
+    config: &Config,
+    store: &Store,
+    id: &str,
+    query: &crate::transcript::TranscriptQuery,
+    stop: &Arc<AtomicBool>,
+) -> Result<crate::transcript::TranscriptPage> {
+    query.validate()?;
+    let resolved_id = store.podcast_episode_id(id)?;
+    let episode = store.podcast_episode(&resolved_id)?;
+    let loaded = load_detailed(config, &episode, stop)?;
+    crate::transcript::build_page(episode.id, "episode", loaded, query)
 }
 
 fn prepare_audio(
@@ -305,7 +398,14 @@ pub(crate) fn manage(
             store.podcast_episode(id)?.media() == episode.media(),
             error(crate::t!("podcast_subtitle_changed"))
         );
-        save(config, &episode, "local-asr".into(), segments, stop)?
+        save_with_language(
+            config,
+            &episode,
+            "local-asr".into(),
+            Some(config.settings.subtitles.language.clone()),
+            segments,
+            stop,
+        )?
     } else {
         load(config, &episode, stop)?.ok_or_else(|| error(crate::t!("podcast_subtitle_missing")))?
     };

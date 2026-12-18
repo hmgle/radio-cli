@@ -138,6 +138,12 @@ pub enum Action {
         #[arg(long)]
         transcribe: bool,
     },
+    /// Read episode transcript cues in bounded pages or time windows.
+    Transcript {
+        id: String,
+        #[command(flatten)]
+        query: crate::transcript::TranscriptQuery,
+    },
     Download {
         id: String,
     },
@@ -231,6 +237,7 @@ impl Action {
             | Self::Play { id, .. }
             | Self::Mark { id, .. }
             | Self::Subtitles { id, .. }
+            | Self::Transcript { id, .. }
             | Self::Download { id } => Some(id),
             Self::Queue {
                 action:
@@ -559,6 +566,9 @@ pub(super) fn manage_with_files(
             transcribe,
         } => {
             super::transcript::manage(config, store, &id, file.as_deref(), transcribe, stop, None)?
+        }
+        Action::Transcript { id, query } => {
+            json!(super::transcript::query(config, store, &id, &query, stop)?)
         }
         Action::Download { id } => json!(super::download::foreground(config, store, &id, stop)?),
         Action::Downloads { action } => match action {
