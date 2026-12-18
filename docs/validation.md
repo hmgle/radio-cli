@@ -1,5 +1,86 @@
 # 验证记录
 
+## v0.14.1 发版与本地复核 · 2026-12-18
+
+版本 `v0.14.1`（合并提交 `b1222b3`，2026-12-06 10:02 UTC 发布，保持 Rust 1.89 MSRV 与 schema v11，打开数据库时幂等补建 `station_votes`、`station_custom`、`station_country_sort`、`recording_unfinished`、`podcast_continue` 五个索引）。发版时 [main CI](https://github.com/hmgle/radio-cli/actions/runs/47633304350)（含 Linux `test`、`msrv`、`audit`、`musl`、Intel/Apple Silicon `macOS` 与 `Verified release archives`）、[crates.io 工作流](https://github.com/hmgle/radio-cli/actions/runs/47636310012) 及 [npm 工作流](https://github.com/hmgle/radio-cli/actions/runs/47636309935) 均已通过。[GitHub Release](https://github.com/hmgle/radio-cli/releases/tag/v0.14.1)
+
+2026-12-18 在本地 Linux（Rust 1.100.0、Rust 1.89.0、mpv 0.40.0、FFmpeg 7.1.5）基于 `b1222b3` 复测：
+
+- `cargo fmt --check`、`cargo clippy --all-targets --all-features --locked -- -D warnings`、`cargo +1.89.0 check --all-targets --all-features --locked` 通过。
+- 在无外层 `80×24` 控制终端干扰的会话（`setsid -w`）下运行 `cargo test --all-targets --all-features --locked`，共 718 项通过、0 项失败、11 项默认忽略（lib 528、CLI 38、directory 10、media 40、podcast 47、storage 31、TUI 11、`bug_history_properties` 6、`formal_models` 7；另 `lib` 2、`storage` 1、`catalog_perf` 6、`perf_benchmarks` 2 默认忽略）。此前在附带 `80×24` `/dev/tty` 的命令会话中直接运行时，`tests/tui.rs` 有 5 项依赖 `120×60`/`120×30` 布局或 `SIGWINCH` 尺寸变化的真实终端用例因读取父终端尺寸而超时。
+- `uv run --no-project --python 3.12 python tests/speech_worker.py` 的 7 项 Python 测试通过；`node --test scripts/tests/publish-npm.test.cjs` 的 6 项 npm 发布脚本测试通过；`uv run --with z3-solver python3 scripts/verify_invariants.py` 的 19 条 Z3 SMT 形式化证明全部验证通过（UNSAT）。
+- 本轮未在本地重新执行 release 基准（`catalog_perf` / `perf_benchmarks`）与真实语音模型转录；`2026-12-18` 的 `cargo audit` 报告 3 项新增依赖公告及 `serde_core`/`serde_derive 1.0.229` yanked 警告（发版日 `2026-12-06` 的 CI `audit` 作业通过）。
+
+## v0.14.0 发版验证 · 2026-12-02
+
+候选版本使用 Rust 1.89 和 schema v11。`42af534` 在本地默认并发的全目标全特性测试中 688 项通过，9 项默认忽略。严格 Clippy、格式检查、MSRV 检查、依赖审计、7 项语音工作进程测试、6 项 npm 发布脚本测试和锁定依赖的 crate 发布演练均通过。检查过 crate 内的 86 个文件。
+
+定位了上一轮偶发的播放偏好测试超时。对测试订阅的 HTTPS 请求使用延迟七秒的本地代理，捕获到对 `example.test` 的 CONNECT，并复现了重启前等待锁释放超过三秒。仅在该用例关闭自动刷新后，同样的代理记录到零个请求，原有的播放、持久化及重启断言均通过。
+
+PR 首轮在 Intel macOS 上记录到设备失败后多一次加载。提交 `095a72d` 先采样子进程状态再读 IPC，先派发 mpv 已写入的设备错误，并增加覆盖读缓冲边界的测试。下一轮两种 macOS 架构上的播放器单元测试均通过。两种架构又同时在 TUI 跳转和 zsh Tab 补全夹具处失败，前者等待期间没有消费终端输出，后者在交互 shell 完成初始化前发送了设置命令。提交 `9c383df` 和 `42af534` 修复了这两处测试同步，保留原交互断言。
+
+[PR #108](https://github.com/hmgle/radio-cli/pull/108) 在候选提交 `42af534` 通过全部检查，以 `--no-ff` 合并为 `539cca7`，第一父提交为 `40fc5a9`。PR 和 main 各出现一次 GitHub 托管 Apple Silicon runner 容量不足，作业尚未开始就被取消；单独重跑后均通过。[候选 CI](https://github.com/hmgle/radio-cli/actions/runs/46855980199) · [main CI](https://github.com/hmgle/radio-cli/actions/runs/46861702050)
+
+2026-12-02 11:02 UTC 发布 v0.14.0。Linux musl x86_64、macOS Intel 及 Apple Silicon 三个归档均取自 main CI。已在下载 CI 产物和从 GitHub 草稿重新下载两个阶段核对 SHA-256、提交、源码树、目标平台及 Cargo.lock 哈希。发布标签指向 `539cca7`。[GitHub Release](https://github.com/hmgle/radio-cli/releases/tag/v0.14.0)
+
+crates.io 索引确认 `0.14.0` 可用。四个 npm 包均可从公共注册表查询。用独立目录从注册表安装主包后，Linux x64 实测 `radio --version` 输出 `radio 0.14.0`，`radio doctor` 的 mpv、ffmpeg、ffprobe、录音目录和剩余空间检查全部通过。[crates.io 工作流](https://github.com/hmgle/radio-cli/actions/runs/46867231234) · [npm 工作流](https://github.com/hmgle/radio-cli/actions/runs/46867231321)
+
+## 暂存登记回滚与下载权限 · 2026-12-02
+
+- 在 `8438c4c` 上让 SQLite 触发器拒绝登记暂存文件身份，连续启动三个 CLI 进程执行 `podcast downloads resume`，磁盘暂存目录数依次为 1、2、3。解除故障，成功下载并显式移除后仍有 3 个。对 `b9f1f7f` 运行同一流程，数目为 1、1、1，下载及移除后为 0；下载内容与本地 HTTP 音频逐字节一致，故障期间每个暂存目录权限均为 0700。
+- 重复上述 CLI 流程并注入 `fsetxattr=EOPNOTSUPP`，清理结果相同。另复测发布后完成状态写入失败的无扩展属性场景，恢复前后合计一次媒体请求、一次 ffprobe，最终只保留同一路径的一份音频。
+- Rust 回归分别在登记语句和提交时触发回滚（后者使用延迟外键），验证持续故障期间直接移除以及解除故障后恢复下载。另模拟登记提交后、清空预留 UUID 前进程退出，确认续传偏移为零，实际 16 字节媒体则按 16 字节续传；等长的外来文件可保留。
+- 实际 CLI 下载相同音频，`umask 022` 时 `40fc5a9` 的成品为 0644，`8438c4c` 为 0600。修复后分别以 022、027、077 启动独立的 CLI 子进程，得到 0644、0640、0600。
+- 验证范围 `8438c4c..b9f1f7f`。Linux 全目标全特性以 4 个测试线程重跑，687 项通过、0 项失败，默认忽略 9 项。首次默认并发运行时，既有的播放引擎偏好测试在等候后台线程释放锁时超过 3 秒，单独复跑与全量重跑均通过。格式、严格 Clippy 和 Rust 1.89.0 全目标全特性锁定依赖检查通过。本轮仅在 Linux 上运行。
+
+## 公共同名部分文件与切换下载目录 · 2026-12-02
+
+- 在 `14048d5` 上预置 `<episode>.part`，本地 HTTP 服务在收到媒体请求时发现文件已消失，再写回同名文件后执行 CLI 移除也会删除它。修复后用同一 CLI 脚本依次执行 404 下载、移除、成功恢复、再移除，外部文件内容始终一致。独立回归还通过截断的本地 HTTP 响应生成真实托管部分文件，确认显式移除能回收它及私有目录，并保留公开路径上的文件。
+- 用已验证音频和数据库中的 UUID 构造进程终止在移入 `.radio-remove-*` 后的磁盘状态，更改配置并用单独的 CLI 进程执行 `podcast downloads resume`。原版下载到新目录后留下旧隐藏目录；修复版先清理旧隐藏目录，再发布到新目录。另用两个不同的外部文件占用暂存位置与原名，确认首次恢复保留两份文件和数据库原路径、UUID，腾出原名后再次执行同一命令可以完成。
+- 已复测正常范围续传、HTTP 拒绝续传后的重新下载、暂停、过期的媒体信息、写入新验证器后遭 SIGKILL，以及发布成功、数据库写入失败后的无扩展属性恢复。在实际 CLI 注入 `EOPNOTSUPP` 与数据库完成记录失败时，恢复前后合计一次媒体请求、一次 ffprobe、一份最终音频。
+- 在 Linux 上还用 `strace` 延迟私有目录内的 unlink，在已确认音频移入后对 CLI 发送 SIGKILL。确认数据库仍保留旧身份、原音频位于隐藏目录，随后切换目录并恢复，旧暂存被清除且新目录音频可读。
+- 验证范围 `14048d5..8438c4c`。Linux 全目标全特性测试最终 683 项通过、0 项失败、默认忽略 9 项。首次全量运行有一项既有的引擎偏好后台写入测试超过 3 秒期限，单独复跑及全量重跑均通过。格式、严格 Clippy、Rust 1.89.0 锁定依赖检查通过。本轮未运行 macOS 原生测试。
+
+## 删除期间文件替换与无扩展属性的发布恢复 · 2026-12-02
+
+- 从 `f58bd28` 的实现确认，手动移除和重新下载清理过期音频时都在验证后对公开路径调用 unlink。修复后的确定性测试在初查与移动之间换入另一个文件，逐字节检查了被换入文件和原下载。另一用例从移动已完成、进程已退出的磁盘状态开始；原名被第二个文件占用时报错并提供保留位置，两个文件都完整。腾出原名后重试，暂存文件恢复原名。
+- 实际 CLI 使用本地 HTTP 服务、隔离数据目录、让 `fsetxattr` 返回 `EOPNOTSUPP` 的系统调用故障注入，以及拒绝写入 `complete` 状态的 SQLite 触发器。旧版本的整个下载和恢复过程发出两次媒体请求，落盘两份音频。修复后恢复至首次发布的同一路径，整个过程仅一次媒体请求、一次 ffprobe，目录内仅一份最终音频。
+- Rust 回归重新打开数据库，并将 ffprobe 配置成不存在的路径。只存在最终文件、部分文件与最终文件为同一 inode 两种情况都能恢复。在保持长度的情况下改写音频后，恢复会另行下载，首次发布路径上的改动字节保留。另验证了显式移除无标记下载时仍保留原音频。
+- 另用实际 CLI 从“已移走已验证音频、原名已有替代文件”的中断状态运行手动移除和过期重下，逐字节核对公开路径上的替代文件。两处各有一个外部文件时，原名与暂存名都可读，腾出原名后重试可恢复。验证范围为 `f58bd28..14048d5`。
+- Linux 全目标、全特性锁定依赖测试 681 项通过、0 项失败，默认忽略 9 项。格式、严格 Clippy 和 Rust 1.89.0 全目标全特性检查通过。文件归属与删除模块通过 Darwin arm64 类型检查，本轮没有在 macOS 主机运行。
+
+## 下载文件归属与升级 · 2026-12-02
+
+验证范围为 `d67f72e..f58bd28`。旧版和修复版均在本地构建，HTTP 订阅、音频和 SQLite 数据都在隔离目录中创建。
+
+- 在 ext4 上下载一段 8,403 字节的音频，删除后首次重建同名文件即得到原 inode。将替代文件做成同样的 8,403 字节但写入不同内容。`d67f72e` 的 CLI 会误删，修复版的 `podcast downloads remove` 分别保留了 8,403 字节和 23 字节的替代文件，两次均逐字节核对。自动化用例还在分配器未自然复用 inode 时模拟相同的已存设备号和 inode，保留原下载标记，以便在 tmpfs 和 macOS 的测试运行中覆盖相同条件。
+- 用 `40fc5a9` 的 CLI 下载一集，再换到审查分支刷新同一集的时长（1 秒改为 2 秒）。旧库没有下载身份记录。`d67f72e` 的直接下载及移除后恢复均报目标已存在；修复后两条入口都保留旧文件，新的音频能重复复用并单独移除。回归夹具保留旧版实际写出的 MP3 和下载 JSON，并在测试中绑定本地 HTTP 地址、单集 ID 与文件路径。
+- 用触发器令新路径发布后的数据库完成记录失败，确认新音频已落盘；禁止再次运行 ffprobe 后重试仍能恢复完成状态。清理用例也验证了自动清理只移除已标记的新路径，原文件继续存在。
+- Linux 上用 `strace` 让 `fsetxattr` 返回 `EOPNOTSUPP`。下载与复用成功，显式移除保留无标记音频，再次恢复会使用独立路径。macOS 归属模块通过 Darwin arm64 类型检查，本轮未在 macOS 主机运行。
+- 本轮 Linux 全目标、全特性锁定依赖测试 678 项通过、0 项失败，默认忽略 9 项。格式、严格 Clippy 和 Rust 1.89.0 的全目标全特性检查通过。
+
+## 36 个提交的后续复核 · 2026-12-02
+
+验证范围为 `8a31e1d..d67f72e`。先在 `8a31e1d` 上运行回归，分别观察到下载移除后的文件缺失、OPML 的命名用户授权改变、目录回滚后读取到旧报告。修复后在本地 Linux 复测：
+
+- 下载使用本地 HTTP 404，并在下载前写入同名 `.audio`。连续两次移除均保留原内容。正常下载可删除，之后新放入的同名文件也经得住重复移除。自动清理用例同时检查旧版未验证文件及其资料库记录。
+- OPML 覆盖用例比较 Linux POSIX 访问 ACL 的完整值及权限位。源文件的命名用户与目标目录默认 ACL 的命名用户不同；再次用普通权限文件覆盖时，额外的继承授权也被清除。部分写入失败仍保留原内容和符号链接，成功写入后也保留文件原有的特殊权限位。macOS 的 ACL 复制模块通过 Darwin arm64 目标类型检查，原生 `chmod +a` 回归需在 macOS 运行。
+- SQLite 夹具分别在发布写入时触发 `ABORT`、`ROLLBACK`，以及在 `COMMIT` 时触发延迟外键错误。三种情况下上次成功时间与活动目录都保留，存储的失败报告包含本次服务器、计数及原始错误。另用两个连接确认延迟补写不会覆盖另一同步留下的较新报告。
+- 使用编译出的 `radio`、隔离的数据目录和本地 HTTP 服务，再次执行 `podcast download`、两次 `podcast downloads remove`、`podcast export --overwrite` 和注入触发器后的 `sync`。分别检查磁盘字节、`getfacl -cn` 输出以及 SQLite 中的活动电台、上次成功时间和失败报告。
+- Linux 上全目标、全特性锁定依赖测试 676 项通过、0 项失败，默认忽略 9 项。其中目录基准单独以 release 模式运行通过，50,000 台搜索 P95 为 23.63 毫秒。格式、严格 Clippy 和 Rust 1.89.0 的全目标、全特性检查通过。
+
+## 全项目复查 · 2026-12-02
+
+验证范围为 `4895ee0..8a31e1d`（后续经 [PR #108](https://github.com/hmgle/radio-cli/pull/108) 合并入 main）。
+
+- 下载发布测试使用本地 HTTP 音频与可控的 ffprobe 替身。在探测期间暂停、在发布前创建冲突目标、在发布后拒绝数据库完成记录，分别验证部分文件保留、原有目标不被覆盖、重启后无需再次探测便可恢复。额外覆盖已完成下载的暂停和取消，以及失败下载清理时保留外部创建的同名文件。
+- 子进程测试让 shell 派生一个继承输出的后代后退出，分别验证媒体命令按 150 毫秒预算返回超时，以及桌面启动器允许后代继续运行。实际 CLI 用 7 秒后台休眠的启动器替身复测，耗时 0.069 秒，首轮复现为 7.03 秒。
+- OPML 导出注入部分写入后失败并检查旧文件、有效符号链接和权限位。渐进字幕写入乱序窗口、静音窗口并截断最后一条追加记录，重开后只重算未完成窗口。日期输出测试覆盖 1970 年之前、整秒、三位、六位及九位小数的历史精度。
+- 大库夹具包含 1 个订阅、10,000 集、50,000 条历史和 10,000 个缺失的已完成音频路径。本地调试构建的真实 CLI 连续运行 5 次取中位数，普通 100 项页面由 252.62 降至 113.95 毫秒；带 `--downloaded` 的同页由 835.25 降至 665.95 毫秒。该筛选返回 0 项。用 `strace` 数目标路径的文件系统检查，普通页 100 次，下载筛选为核实总数检查全部 10,000 个路径。此数据不代表真实磁盘或网络存储的延迟。
+- 对同一夹具重放空闲下载扫描 SQL，用 SQLite trace 记录到原流程 30,001 条 SELECT，新流程 1 条，均返回零个可调度或清理项目。计数仅覆盖下载扫描，订阅刷新另行取数。实际 Rust 回归还验证了待下载、已播完且允许清理、加入队列及未知状态。
+- 在优化构建中另外运行了两个默认忽略的性能用例。50,000 台目录搜索 P95 为 71.16 毫秒，200,000 台目录性能矩阵通过；从 schema v2 升至 v11 用时 6.31 秒，迁移后包括自定义电台在内共 200,001 台。
+- 本地安装了 mpv、FFmpeg、ffprobe。Linux 全目标、全特性 Rust 测试 672 项通过，0 项失败，默认忽略 9 项；上面的两个 release 基准另行通过。其他检查包括严格 Clippy、格式、Rust 1.89.0 全目标全特性锁定依赖检查、7 个 Python 和 6 个 Node 用例。`cargo audit` 扫描 367 个锁定依赖，未报告告警。macOS、musl 发布归档和真实语音模型未在本轮执行。
+
 ## Session writer contention review — 2026-11-01
 
 - 复核报告提供的 20 万电台首次发布测量为 stage 2212.64 ms、publish 7516.42 ms，
@@ -24,8 +105,8 @@
 
 ## Unreleased review follow-up — 2026-11-01
 
-当前实现自动迁移至 schema v8：v7 引入相关内容版本表与 12 个触发器，v8 引入录音
-开始时间排序索引。下文 v5、v6 等版本号属于注明日期的历史快照，不是当前数据库版本。
+该次验证使用的实现迁移至 schema v8：v7 引入相关内容版本表与 12 个触发器，v8 引入录音
+开始时间排序索引。本节及下文的 v5、v6、v8 版本号属于注明日期的历史快照。
 
 - Linux `cargo test --all-targets --all-features --locked`：444 passed，零失败
   （lib 331、CLI 31、directory 8、media 36、storage 30、TUI 8）；9 个 ignored
