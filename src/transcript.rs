@@ -91,6 +91,7 @@ pub struct TranscriptPage {
     pub has_more: bool,
 }
 
+#[derive(Debug)]
 pub(crate) struct TranscriptInput {
     pub source: &'static str,
     pub language: Option<String>,
@@ -148,8 +149,12 @@ pub(crate) fn build_page(
         .collect();
     let has_more = query.offset.saturating_add(items.len()) < total;
 
-    let covered = input.coverage == "complete"
-        || window_is_covered(&input.covered_ranges_ms, input.end_ms, query.from, query.to);
+    let past_eof = input
+        .end_ms
+        .is_some_and(|end| query.from.unwrap_or(0) >= end);
+    let covered = !past_eof
+        && (input.coverage == "complete"
+            || window_is_covered(&input.covered_ranges_ms, input.end_ms, query.from, query.to));
     let status = if total > 0 {
         "ok"
     } else if covered {
@@ -187,16 +192,22 @@ fn window_is_covered(
     from: Option<u64>,
     to: Option<u64>,
 ) -> bool {
-    let (Some(from), Some(to)) = (from, to) else {
+    let req_from = from.unwrap_or(0);
+    if let Some(end) = end_ms
+        && req_from >= end
+    {
+        return false;
+    }
+    let Some(req_to) = to.or(end_ms) else {
         return false;
     };
-    let effective_to = end_ms.map_or(to, |end| to.min(end));
-    if from >= effective_to {
-        return end_ms.is_some();
+    let effective_to = end_ms.map_or(req_to, |end| req_to.min(end));
+    if req_from >= effective_to {
+        return false;
     }
     ranges
         .iter()
-        .any(|[start, end]| *start <= from && *end >= effective_to)
+        .any(|[start, end]| *start <= req_from && *end >= effective_to)
 }
 
 pub fn format_page(page: &TranscriptPage, format: TranscriptFormat) -> String {
@@ -310,11 +321,23 @@ pub(crate) fn load_recording_cache(
     if !path.exists() {
         return Ok(None);
     }
-    let cache: RecordingTranscriptCache = match serde_json::from_slice(&read_bounded(&path)?) {
-        Ok(cache) => cache,
-        Err(_) => return Ok(None),
-    };
-    if cache.version != 1 || cache.path != record.path || cache.size_bytes != record.size_bytes {
+    let cache: RecordingTranscriptCache =
+        serde_json::from_slice(&read_bounded(&path)?).map_err(|err| {
+            DomainError::new(ErrorCode::SubtitleFailed).with(
+                "detail",
+                format!("corrupt recording transcript cache: {err}"),
+            )
+        })?;
+    if cache.version != 1 {
+        bail!(DomainError::new(ErrorCode::SubtitleFailed).with(
+            "detail",
+            format!(
+                "unsupported recording transcript cache version {}",
+                cache.version
+            )
+        ));
+    }
+    if cache.path != record.path || cache.size_bytes != record.size_bytes {
         return Ok(None);
     }
     let end_ms = record
@@ -381,6 +404,22 @@ pub(crate) fn transcribe_recording(
     id: &str,
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Recording> {
+    transcribe_recording_with(config, store, id, stop, |cfg, path, s| {
+        crate::speech::transcribe(cfg, path, s, None)
+    })
+}
+
+fn transcribe_recording_with(
+    config: &Config,
+    store: &crate::store::Store,
+    id: &str,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    run_asr: impl FnOnce(
+        &Config,
+        &Path,
+        &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<Segment>>,
+) -> Result<Recording> {
     let _rec_lock = crate::recorder::RecordingLock::try_acquire_shared(&config.runtime_dir, id)?
         .ok_or_else(|| DomainError::new(ErrorCode::RecordingInUse))?;
     let record = store.recording(id)?;
@@ -409,7 +448,7 @@ pub(crate) fn transcribe_recording(
     if probe["streams"][0]["codec_name"].as_str().is_none() {
         bail!(DomainError::new(ErrorCode::NoAudio));
     }
-    let segments = crate::speech::transcribe(config, audio_path, stop, None)?;
+    let segments = run_asr(config, audio_path, stop)?;
     save_recording_cache(
         config,
         &record,
@@ -610,5 +649,166 @@ mod tests {
 
         crate::service::delete_recording_with_config(&config, &store, &rec.id, false).unwrap();
         assert!(!cache_file.exists());
+    }
+
+    #[test]
+    fn handles_open_intervals_past_eof_bounds_and_corrupt_recording_cache() {
+        // Open lower bound: --to 10s on covered [0, 30s] reports no_speech (not uncovered).
+        let open_from = build_page(
+            "ep".into(),
+            "episode",
+            Some(TranscriptInput {
+                source: "local-asr",
+                language: None,
+                coverage: "partial",
+                covered_ranges_ms: vec![[0, 30_000]],
+                end_ms: Some(60_000),
+                segments: vec![],
+            }),
+            &TranscriptQuery {
+                from: None,
+                to: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(open_from.status, "no_speech");
+
+        // Open upper bound: --from 15s on covered [15s, 30s] with end_ms=30s reports no_speech.
+        let open_to = build_page(
+            "ep".into(),
+            "episode",
+            Some(TranscriptInput {
+                source: "local-asr",
+                language: None,
+                coverage: "partial",
+                covered_ranges_ms: vec![[15_000, 30_000]],
+                end_ms: Some(30_000),
+                segments: vec![],
+            }),
+            &TranscriptQuery {
+                from: Some(15_000),
+                to: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(open_to.status, "no_speech");
+
+        // Past-EOF window must report uncovered (NEVER no_speech), even on complete transcripts.
+        for coverage in ["partial", "complete"] {
+            let past_eof = build_page(
+                "ep".into(),
+                "episode",
+                Some(TranscriptInput {
+                    source: "local-asr",
+                    language: None,
+                    coverage,
+                    covered_ranges_ms: vec![[0, 30_000]],
+                    end_ms: Some(30_000),
+                    segments: vec![],
+                }),
+                &TranscriptQuery {
+                    from: Some(35_000),
+                    to: Some(45_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(past_eof.status, "uncovered", "coverage={coverage}");
+        }
+
+        // Corrupt recording transcript cache surfaces an explicit error instead of missing.
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let rec = Recording {
+            id: "rec-corrupt".into(),
+            stationuuid: "st-1".into(),
+            station_name: "Radio".into(),
+            track: None,
+            source_url_resolved: "https://example.test/live".into(),
+            started_at: "2026-12-18T09:00:00+00:00".into(),
+            stopped_at: Some("2026-12-18T09:01:00+00:00".into()),
+            media_duration_ms: Some(10_000),
+            codec: "mp3".into(),
+            container: "mp3".into(),
+            path: dir.path().join("clip.mp3").to_string_lossy().into(),
+            final_path: None,
+            size_bytes: 100,
+            status: "complete".into(),
+            error: None,
+            reconnects: 0,
+            recovery_pending: false,
+            requested_duration_ms: None,
+            requested_until: None,
+        };
+        let cache_path = recording_cache_path(&config, &rec.id);
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        fs::write(&cache_path, b"{corrupt json").unwrap();
+        let err = load_recording_cache(&config, &rec).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<DomainError>().unwrap().code,
+            ErrorCode::SubtitleFailed
+        );
+    }
+
+    #[test]
+    fn offline_recording_transcription_probes_caches_and_reuses_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let store = crate::store::Store::open(&config.data_dir.join("radio.db")).unwrap();
+        let audio = dir.path().join("valid.mp3");
+        let bytes = crate::test_support::fixture("libmp3lame", "mp3");
+        fs::write(&audio, &bytes).unwrap();
+        let rec = Recording {
+            id: "rec-asr-ok".into(),
+            stationuuid: "st-1".into(),
+            station_name: "News".into(),
+            track: None,
+            source_url_resolved: "https://example.test/live".into(),
+            started_at: "2026-12-18T09:00:00+00:00".into(),
+            stopped_at: Some("2026-12-18T09:01:00+00:00".into()),
+            media_duration_ms: Some(1_000),
+            codec: "mp3".into(),
+            container: "mp3".into(),
+            path: audio.to_string_lossy().into(),
+            final_path: None,
+            size_bytes: bytes.len() as u64,
+            status: "complete".into(),
+            error: None,
+            reconnects: 0,
+            recovery_pending: false,
+            requested_duration_ms: None,
+            requested_until: None,
+        };
+        store.save_recording(&rec).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut calls = 0usize;
+        transcribe_recording_with(&config, &store, &rec.id, &stop, |_, _, _| {
+            calls += 1;
+            Ok(vec![seg(100, 900, "Headline news")])
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+
+        // Second call reuses cache without invoking ASR again.
+        transcribe_recording_with(&config, &store, &rec.id, &stop, |_, _, _| {
+            calls += 1;
+            Ok(vec![])
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+
+        let loaded = load_recording_cache(&config, &rec).unwrap();
+        let page = build_page(
+            rec.id.clone(),
+            "recording",
+            loaded,
+            &TranscriptQuery::default(),
+        )
+        .unwrap();
+        assert_eq!(page.source, Some("local-asr"));
+        assert_eq!(page.status, "ok");
+        assert_eq!(page.items[0].text, "Headline news");
     }
 }

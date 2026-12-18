@@ -367,6 +367,19 @@ pub(crate) mod test_hooks {
     }
 }
 
+fn valid_probe_content_range(value: &str) -> bool {
+    let Some(rest) = value.trim().strip_prefix("bytes ") else {
+        return false;
+    };
+    let Some((range, total)) = rest.split_once('/') else {
+        return false;
+    };
+    if range != "0-0" {
+        return false;
+    }
+    total == "*" || total.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
 pub(crate) fn verify_remote_seekable(
     config: &Config,
     url: &str,
@@ -380,7 +393,12 @@ pub(crate) fn verify_remote_seekable(
         .send()
         .map_err(super::feed::network_error)?;
     transcript::check(stop)?;
-    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+    let valid_range = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(valid_probe_content_range);
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT || !valid_range {
         anyhow::bail!(crate::error::DomainError::new(
             crate::error::ErrorCode::RemoteSeekUnsupported
         ));
@@ -799,9 +817,21 @@ mod tests {
         use crate::test_support::{Server, response};
         use std::io::Write;
         let server = Server::new(|req, stream| {
-            if req.contains("/range") {
+            if req.contains("/range-total") {
                 let _ = stream.write_all(
                     b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
+                );
+            } else if req.contains("/range-star") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/*\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
+                );
+            } else if req.contains("/range-missing-header") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
+                );
+            } else if req.contains("/range-bad-header") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-5/10\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
                 );
             } else {
                 response(stream, 200, "audio/mpeg", b"full-body");
@@ -810,15 +840,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::test_support::config(dir.path());
         let stop = Arc::new(AtomicBool::new(false));
-        verify_remote_seekable(&config, &format!("{}/range", server.url), &stop).unwrap();
-        let err = verify_remote_seekable(&config, &format!("{}/no-range", server.url), &stop)
-            .unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<crate::error::DomainError>()
-                .unwrap()
-                .code,
-            crate::error::ErrorCode::RemoteSeekUnsupported
-        );
+        verify_remote_seekable(&config, &format!("{}/range-total", server.url), &stop).unwrap();
+        verify_remote_seekable(&config, &format!("{}/range-star", server.url), &stop).unwrap();
+        for bad in ["/no-range", "/range-missing-header", "/range-bad-header"] {
+            let err = verify_remote_seekable(&config, &format!("{}{bad}", server.url), &stop)
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<crate::error::DomainError>()
+                    .unwrap()
+                    .code,
+                crate::error::ErrorCode::RemoteSeekUnsupported,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

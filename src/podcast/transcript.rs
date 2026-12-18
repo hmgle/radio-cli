@@ -308,10 +308,10 @@ pub(crate) fn load_detailed(
     stop: &Arc<AtomicBool>,
 ) -> Result<Option<crate::transcript::TranscriptInput>> {
     check(stop)?;
-    if let Ok(Some(loaded)) = cached_detailed(config, episode) {
+    if let Some(loaded) = cached_detailed(config, episode)? {
         return Ok(Some(loaded));
     }
-    if let Ok(Some(loaded)) = super::progressive::load_partial_detailed(config, episode) {
+    if let Some(loaded) = super::progressive::load_partial_detailed(config, episode)? {
         return Ok(Some(loaded));
     }
     let mut last_error = None;
@@ -628,5 +628,27 @@ mod tests {
         ] {
             assert!(parse(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn load_detailed_surfaces_corrupt_complete_and_partial_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let episode = Episode {
+            id: "corrupt-ep".into(),
+            url: "https://example.test/audio.mp3".into(),
+            ..Default::default()
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let full = path(&config, &episode);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, b"{broken-full").unwrap();
+        assert!(load_detailed(&config, &episode, &stop).is_err());
+        fs::remove_file(&full).unwrap();
+
+        let partial = full.with_extension("partial.json");
+        fs::write(&partial, b"{broken-partial").unwrap();
+        assert!(load_detailed(&config, &episode, &stop).is_err());
     }
 }
