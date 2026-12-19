@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.15.0 — 2026-12-19
+
+- Add non-intrusive concurrent recording and per-recording locking: standalone
+  `record`, `recordings info/recover/remove/transcript`, and `podcast transcript`
+  no longer acquire `media.lock` and can run alongside an open TUI. Active
+  recordings, local recording playback, and recording transcription coordinate
+  via `RecordingLock` so concurrent removal reports `recording_in_use` while
+  unrelated recordings remain accessible. Support wall-clock `--until`
+  deadlines, insert-only recording creation, and `recording_id` propagation in
+  results and error payloads.
+- Add bounded read-only transcript queries and decoupled offline ASR: query
+  podcast and recording transcripts with pagination and coverage metadata,
+  validate remote HTTP `206` / `Content-Range` responses before ranged ASR,
+  surface corrupt caches explicitly, and isolate speech inference and audio
+  access with `InferenceLock`, `EpisodeAudioLock`, nonblocking `.partial.lock`,
+  and overwrite-safe concurrent import policies.
+- Fix queued stop commands being overtaken by earlier queued starts (#97):
+  replace dual-channel polling with a condvar-backed command queue that
+  invalidates and evicts older playback/recording starts on `Stop` and
+  `RecordStop` while preserving newly submitted starts and unrelated order.
+- Fix delayed mpv volume observations corrupting absolute volume requests (#98):
+  send absolute `set_property volume` commands, separate requested volume from
+  asynchronous backend observations, avoid mutating state/preferences on failed
+  IPC writes, and apply volume changes requested during player startup.
+- Monitor free disk space while recording (#101): check the actual destination
+  filesystem every 2 seconds against `recording_min_free_mb` plus bounded
+  headroom, enforce at least the runtime stop threshold during preflight, stop
+  FFmpeg gracefully on low space or repeated check failures, persist
+  `recovery_pending` before writing the sidecar while preserving the original
+  stop reason, and align English and Chinese messages and guides.
+- Update `serde_json` from 1.0.154 to 1.0.157 (`RUSTSEC-2026-0649`,
+  `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`) and `serde`, `serde_core`, and
+  `serde_derive` from yanked 1.0.229 to 1.0.230.
+
+### Compatibility
+
+- The database schema remains v11 and source builds require Rust 1.89 or newer.
+- New recording metadata fields (`requested_duration_ms`, `requested_until`)
+  and `recording_min_free_mb` runtime enforcement remain compatible with
+  existing v11 databases and configurations.
+
 ## 0.14.1 — 2026-12-06
 
 - Accelerate large-catalog queries and TUI rendering: add idempotent SQLite
