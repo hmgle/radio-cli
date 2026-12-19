@@ -1,7 +1,12 @@
 use std::{
+    collections::VecDeque,
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixListener,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -24,17 +29,71 @@ fn main() {
     let path = exe.with_extension("commands");
     let mut log = OpenOptions::new().create(true).append(true).open(path).unwrap();
     let listener = UnixListener::bind(socket).unwrap();
-    let (mut stream, _) = listener.accept().unwrap();
+    let (stream, _) = listener.accept().unwrap();
     let input = BufReader::new(stream.try_clone().unwrap());
+    let writer = Arc::new(Mutex::new(stream));
     let mut volume = args.iter().find_map(|s| s.strip_prefix("--volume=")).unwrap_or("80").parse::<i32>().unwrap();
     let _ = fs::write(exe.with_extension("volume"), volume.to_string());
     let delay_at = fs::read_to_string(exe.with_extension("volume-delay-at"))
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok());
+    let defer_events = exe.with_extension("volume-defer-events").exists();
+    let deferred = Arc::new(Mutex::new(VecDeque::<String>::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher = if defer_events {
+        let exe_w = exe.clone();
+        let writer_w = writer.clone();
+        let deferred_w = deferred.clone();
+        let done_w = done.clone();
+        Some(thread::spawn(move || {
+            let flush_one = exe_w.with_extension("volume-flush-one");
+            let flush_all = exe_w.with_extension("volume-flush-all");
+            let external = exe_w.with_extension("volume-external");
+            while !done_w.load(Ordering::Relaxed) {
+                if flush_one.exists() {
+                    let _ = fs::remove_file(&flush_one);
+                    if let Some(ev) = deferred_w.lock().unwrap().pop_front() {
+                        let mut out = writer_w.lock().unwrap();
+                        let _ = writeln!(out, "{ev}");
+                        let _ = out.flush();
+                    }
+                    let _ = fs::write(exe_w.with_extension("volume-flushed-one"), "1");
+                }
+                if flush_all.exists() {
+                    let _ = fs::remove_file(&flush_all);
+                    let events: Vec<_> = deferred_w.lock().unwrap().drain(..).collect();
+                    let mut out = writer_w.lock().unwrap();
+                    for ev in events {
+                        let _ = writeln!(out, "{ev}");
+                    }
+                    let _ = out.flush();
+                    let _ = fs::write(exe_w.with_extension("volume-flushed-all"), "1");
+                }
+                if let Ok(text) = fs::read_to_string(&external) {
+                    let _ = fs::remove_file(&external);
+                    if let Ok(val) = text.trim().parse::<i32>() {
+                        let _ = fs::write(exe_w.with_extension("volume"), val.to_string());
+                        let mut out = writer_w.lock().unwrap();
+                        let _ = writeln!(out, "{{\"event\":\"property-change\",\"name\":\"volume\",\"data\":{val}}}");
+                        let _ = out.flush();
+                        let _ = fs::write(exe_w.with_extension("volume-external-sent"), "1");
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }))
+    } else {
+        None
+    };
     let mut volume_cmds = 0usize;
     let episode=args.iter().any(|s|s=="--pause=yes");
     let mut episode_eof=false;
     let mut paused = episode;
+    let send = |text: &str| -> std::io::Result<()> {
+        let mut out = writer.lock().unwrap();
+        writeln!(out, "{text}")?;
+        out.flush()
+    };
     for line in input.lines() {
         let Ok(line) = line else { break; };
         writeln!(log,"{line}").unwrap(); log.flush().unwrap();
@@ -56,22 +115,24 @@ fn main() {
             }
         }
         if episode {
-            if let Some(id)=id {let _=writeln!(stream,"{{\"request_id\":{id},\"error\":\"success\"}}");}
+            if let Some(id)=id {let _=send(&format!("{{\"request_id\":{id},\"error\":\"success\"}}"));}
             if line.contains("\"loadfile\"") {
                 episode_eof=line.contains("/episode-eof");
                 let seekable=!line.contains("/noseek");
-                let _=writeln!(stream,"{{\"event\":\"file-loaded\"}}\n{{\"event\":\"property-change\",\"name\":\"seekable\",\"data\":{seekable}}}");
+                let _=send(&format!("{{\"event\":\"file-loaded\"}}\n{{\"event\":\"property-change\",\"name\":\"seekable\",\"data\":{seekable}}}"));
                 continue;
             }
             if line.contains("\"set_property\",\"pause\",false") {
-                let _=writeln!(stream,"{{\"event\":\"playback-restart\"}}");
-                if episode_eof {let _=writeln!(stream,"{{\"event\":\"end-file\",\"reason\":\"eof\"}}");}
+                let _=send("{\"event\":\"playback-restart\"}");
+                if episode_eof {let _=send("{\"event\":\"end-file\",\"reason\":\"eof\"}");}
                 continue;
             }
         }
-        let event = if line.contains("\"loadfile\"") {
+        let event = if defer_events && line.contains("\"observe_property\",3,\"volume\"") {
+            format!("{{\"event\":\"property-change\",\"name\":\"volume\",\"data\":{volume}}}")
+        } else if line.contains("\"loadfile\"") {
             if args.iter().any(|s| s == "--audio-device=test/fail") {
-                writeln!(stream, "{{\"event\":\"end-file\",\"reason\":\"error\",\"file_error\":\"audio output initialization failed\"}}").unwrap();
+                let _ = send("{\"event\":\"end-file\",\"reason\":\"error\",\"file_error\":\"audio output initialization failed\"}");
                 break;
             }
             else if line.contains("/fail") { "{\"event\":\"end-file\",\"reason\":\"error\"}".to_owned() }
@@ -84,7 +145,18 @@ fn main() {
             volume = value.split(']').next().unwrap().parse::<i32>().unwrap();
             let _ = fs::write(exe.with_extension("volume"), volume.to_string());
             let change = format!("{{\"event\":\"property-change\",\"name\":\"volume\",\"data\":{volume}}}");
-            if let Some(id) = id {
+            if defer_events {
+                deferred.lock().unwrap().push_back(change);
+                if let Some(id) = id {
+                    if !episode {
+                        format!("{{\"request_id\":{id},\"error\":\"success\"}}")
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            } else if let Some(id) = id {
                 if !episode {
                     format!("{{\"request_id\":{id},\"error\":\"success\"}}\n{change}")
                 } else {
@@ -98,8 +170,11 @@ fn main() {
             let _ = fs::write(exe.with_extension("volume"), volume.to_string());
             format!("{{\"event\":\"property-change\",\"name\":\"volume\",\"data\":{volume}}}")
         } else { continue; };
-        if writeln!(stream,"{event}").is_err() { break; }
-        let _ = stream.flush();
+        if send(&event).is_err() { break; }
+    }
+    done.store(true, Ordering::Relaxed);
+    if let Some(handle) = watcher {
+        let _ = handle.join();
     }
     let _ = fs::remove_file(socket);
 }

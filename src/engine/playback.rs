@@ -62,6 +62,35 @@ impl EpisodeSeek {
     }
 }
 
+/// Bounded settle window after the latest volume `set_property` reply arrives.
+/// Protects against delayed intermediate `property-change` events that arrive
+/// after a reply (for example `80 -> 50 -> 80` where both replies arrive before
+/// the `50` observation) while still converging when mpv coalesces away a
+/// net-zero or no-op property change so later external changes are adopted.
+const VOLUME_SETTLE_WINDOW: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VolumeSync {
+    /// No local request is pending; external mpv observations are authoritative.
+    Settled,
+    /// At least one `set_property volume` command has not yet received its reply.
+    /// `burst` counts commands sent in the current unsettled burst;
+    /// `confirmed_during_single` is only set when `burst == 1` and an
+    /// observation matching `requested` arrived after this request was sent.
+    Pending {
+        latest_request: u64,
+        burst: usize,
+        confirmed_during_single: bool,
+    },
+    /// The latest reply arrived. Ignore conflicting delayed observations until
+    /// either the target observation arrives (only for single-request bursts)
+    /// or `deadline` expires (covering coalesced events and multi-request bursts).
+    Settling {
+        deadline: Instant,
+        single_request: bool,
+    },
+}
+
 /// Separates user-requested volume from asynchronous backend observations so
 /// delayed `property-change` events from older requests cannot pull the
 /// authoritative target backward.
@@ -69,8 +98,7 @@ impl EpisodeSeek {
 pub(super) struct VolumeState {
     requested: u8,
     observed: Option<u8>,
-    pending_request: Option<u64>,
-    awaiting_observation: bool,
+    sync: VolumeSync,
 }
 
 impl VolumeState {
@@ -78,8 +106,7 @@ impl VolumeState {
         Self {
             requested: initial.min(100),
             observed: None,
-            pending_request: None,
-            awaiting_observation: false,
+            sync: VolumeSync::Settled,
         }
     }
 
@@ -96,59 +123,105 @@ impl VolumeState {
         self.requested
     }
 
-    pub(super) fn sent(&mut self, request_id: u64) {
-        self.pending_request = Some(request_id);
-        self.awaiting_observation = true;
+    pub(super) fn sent(&mut self, request_id: u64, now: Instant) {
+        let burst = match self.sync {
+            VolumeSync::Settled => 1,
+            VolumeSync::Pending { burst, .. } => burst.saturating_add(1),
+            VolumeSync::Settling { deadline, .. } if now < deadline => 2,
+            VolumeSync::Settling { .. } => 1,
+        };
+        self.sync = VolumeSync::Pending {
+            latest_request: request_id,
+            burst,
+            confirmed_during_single: false,
+        };
     }
 
     pub(super) fn reset_player(&mut self) {
         self.observed = None;
-        self.pending_request = None;
-        self.awaiting_observation = false;
+        self.sync = VolumeSync::Settled;
     }
 
-    /// Reconcile a `set_property volume` reply. Only the latest pending
-    /// request settles the pending state; a rejected request falls back to
-    /// the last observed backend volume if known.
-    pub(super) fn on_reply(&mut self, request_id: u64, ok: bool) -> Option<u8> {
-        if self.pending_request != Some(request_id) {
+    /// Reconcile a `set_property volume` reply. Never treats a historical
+    /// pre-request observation as confirmation of a newer burst; only a single
+    /// request confirmed by an observation received after it was sent settles
+    /// immediately. Multi-request bursts and unconfirmed/coalesced requests
+    /// enter a bounded `Settling` window.
+    pub(super) fn on_reply(&mut self, request_id: u64, ok: bool, now: Instant) -> Option<u8> {
+        let VolumeSync::Pending {
+            latest_request,
+            burst,
+            confirmed_during_single,
+        } = self.sync
+        else {
+            return None;
+        };
+        if latest_request != request_id {
             return None;
         }
-        self.pending_request = None;
         if !ok {
-            self.awaiting_observation = false;
+            self.sync = VolumeSync::Settled;
             if let Some(observed) = self.observed {
                 self.requested = observed;
                 return Some(observed);
             }
             return None;
         }
-        if self.observed == Some(self.requested) {
-            self.awaiting_observation = false;
+        if burst == 1 && confirmed_during_single {
+            self.sync = VolumeSync::Settled;
+        } else {
+            self.sync = VolumeSync::Settling {
+                deadline: now + VOLUME_SETTLE_WINDOW,
+                single_request: burst == 1,
+            };
         }
         None
     }
 
     /// Reconcile an observed `volume` property change from mpv. Observations
-    /// arriving while a request is in flight or awaiting confirmation never
-    /// overwrite `requested`; once settled, external changes are adopted.
-    pub(super) fn on_observed(&mut self, volume: u8) -> Option<u8> {
+    /// arriving while requests are pending or settling never overwrite
+    /// `requested`; once settled, external changes are adopted.
+    pub(super) fn on_observed(&mut self, volume: u8, now: Instant) -> Option<u8> {
         let volume = volume.min(100);
         self.observed = Some(volume);
-        if self.pending_request.is_some() {
-            return None;
-        }
-        if self.awaiting_observation {
-            if volume == self.requested {
-                self.awaiting_observation = false;
+        match &mut self.sync {
+            VolumeSync::Pending {
+                burst,
+                confirmed_during_single,
+                ..
+            } => {
+                if *burst == 1 && volume == self.requested {
+                    *confirmed_during_single = true;
+                }
+                None
             }
-            return None;
-        }
-        if volume != self.requested {
-            self.requested = volume;
-            Some(volume)
-        } else {
-            None
+            VolumeSync::Settling {
+                deadline,
+                single_request,
+            } => {
+                if now >= *deadline {
+                    self.sync = VolumeSync::Settled;
+                    if volume != self.requested {
+                        self.requested = volume;
+                        Some(volume)
+                    } else {
+                        None
+                    }
+                } else {
+                    if *single_request && volume == self.requested {
+                        self.sync = VolumeSync::Settled;
+                    }
+                    None
+                }
+            }
+            VolumeSync::Settled => {
+                if volume != self.requested {
+                    self.requested = volume;
+                    Some(volume)
+                } else {
+                    None
+                }
+            }
         }
     }
 }
@@ -933,7 +1006,9 @@ impl PlaybackController {
                                         )?;
                                     }
                                 }
-                                if let Some(reconciled) = self.volume.on_reply(id, ok) {
+                                if let Some(reconciled) =
+                                    self.volume.on_reply(id, ok, Instant::now())
+                                {
                                     session.status.volume = reconciled;
                                     session.config.settings.volume = reconciled;
                                     session
@@ -1018,7 +1093,9 @@ impl PlaybackController {
                             }
                             Event::Muted(muted) => session.status.muted = muted,
                             Event::Volume(volume) => {
-                                if let Some(reconciled) = self.volume.on_observed(volume) {
+                                if let Some(reconciled) =
+                                    self.volume.on_observed(volume, Instant::now())
+                                {
                                     session.status.volume = reconciled;
                                     session.config.settings.volume = reconciled;
                                     session
@@ -1129,7 +1206,7 @@ impl PlaybackController {
         if let Some(player) = &mut self.player {
             let id = player.set_volume(value)?;
             self.volume.request_absolute(value);
-            self.volume.sent(id);
+            self.volume.sent(id, Instant::now());
         } else {
             self.volume.request_absolute(value);
         }
@@ -1252,7 +1329,7 @@ impl PlaybackController {
                         let target = self.volume.requested();
                         if target != initial_volume {
                             let id = player.set_volume(target)?;
-                            self.volume.sent(id);
+                            self.volume.sent(id, Instant::now());
                         }
                         self.player = Some(player);
                         self.started = Instant::now();
@@ -1376,63 +1453,88 @@ mod volume_tests {
 
     #[test]
     fn volume_state_reconciles_delayed_observations_replies_and_external_updates() {
+        let t0 = Instant::now();
+        let after_settle = t0 + VOLUME_SETTLE_WINDOW + Duration::from_millis(1);
+
         // Delayed observation during in-flight requests (exact #98 sequence).
         let mut state = VolumeState::new(80);
         assert_eq!(state.request_absolute(50), 50);
-        state.sent(1);
+        state.sent(1, t0);
         assert_eq!(state.request_absolute(70), 70);
-        state.sent(2);
+        state.sent(2, t0);
         // Reply and observation for request 1 arrive while request 2 is still in flight.
-        assert_eq!(state.on_reply(1, true), None);
-        assert_eq!(state.on_observed(50), None);
+        assert_eq!(state.on_reply(1, true, t0), None);
+        assert_eq!(state.on_observed(50, t0), None);
         assert_eq!(state.requested(), 70);
         // Request 90 while 70 is still pending.
         assert_eq!(state.request_absolute(90), 90);
-        state.sent(3);
+        state.sent(3, t0);
         // Reply and observation for request 2 arrive late.
-        assert_eq!(state.on_reply(2, true), None);
-        assert_eq!(state.on_observed(70), None);
+        assert_eq!(state.on_reply(2, true, t0), None);
+        assert_eq!(state.on_observed(70, t0), None);
         assert_eq!(state.requested(), 90);
         // Reply for request 3 arrives BEFORE its property-change observation.
-        assert_eq!(state.on_reply(3, true), None);
+        assert_eq!(state.on_reply(3, true, t0), None);
         // Another stale observation before 90 still cannot pull requested back.
-        assert_eq!(state.on_observed(70), None);
+        assert_eq!(state.on_observed(70, t0), None);
         assert_eq!(state.requested(), 90);
-        // Target observation arrives and settles.
-        assert_eq!(state.on_observed(90), None);
+        // Target observation arrives; after settle window, external mixer change is adopted.
+        assert_eq!(state.on_observed(90, t0), None);
         assert_eq!(state.requested(), 90);
-        // Once settled, an external mixer change is adopted.
-        assert_eq!(state.on_observed(65), Some(65));
+        assert_eq!(state.on_observed(65, after_settle), Some(65));
         assert_eq!(state.requested(), 65);
 
-        // Observation arriving BEFORE reply also settles cleanly.
+        // Single request: observation arriving BEFORE reply settles immediately.
         assert_eq!(state.request_absolute(40), 40);
-        state.sent(4);
-        assert_eq!(state.on_observed(40), None);
-        assert_eq!(state.on_reply(4, true), None);
-        assert_eq!(state.on_observed(42), Some(42));
+        state.sent(4, after_settle);
+        assert_eq!(state.on_observed(40, after_settle), None);
+        assert_eq!(state.on_reply(4, true, after_settle), None);
+        assert_eq!(state.on_observed(42, after_settle), Some(42));
         assert_eq!(state.requested(), 42);
 
-        // Returning to a prior value while intermediate requests are still pending.
-        assert_eq!(state.request_absolute(90), 90);
-        state.sent(5);
+        // Historical observed value (80) must NOT confirm a subsequent 50 -> 80
+        // burst when both replies arrive before the delayed 50 observation.
+        let mut state = VolumeState::new(80);
+        assert_eq!(state.on_observed(80, t0), None);
         assert_eq!(state.request_absolute(50), 50);
-        state.sent(6);
+        state.sent(10, t0);
+        assert_eq!(state.request_absolute(80), 80);
+        state.sent(11, t0);
+        assert_eq!(state.on_reply(10, true, t0), None);
+        assert_eq!(state.on_reply(11, true, t0), None);
+        // Delayed 50 arriving after both replies must be ignored, not revert UI/target to 50.
+        assert_eq!(state.on_observed(50, t0 + Duration::from_millis(5)), None);
+        assert_eq!(state.requested(), 80);
+        assert_eq!(state.next_relative(5), 85);
+        // Even if mpv coalesced away the trailing 80 observation, after the settle
+        // window expires a genuine external volume change is adopted.
+        assert_eq!(state.on_observed(62, after_settle), Some(62));
+        assert_eq!(state.requested(), 62);
+
+        // Multi-step duplicate-target burst (90 -> 50 -> 90) where all replies
+        // arrive first, followed by [90, 50, 90]: the first 90 must NOT open the
+        // door for the trailing 50 to overwrite requested.
+        let t1 = after_settle + Duration::from_secs(1);
+        let t1_after = t1 + VOLUME_SETTLE_WINDOW + Duration::from_millis(1);
         assert_eq!(state.request_absolute(90), 90);
-        state.sent(7);
-        assert_eq!(state.on_reply(5, true), None);
-        assert_eq!(state.on_observed(90), None);
-        assert_eq!(state.on_reply(6, true), None);
-        assert_eq!(state.on_observed(50), None);
+        state.sent(12, t1);
+        assert_eq!(state.request_absolute(50), 50);
+        state.sent(13, t1);
+        assert_eq!(state.request_absolute(90), 90);
+        state.sent(14, t1);
+        assert_eq!(state.on_reply(12, true, t1), None);
+        assert_eq!(state.on_reply(13, true, t1), None);
+        assert_eq!(state.on_reply(14, true, t1), None);
+        assert_eq!(state.on_observed(90, t1 + Duration::from_millis(1)), None);
+        assert_eq!(state.on_observed(50, t1 + Duration::from_millis(2)), None);
         assert_eq!(state.requested(), 90);
-        assert_eq!(state.on_reply(7, true), None);
-        assert_eq!(state.on_observed(90), None);
-        assert_eq!(state.on_observed(88), Some(88));
+        assert_eq!(state.on_observed(90, t1 + Duration::from_millis(3)), None);
+        assert_eq!(state.on_observed(88, t1_after), Some(88));
 
         // Rejected set_property reconciles back to last observed value.
         assert_eq!(state.request_absolute(20), 20);
-        state.sent(8);
-        assert_eq!(state.on_reply(8, false), Some(88));
+        state.sent(15, t1_after);
+        assert_eq!(state.on_reply(15, false, t1_after), Some(88));
         assert_eq!(state.requested(), 88);
     }
 

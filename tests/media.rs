@@ -1774,6 +1774,125 @@ fn rapid_relative_volume_adjustments_clamp_within_zero_to_hundred() {
 }
 
 #[test]
+fn returning_to_initial_volume_ignores_late_intermediate_observation_and_converges() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = support::config(dir.path());
+    let fake = support::fake_mpv(dir.path());
+    fs::write(fake.with_extension("volume-defer-events"), "1").unwrap();
+    config.settings.mpv = fake.to_string_lossy().into();
+    config.settings.volume = 80;
+
+    let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+    let row = sample("https://example.com/live");
+    engine.store().upsert(&row).unwrap();
+    engine.play(&row.stationuuid).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !engine.status().playing() {
+        assert!(Instant::now() < deadline);
+        engine.tick().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Consume initial observed volume (80) from observe_property.
+    for _ in 0..5 {
+        engine.tick().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Request 50 then 80; fake-mpv sends both success replies immediately while
+    // deferring both property-change observations.
+    engine.set_volume(50).unwrap();
+    engine.set_volume(80).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !fs::read_to_string(fake.with_extension("commands"))
+        .unwrap_or_default()
+        .contains("[\"set_property\",\"volume\",80]")
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..5 {
+        engine.tick().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Deliver ONLY the delayed intermediate observation (50) after both replies.
+    fs::write(fake.with_extension("volume-flush-one"), "1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !fake.with_extension("volume-flushed-one").exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..5 {
+        engine.tick().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    // UI and persisted preference must stay at 80, not revert to 50.
+    assert_eq!(engine.status().volume, 80);
+    assert_eq!(
+        engine.store().meta("pref_volume").unwrap().as_deref(),
+        Some("80")
+    );
+
+    // Relative +5 must advance to 85 (not 55).
+    engine.volume(5).unwrap();
+    assert_eq!(engine.status().volume, 85);
+    fs::write(fake.with_extension("volume-flush-all"), "1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !fake.with_extension("volume-flushed-all").exists()
+        || fs::read_to_string(fake.with_extension("volume"))
+            .ok()
+            .as_deref()
+            != Some("85")
+    {
+        assert!(Instant::now() < deadline);
+        engine.tick().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..5 {
+        engine.tick().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(engine.status().volume, 85);
+    assert_eq!(
+        engine.store().meta("pref_volume").unwrap().as_deref(),
+        Some("85")
+    );
+
+    // Repeat 85 -> 50 -> 85 with ZERO property-change events delivered (simulating
+    // mpv coalescing away a net-zero change), then confirm that after the settle
+    // window an external volume change is still adopted.
+    engine.set_volume(50).unwrap();
+    engine.set_volume(85).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fs::read_to_string(fake.with_extension("volume"))
+        .ok()
+        .as_deref()
+        != Some("85")
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..5 {
+        engine.tick().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Wait past the 250ms settle window without flushing deferred events.
+    thread::sleep(Duration::from_millis(300));
+    fs::write(fake.with_extension("volume-external"), "62").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while engine.status().volume != 62 {
+        assert!(Instant::now() < deadline);
+        engine.tick().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        engine.store().meta("pref_volume").unwrap().as_deref(),
+        Some("62")
+    );
+    engine.shutdown().unwrap();
+}
+
+#[test]
 fn recording_skips_a_source_without_an_audio_track() {
     let video = Command::new("ffmpeg")
         .args([
