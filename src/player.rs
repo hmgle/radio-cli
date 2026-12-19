@@ -527,6 +527,9 @@ impl Player {
     pub fn volume(&mut self, delta: i32) -> Result<()> {
         self.command(json!(["add", "volume", delta]))
     }
+    pub fn set_volume(&mut self, value: u8) -> Result<u64> {
+        self.request(json!(["set_property", "volume", value.min(100)]))
+    }
 
     pub fn poll(&mut self) -> Result<Vec<Event>> {
         let mut out = vec![];

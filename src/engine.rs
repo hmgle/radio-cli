@@ -290,6 +290,7 @@ impl Engine {
             volume: config.settings.volume,
             ..Default::default()
         };
+        let initial_volume = config.settings.volume;
         Ok(Self {
             podcast_runtime: Default::default(),
             session: Session {
@@ -309,7 +310,7 @@ impl Engine {
                 library_task: None,
                 playback_failed: false,
             },
-            playback: PlaybackController::default(),
+            playback: PlaybackController::new(initial_volume),
             recording: RecordingController::default(),
         })
     }
@@ -749,6 +750,10 @@ impl Engine {
 
     pub fn volume(&mut self, delta: i32) -> Result<()> {
         self.playback.volume(&mut self.session, delta)
+    }
+
+    pub fn set_volume(&mut self, value: u8) -> Result<()> {
+        self.playback.set_volume(&mut self.session, value)
     }
 
     pub fn stop_playback(&mut self) -> Result<()> {

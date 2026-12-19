@@ -62,7 +62,99 @@ impl EpisodeSeek {
     }
 }
 
+/// Separates user-requested volume from asynchronous backend observations so
+/// delayed `property-change` events from older requests cannot pull the
+/// authoritative target backward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct VolumeState {
+    requested: u8,
+    observed: Option<u8>,
+    pending_request: Option<u64>,
+    awaiting_observation: bool,
+}
+
+impl VolumeState {
+    pub(super) fn new(initial: u8) -> Self {
+        Self {
+            requested: initial.min(100),
+            observed: None,
+            pending_request: None,
+            awaiting_observation: false,
+        }
+    }
+
+    pub(super) fn requested(self) -> u8 {
+        self.requested
+    }
+
+    pub(super) fn next_relative(self, delta: i32) -> u8 {
+        (i32::from(self.requested) + delta).clamp(0, 100) as u8
+    }
+
+    pub(super) fn request_absolute(&mut self, value: u8) -> u8 {
+        self.requested = value.min(100);
+        self.requested
+    }
+
+    pub(super) fn sent(&mut self, request_id: u64) {
+        self.pending_request = Some(request_id);
+        self.awaiting_observation = true;
+    }
+
+    pub(super) fn reset_player(&mut self) {
+        self.observed = None;
+        self.pending_request = None;
+        self.awaiting_observation = false;
+    }
+
+    /// Reconcile a `set_property volume` reply. Only the latest pending
+    /// request settles the pending state; a rejected request falls back to
+    /// the last observed backend volume if known.
+    pub(super) fn on_reply(&mut self, request_id: u64, ok: bool) -> Option<u8> {
+        if self.pending_request != Some(request_id) {
+            return None;
+        }
+        self.pending_request = None;
+        if !ok {
+            self.awaiting_observation = false;
+            if let Some(observed) = self.observed {
+                self.requested = observed;
+                return Some(observed);
+            }
+            return None;
+        }
+        if self.observed == Some(self.requested) {
+            self.awaiting_observation = false;
+        }
+        None
+    }
+
+    /// Reconcile an observed `volume` property change from mpv. Observations
+    /// arriving while a request is in flight or awaiting confirmation never
+    /// overwrite `requested`; once settled, external changes are adopted.
+    pub(super) fn on_observed(&mut self, volume: u8) -> Option<u8> {
+        let volume = volume.min(100);
+        self.observed = Some(volume);
+        if self.pending_request.is_some() {
+            return None;
+        }
+        if self.awaiting_observation {
+            if volume == self.requested {
+                self.awaiting_observation = false;
+            }
+            return None;
+        }
+        if volume != self.requested {
+            self.requested = volume;
+            Some(volume)
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) struct PlaybackController {
+    pub(super) volume: VolumeState,
     pub(super) resolving_url: Option<Background<ResolvedUrl>>,
     pub(super) direct_episode: Option<(Arc<Playlist>, usize)>,
     pub(super) sleep: SleepTimer,
@@ -101,10 +193,11 @@ pub(super) struct PlaybackController {
 
 type ResolvedUrl = (String, Option<Playlist>);
 
-impl Default for PlaybackController {
-    fn default() -> Self {
+impl PlaybackController {
+    pub(super) fn new(initial_volume: u8) -> Self {
         let now = Instant::now();
         Self {
+            volume: VolumeState::new(initial_volume),
             resolving_url: None,
             direct_episode: None,
             sleep: SleepTimer::Off,
@@ -141,9 +234,7 @@ impl Default for PlaybackController {
             failure: None,
         }
     }
-}
 
-impl PlaybackController {
     pub(super) fn target(&self) -> PlaybackTarget<'_> {
         PlaybackTarget {
             generation: self.generation,
@@ -530,7 +621,9 @@ impl PlaybackController {
         );
         session.artwork.cancel();
         let artwork_done = session.artwork.completion();
-        session.config.settings.volume = session.status.volume;
+        self.volume.reset_player();
+        let requested_volume = self.volume.requested();
+        session.config.settings.volume = requested_volume;
         let stationuuid = session
             .status
             .station
@@ -543,7 +636,7 @@ impl PlaybackController {
             let url = self.url.clone();
             self.player_start = Some((
                 self.generation,
-                session.status.volume,
+                requested_volume,
                 Background::start("radio-player-start", move |cancel| {
                     super::artwork::wait_for_handoff(
                         artwork_done.as_deref(),
@@ -840,6 +933,12 @@ impl PlaybackController {
                                         )?;
                                     }
                                 }
+                                if let Some(reconciled) = self.volume.on_reply(id, ok) {
+                                    session.status.volume = reconciled;
+                                    session.config.settings.volume = reconciled;
+                                    session
+                                        .save_preference("pref_volume", &reconciled.to_string())?;
+                                }
                             }
                             Event::Loaded
                             | Event::Position(_)
@@ -919,9 +1018,11 @@ impl PlaybackController {
                             }
                             Event::Muted(muted) => session.status.muted = muted,
                             Event::Volume(volume) => {
-                                if volume != session.status.volume {
-                                    session.status.volume = volume;
-                                    session.save_preference("pref_volume", &volume.to_string())?;
+                                if let Some(reconciled) = self.volume.on_observed(volume) {
+                                    session.status.volume = reconciled;
+                                    session.config.settings.volume = reconciled;
+                                    session
+                                        .save_preference("pref_volume", &reconciled.to_string())?;
                                 }
                             }
                             Event::End(reason) if reason == "redirect" => {}
@@ -1023,15 +1124,24 @@ impl PlaybackController {
             .toggle_pause()
     }
 
-    pub(super) fn volume(&mut self, session: &mut Session, delta: i32) -> Result<()> {
-        let value = (i32::from(session.status.volume) + delta).clamp(0, 100) as u8;
+    pub(super) fn set_volume(&mut self, session: &mut Session, value: u8) -> Result<()> {
+        let value = value.min(100);
         if let Some(player) = &mut self.player {
-            player.volume(i32::from(value) - i32::from(session.status.volume))?;
+            let id = player.set_volume(value)?;
+            self.volume.request_absolute(value);
+            self.volume.sent(id);
+        } else {
+            self.volume.request_absolute(value);
         }
         session.status.volume = value;
         session.config.settings.volume = value;
         session.save_preference("pref_volume", &value.to_string())?;
         Ok(())
+    }
+
+    pub(super) fn volume(&mut self, session: &mut Session, delta: i32) -> Result<()> {
+        let value = self.volume.next_relative(delta);
+        self.set_volume(session, value)
     }
 
     fn retire_player(&mut self, session: &mut Session) {
@@ -1041,6 +1151,7 @@ impl PlaybackController {
         session.status.sleep_remaining = None;
         self.loaded = false;
         self.seek = EpisodeSeek::Idle;
+        self.volume.reset_player();
         self.local_recording_id = None;
         self.local_recording_lock = None;
         session.status.seekable = false;
@@ -1138,9 +1249,10 @@ impl PlaybackController {
                 match result {
                     Ok(mut player) => {
                         // Controls accepted while IPC was starting still apply.
-                        let delta = i32::from(session.status.volume) - i32::from(initial_volume);
-                        if delta != 0 {
-                            player.volume(delta)?;
+                        let target = self.volume.requested();
+                        if target != initial_volume {
+                            let id = player.set_volume(target)?;
+                            self.volume.sent(id);
                         }
                         self.player = Some(player);
                         self.started = Instant::now();
@@ -1255,5 +1367,146 @@ mod seek_tests {
         seek.sent(13);
         assert_eq!(seek.reply(13, true), Some(false));
         assert_eq!(seek, EpisodeSeek::Idle);
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+
+    #[test]
+    fn volume_state_reconciles_delayed_observations_replies_and_external_updates() {
+        // Delayed observation during in-flight requests (exact #98 sequence).
+        let mut state = VolumeState::new(80);
+        assert_eq!(state.request_absolute(50), 50);
+        state.sent(1);
+        assert_eq!(state.request_absolute(70), 70);
+        state.sent(2);
+        // Reply and observation for request 1 arrive while request 2 is still in flight.
+        assert_eq!(state.on_reply(1, true), None);
+        assert_eq!(state.on_observed(50), None);
+        assert_eq!(state.requested(), 70);
+        // Request 90 while 70 is still pending.
+        assert_eq!(state.request_absolute(90), 90);
+        state.sent(3);
+        // Reply and observation for request 2 arrive late.
+        assert_eq!(state.on_reply(2, true), None);
+        assert_eq!(state.on_observed(70), None);
+        assert_eq!(state.requested(), 90);
+        // Reply for request 3 arrives BEFORE its property-change observation.
+        assert_eq!(state.on_reply(3, true), None);
+        // Another stale observation before 90 still cannot pull requested back.
+        assert_eq!(state.on_observed(70), None);
+        assert_eq!(state.requested(), 90);
+        // Target observation arrives and settles.
+        assert_eq!(state.on_observed(90), None);
+        assert_eq!(state.requested(), 90);
+        // Once settled, an external mixer change is adopted.
+        assert_eq!(state.on_observed(65), Some(65));
+        assert_eq!(state.requested(), 65);
+
+        // Observation arriving BEFORE reply also settles cleanly.
+        assert_eq!(state.request_absolute(40), 40);
+        state.sent(4);
+        assert_eq!(state.on_observed(40), None);
+        assert_eq!(state.on_reply(4, true), None);
+        assert_eq!(state.on_observed(42), Some(42));
+        assert_eq!(state.requested(), 42);
+
+        // Returning to a prior value while intermediate requests are still pending.
+        assert_eq!(state.request_absolute(90), 90);
+        state.sent(5);
+        assert_eq!(state.request_absolute(50), 50);
+        state.sent(6);
+        assert_eq!(state.request_absolute(90), 90);
+        state.sent(7);
+        assert_eq!(state.on_reply(5, true), None);
+        assert_eq!(state.on_observed(90), None);
+        assert_eq!(state.on_reply(6, true), None);
+        assert_eq!(state.on_observed(50), None);
+        assert_eq!(state.requested(), 90);
+        assert_eq!(state.on_reply(7, true), None);
+        assert_eq!(state.on_observed(90), None);
+        assert_eq!(state.on_observed(88), Some(88));
+
+        // Rejected set_property reconciles back to last observed value.
+        assert_eq!(state.request_absolute(20), 20);
+        state.sent(8);
+        assert_eq!(state.on_reply(8, false), Some(88));
+        assert_eq!(state.requested(), 88);
+    }
+
+    #[test]
+    fn volume_changes_during_background_player_startup_apply() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.volume = 80;
+        let fake = crate::test_support::fake_mpv(dir.path());
+        let mpv_started = dir.path().join("mpv-started");
+        let mpv_release = dir.path().join("mpv-release");
+        let slow_mpv = dir.path().join("slow-mpv");
+        std::fs::write(
+            &slow_mpv,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\nexec '{}' \"$@\"\n",
+                mpv_started.display(),
+                mpv_release.display(),
+                fake.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_mpv, std::fs::Permissions::from_mode(0o700)).unwrap();
+        config.settings.mpv = slow_mpv.to_string_lossy().into();
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        let station = Station {
+            stationuuid: uuid::Uuid::new_v4().to_string(),
+            name: "Startup Volume Station".into(),
+            url: "https://example.com/live".into(),
+            custom: true,
+            active: true,
+            ..Default::default()
+        };
+        engine.store().upsert(&station).unwrap();
+        engine.play(&station.stationuuid).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !mpv_started.exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Apply both absolute and relative volume changes while mpv is still starting.
+        engine.set_volume(50).unwrap();
+        engine.volume(15).unwrap();
+        assert_eq!(engine.status().volume, 65);
+        std::fs::write(&mpv_release, b"go").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !engine.status().playing()
+            || std::fs::read_to_string(fake.with_extension("volume"))
+                .ok()
+                .as_deref()
+                != Some("65")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "expected volume 65, status={} backend={:?}",
+                engine.status().volume,
+                std::fs::read_to_string(fake.with_extension("volume"))
+            );
+            engine.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        engine.shutdown().unwrap();
+        assert_eq!(engine.status().volume, 65);
+        assert_eq!(
+            engine.store().meta("pref_volume").unwrap().as_deref(),
+            Some("65")
+        );
+        let log = std::fs::read_to_string(fake.with_extension("commands")).unwrap();
+        assert!(log.contains("[\"set_property\",\"volume\",65]"));
     }
 }

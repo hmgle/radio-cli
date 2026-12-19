@@ -818,9 +818,7 @@ pub(super) fn execute(
         Command::Stop => {
             engine.stop()?;
         }
-        Command::Volume(value) => {
-            engine.volume(i32::from(value) - i32::from(engine.status().volume))?
-        }
+        Command::Volume(value) => engine.set_volume(value)?,
         Command::RecordToggle => engine.toggle_recording()?,
         Command::RecordStop => engine.stop_recording(None)?,
         Command::Record {

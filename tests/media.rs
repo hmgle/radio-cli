@@ -1612,20 +1612,165 @@ fn repeated_adjustments_reach_the_player_ipc() {
     while Instant::now() < deadline {
         engine.tick().unwrap();
         let log = fs::read_to_string(fake.with_extension("commands")).unwrap();
-        if log.matches("[\"add\",\"volume\",5]").count() == 3 {
+        if log.contains("[\"set_property\",\"volume\",95]") {
             break;
         }
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(engine.status().volume, 95);
     engine.shutdown().unwrap();
+    let log = fs::read_to_string(fake.with_extension("commands")).unwrap();
+    assert!(log.contains("[\"set_property\",\"volume\",85]"));
+    assert!(log.contains("[\"set_property\",\"volume\",90]"));
+    assert!(log.contains("[\"set_property\",\"volume\",95]"));
+}
+
+#[test]
+fn delayed_volume_observations_do_not_corrupt_absolute_or_relative_requests() {
+    for final_relative in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = support::config(dir.path());
+        let fake = support::fake_mpv(dir.path());
+        // Deterministically pause fake-mpv before processing the 2nd volume command.
+        fs::write(fake.with_extension("volume-delay-at"), "2").unwrap();
+        config.settings.mpv = fake.to_string_lossy().into();
+        config.settings.volume = 80;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        let row = sample("https://example.com/live");
+        engine.store().upsert(&row).unwrap();
+        engine.play(&row.stationuuid).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !engine.status().playing() {
+            assert!(Instant::now() < deadline);
+            engine.tick().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Send targets 50 and 70; fake-mpv processes 50 immediately and blocks on 70.
+        engine.set_volume(50).unwrap();
+        engine.set_volume(70).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !fake.with_extension("volume-blocked").exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Drain the observation for 50 while 70 is still blocked in flight.
+        for _ in 0..10 {
+            engine.tick().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(engine.status().volume, 70);
+        assert_eq!(
+            engine.store().meta("pref_volume").unwrap().as_deref(),
+            Some("70")
+        );
+
+        // Request final target 90 (either absolute 90 or relative +20 from desired 70).
+        if final_relative {
+            engine.volume(20).unwrap();
+        } else {
+            engine.set_volume(90).unwrap();
+        }
+        assert_eq!(engine.status().volume, 90);
+
+        // Release the blocked 2nd command and drain all backend observations.
+        fs::write(fake.with_extension("volume-release"), "1").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fs::read_to_string(fake.with_extension("volume"))
+            .ok()
+            .as_deref()
+            != Some("90")
+        {
+            assert!(Instant::now() < deadline);
+            engine.tick().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..10 {
+            engine.tick().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(engine.status().volume, 90);
+        assert_eq!(
+            fs::read_to_string(fake.with_extension("volume")).unwrap(),
+            "90"
+        );
+        assert_eq!(
+            engine.store().meta("pref_volume").unwrap().as_deref(),
+            Some("90")
+        );
+        let log = fs::read_to_string(fake.with_extension("commands")).unwrap();
+        assert!(log.contains("[\"set_property\",\"volume\",50]"));
+        assert!(log.contains("[\"set_property\",\"volume\",70]"));
+        assert!(log.contains("[\"set_property\",\"volume\",90]"));
+        assert!(!log.contains("\"add\",\"volume\""));
+        engine.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn rapid_relative_volume_adjustments_clamp_within_zero_to_hundred() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = support::config(dir.path());
+    let fake = support::fake_mpv(dir.path());
+    config.settings.mpv = fake.to_string_lossy().into();
+    config.settings.volume = 92;
+
+    let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+    let row = sample("https://example.com/live");
+    engine.store().upsert(&row).unwrap();
+    engine.play(&row.stationuuid).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !engine.status().playing() {
+        assert!(Instant::now() < deadline);
+        engine.tick().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Upper bound: 92 -> 97 -> 100 -> 100 -> 95.
+    engine.volume(5).unwrap();
+    engine.volume(5).unwrap();
+    engine.volume(5).unwrap();
+    engine.volume(-5).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fs::read_to_string(fake.with_extension("volume"))
+        .ok()
+        .as_deref()
+        != Some("95")
+    {
+        assert!(Instant::now() < deadline);
+        engine.tick().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(engine.status().volume, 95);
+
+    // Lower bound: 8 -> 3 -> 0 -> 0 -> 5.
+    engine.set_volume(8).unwrap();
+    engine.volume(-5).unwrap();
+    engine.volume(-5).unwrap();
+    engine.volume(-5).unwrap();
+    engine.volume(5).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fs::read_to_string(fake.with_extension("volume"))
+        .ok()
+        .as_deref()
+        != Some("5")
+    {
+        assert!(Instant::now() < deadline);
+        engine.tick().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..10 {
+        engine.tick().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(engine.status().volume, 5);
     assert_eq!(
-        fs::read_to_string(fake.with_extension("commands"))
-            .unwrap()
-            .matches("[\"add\",\"volume\",5]")
-            .count(),
-        3
+        engine.store().meta("pref_volume").unwrap().as_deref(),
+        Some("5")
     );
+    engine.shutdown().unwrap();
 }
 
 #[test]
