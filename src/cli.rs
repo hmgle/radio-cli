@@ -784,22 +784,7 @@ fn run_inner(mut cli: Cli) -> Result<()> {
             if cli.json {
                 emit(&vec![record.clone()])?;
             } else {
-                let mut summary = crate::t!(
-                    "recording_result",
-                    "status" => &record.status,
-                    "path" => &record.path
-                );
-                if record.reconnects > 0 {
-                    summary.push_str(&format!(
-                        " · {}",
-                        crate::t!("recording_reconnected", "count" => record.reconnects)
-                    ));
-                }
-                if record.status != "complete"
-                    && let Some(err) = &record.error
-                {
-                    summary.push_str(&format!(" ({err})"));
-                }
+                let summary = recorder::format_recording_summary(&record);
                 println!("{}", crate::clean_text(&summary));
             }
             if record.status != "complete" {

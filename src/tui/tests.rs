@@ -3286,7 +3286,7 @@ fn slow_external_tasks_leave_controls_responsive_and_ignore_stale_results() {
     );
     assert!(requests.load(Ordering::Relaxed) >= 2);
     let log = std::fs::read_to_string(fake.with_extension("commands")).unwrap();
-    assert!(log.contains("[\"add\",\"volume\",-43]"));
+    assert!(log.contains("[\"set_property\",\"volume\",37]"));
     assert!(log.contains("[\"cycle\",\"pause\"]"));
 }
 

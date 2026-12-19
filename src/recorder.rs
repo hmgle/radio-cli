@@ -82,6 +82,128 @@ impl Drop for RecordingLock {
     }
 }
 
+const SPACE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// Seconds of audio write headroom covering one check interval (2s) plus
+/// bounded graceful FFmpeg shutdown (3s).
+const SPACE_HEADROOM_SECS: u64 = 5;
+/// Minimum extra headroom above `recording_min_free_mb` for buffered audio,
+/// container flush, and sidecar/database metadata writes.
+const SPACE_MIN_HEADROOM_BYTES: u64 = 256 * 1024;
+/// Conservative bitrate fallback (320 kbps) when neither ffprobe nor the
+/// station catalog reports a positive bitrate.
+const DEFAULT_FALLBACK_BITRATE_BPS: u64 = 320_000;
+/// Stop gracefully if runtime free-space queries fail consecutively rather
+/// than recording indefinitely without visibility.
+const MAX_CONSECUTIVE_SPACE_CHECK_FAILURES: u32 = 3;
+
+type SpaceProbe = Box<dyn FnMut(&Path) -> std::io::Result<u64> + Send>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SpaceStopReason {
+    LowSpace { available: u64, threshold: u64 },
+    CheckFailed(String),
+}
+
+impl SpaceStopReason {
+    fn message_in(&self, locale: crate::messages::Locale) -> String {
+        match self {
+            Self::LowSpace {
+                available,
+                threshold,
+            } => crate::messages::format_text(
+                crate::messages::text_in(locale, "recording_stopped_low_space"),
+                &[
+                    ("available", available.to_string()),
+                    ("threshold", threshold.to_string()),
+                ],
+            ),
+            Self::CheckFailed(error) => crate::messages::format_text(
+                crate::messages::text_in(locale, "recording_stopped_space_check_failed"),
+                &[("error", crate::clean_text(error))],
+            ),
+        }
+    }
+
+    fn message(&self) -> String {
+        self.message_in(crate::messages::locale())
+    }
+}
+
+struct SpaceMonitor {
+    dir: PathBuf,
+    threshold: u64,
+    interval: Duration,
+    next_check: Instant,
+    consecutive_failures: u32,
+    probe: SpaceProbe,
+}
+
+impl SpaceMonitor {
+    fn new(dir: PathBuf, threshold: u64, now: Instant) -> Self {
+        Self {
+            dir,
+            threshold,
+            interval: SPACE_CHECK_INTERVAL,
+            next_check: now + SPACE_CHECK_INTERVAL,
+            consecutive_failures: 0,
+            probe: Box::new(|path: &Path| fs2::available_space(path)),
+        }
+    }
+
+    fn poll(&mut self, now: Instant) -> Option<SpaceStopReason> {
+        if now < self.next_check {
+            return None;
+        }
+        self.next_check = now + self.interval;
+        match (self.probe)(&self.dir) {
+            Ok(available) => {
+                self.consecutive_failures = 0;
+                (available < self.threshold).then_some(SpaceStopReason::LowSpace {
+                    available,
+                    threshold: self.threshold,
+                })
+            }
+            Err(error) => {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                (self.consecutive_failures >= MAX_CONSECUTIVE_SPACE_CHECK_FAILURES)
+                    .then(|| SpaceStopReason::CheckFailed(error.to_string()))
+            }
+        }
+    }
+}
+
+pub(crate) fn format_recording_summary_in(
+    record: &Recording,
+    locale: crate::messages::Locale,
+) -> String {
+    let mut summary = crate::messages::format_text(
+        crate::messages::text_in(locale, "recording_result"),
+        &[
+            ("status", record.status.clone()),
+            ("path", record.path.clone()),
+        ],
+    );
+    if record.reconnects > 0 {
+        summary.push_str(&format!(
+            " · {}",
+            crate::messages::format_text(
+                crate::messages::text_in(locale, "recording_reconnected"),
+                &[("count", record.reconnects.to_string())],
+            )
+        ));
+    }
+    if record.status != "complete"
+        && let Some(err) = record.error.as_deref().filter(|err| !err.is_empty())
+    {
+        summary.push_str(&format!(" ({err})"));
+    }
+    summary
+}
+
+pub(crate) fn format_recording_summary(record: &Recording) -> String {
+    format_recording_summary_in(record, crate::messages::locale())
+}
+
 pub struct Recorder {
     pub space_estimated: bool,
     child: Child,
@@ -92,6 +214,8 @@ pub struct Recorder {
     target_duration: Option<Duration>,
     ended_without_stop: bool,
     timed_out: bool,
+    space_monitor: SpaceMonitor,
+    space_stop: Option<SpaceStopReason>,
     progress: Arc<AtomicU64>,
     duration_ms: u64,
     readers: Vec<thread::JoinHandle<()>>,
@@ -263,6 +387,13 @@ pub fn recover(store: &Store) -> Result<Vec<String>> {
     recover_in(store, None)
 }
 
+fn is_generic_recovery_error(error: Option<&str>) -> bool {
+    match error.map(str::trim) {
+        None | Some("") => true,
+        Some(text) => text.starts_with("上一个会话未正常结束") || text.starts_with("恢复失败:"),
+    }
+}
+
 pub fn recover_in(store: &Store, runtime_dir: Option<&Path>) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
     for mut r in store.unfinished_recordings()? {
@@ -283,6 +414,9 @@ pub fn recover_in(store: &Store, runtime_dir: Option<&Path>) -> Result<Vec<Strin
         } else {
             None
         };
+        let preserved_error = (!is_generic_recovery_error(r.error.as_deref()))
+            .then(|| r.error.clone())
+            .flatten();
         let result = (|| -> Result<()> {
             if r.status == "finalizing" {
                 return complete_finalization(store, &mut r);
@@ -297,14 +431,18 @@ pub fn recover_in(store: &Store, runtime_dir: Option<&Path>) -> Result<Vec<Strin
             }
             let retry = r.recovery_pending;
             if retry {
-                r.error = Some(
-                    if Path::new(&r.path).exists() {
-                        "上一个会话未正常结束；临时文件保留，元数据已恢复"
-                    } else {
-                        "上一个会话未正常结束；音频文件缺失，元数据已恢复"
+                let exists = Path::new(&r.path).exists();
+                r.error = match &preserved_error {
+                    Some(existing) if exists => Some(existing.clone()),
+                    Some(existing) if existing.contains("音频文件缺失") => {
+                        Some(existing.clone())
                     }
-                    .into(),
-                );
+                    Some(existing) => Some(format!("{existing}；音频文件缺失，元数据已恢复")),
+                    None if exists => {
+                        Some("上一个会话未正常结束；临时文件保留，元数据已恢复".into())
+                    }
+                    None => Some("上一个会话未正常结束；音频文件缺失，元数据已恢复".into()),
+                };
             }
             r.recovery_pending = false;
             sidecar(&r)?;
@@ -318,7 +456,14 @@ pub fn recover_in(store: &Store, runtime_dir: Option<&Path>) -> Result<Vec<Strin
                 "恢复失败: 录音 {} ({})：{error:#}；使用 recordings recover 重试",
                 r.id, r.path
             );
-            r.error = Some(message.clone());
+            // Keep an actionable original stop reason (e.g. low disk space) intact
+            // across repeated failed recovery attempts instead of overwriting or
+            // repeatedly appending recovery diagnostics.
+            if preserved_error.is_some() {
+                r.error = preserved_error;
+            } else {
+                r.error = Some(message.clone());
+            }
             r.recovery_pending = true;
             if let Err(db_error) = store.save_recording(&r) {
                 warnings.push(format!("{message}；数据库: {db_error:#}"));
@@ -330,6 +475,18 @@ pub fn recover_in(store: &Store, runtime_dir: Option<&Path>) -> Result<Vec<Strin
     Ok(warnings)
 }
 
+fn estimated_bitrate_bps(station_kbps: u32, info: &Value) -> Option<u64> {
+    let positive = |v: &Value| {
+        v.as_str()
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| v.as_u64())
+            .filter(|v| *v > 0)
+    };
+    positive(&info["streams"][0]["bit_rate"])
+        .or_else(|| positive(&info["format"]["bit_rate"]))
+        .or_else(|| (station_kbps > 0).then_some(u64::from(station_kbps) * 1000))
+}
+
 // An unbounded recording or unknown bitrate has no finite total estimate.
 // Preserve the reserve check and make that limitation visible to the caller.
 fn required_space(
@@ -338,15 +495,7 @@ fn required_space(
     info: &Value,
     duration: Option<Duration>,
 ) -> (u64, bool) {
-    let positive = |v: &Value| {
-        v.as_str()
-            .and_then(|v| v.parse::<u64>().ok())
-            .or_else(|| v.as_u64())
-            .filter(|v| *v > 0)
-    };
-    let bitrate = positive(&info["streams"][0]["bit_rate"])
-        .or_else(|| positive(&info["format"]["bit_rate"]))
-        .or_else(|| (station_kbps > 0).then_some(u64::from(station_kbps) * 1000));
+    let bitrate = estimated_bitrate_bps(station_kbps, info);
     let reserve = reserve_mb.saturating_mul(1024 * 1024);
     match (duration, bitrate) {
         (Some(duration), Some(bitrate)) => {
@@ -356,6 +505,38 @@ fn required_space(
         }
         (None, _) | (_, None) => (reserve, false),
     }
+}
+
+/// Runtime stop threshold: `recording_min_free_mb` plus bounded headroom for
+/// bytes written between periodic checks and during graceful FFmpeg shutdown.
+fn runtime_space_threshold(reserve_mb: u64, station_kbps: u32, info: &Value) -> u64 {
+    let reserve = reserve_mb.saturating_mul(1024 * 1024);
+    let bitrate = estimated_bitrate_bps(station_kbps, info).unwrap_or(DEFAULT_FALLBACK_BITRATE_BPS);
+    let write_window = u128::from(bitrate)
+        .saturating_mul(u128::from(SPACE_HEADROOM_SECS))
+        .div_ceil(8)
+        .min(u128::from(u64::MAX)) as u64;
+    let headroom = write_window.max(SPACE_MIN_HEADROOM_BYTES);
+    reserve.saturating_add(headroom)
+}
+
+/// Startup preflight requires at least the runtime stop threshold so an
+/// indefinite, unknown-bitrate, or very short recording never starts already
+/// below the runtime threshold and eats into `recording_min_free_mb` before the
+/// first periodic check fires.
+fn preflight_required_space(
+    reserve_mb: u64,
+    station_kbps: u32,
+    info: &Value,
+    duration: Option<Duration>,
+) -> (u64, u64, bool) {
+    let (estimated, space_estimated) = required_space(reserve_mb, station_kbps, info, duration);
+    let runtime_threshold = runtime_space_threshold(reserve_mb, station_kbps, info);
+    (
+        estimated.max(runtime_threshold),
+        runtime_threshold,
+        space_estimated,
+    )
 }
 
 #[cfg(test)]
@@ -432,6 +613,29 @@ impl Recorder {
         duration: Option<Duration>,
         info: Value,
     ) -> Result<Self> {
+        Self::start_with_metadata_and_space_probe(
+            config,
+            store,
+            metadata,
+            url,
+            dir,
+            duration,
+            info,
+            |path| fs2::available_space(path),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_metadata_and_space_probe(
+        config: &Config,
+        store: &Store,
+        metadata: RecordingMetadata<'_>,
+        url: &str,
+        dir: &Path,
+        duration: Option<Duration>,
+        info: Value,
+        mut preflight_space: impl FnMut(&Path) -> std::io::Result<u64>,
+    ) -> Result<Self> {
         let station = metadata.station;
         let track = metadata
             .track
@@ -470,7 +674,7 @@ impl Recorder {
             .to_owned();
         let (extension, muxer) = format_for_codec(&codec)?;
         let dir = std::path::absolute(dir)?;
-        let (required, space_estimated) = required_space(
+        let (required, runtime_threshold, space_estimated) = preflight_required_space(
             config.settings.recording_min_free_mb,
             station.bitrate,
             &info,
@@ -490,7 +694,7 @@ impl Recorder {
                 Err(error) => return Err(error.into()),
             }
         }
-        let available = fs2::available_space(ancestor)?;
+        let available = preflight_space(ancestor)?;
         if available < required {
             bail!(
                 DomainError::new(ErrorCode::InsufficientSpace)
@@ -627,18 +831,20 @@ impl Recorder {
             requested_duration_ms,
             requested_until,
         };
+        let now = Instant::now();
         let mut recorder = Self {
             space_estimated,
             child,
             record,
             partial,
-            deadline: ffmpeg_duration.map(|d| {
-                Instant::now() + d + Duration::from_secs(config.settings.playback_timeout_secs)
-            }),
+            deadline: ffmpeg_duration
+                .map(|d| now + d + Duration::from_secs(config.settings.playback_timeout_secs)),
             until: until_ts,
             target_duration: ffmpeg_duration,
             ended_without_stop: false,
             timed_out: false,
+            space_monitor: SpaceMonitor::new(dir, runtime_threshold, now),
+            space_stop: None,
             progress,
             duration_ms: 0,
             readers: vec![reader],
@@ -659,15 +865,36 @@ impl Recorder {
         Ok(recorder)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_space_monitor_for_test(
+        &mut self,
+        interval: Duration,
+        threshold: u64,
+        probe: impl FnMut(&Path) -> std::io::Result<u64> + Send + 'static,
+    ) {
+        self.space_monitor.interval = interval;
+        self.space_monitor.threshold = threshold;
+        self.space_monitor.next_check = Instant::now();
+        self.space_monitor.consecutive_failures = 0;
+        self.space_monitor.probe = Box::new(probe);
+    }
+
     pub fn poll(&mut self) -> Result<bool> {
         self.duration_ms = self.progress.load(Ordering::Relaxed);
         self.ended_without_stop = self.child.try_wait()?.is_some();
         let reached_until =
             !self.ended_without_stop && self.until.is_some_and(|u| jiff::Timestamp::now() >= u);
-        self.timed_out = !self.ended_without_stop
+        let now = Instant::now();
+        self.timed_out =
+            !self.ended_without_stop && !reached_until && self.deadline.is_some_and(|d| now >= d);
+        if !self.ended_without_stop
             && !reached_until
-            && self.deadline.is_some_and(|d| Instant::now() >= d);
-        Ok(self.ended_without_stop || reached_until || self.timed_out)
+            && !self.timed_out
+            && self.space_stop.is_none()
+        {
+            self.space_stop = self.space_monitor.poll(now);
+        }
+        Ok(self.ended_without_stop || reached_until || self.timed_out || self.space_stop.is_some())
     }
 
     pub fn elapsed_ms(&self) -> u64 {
@@ -736,13 +963,16 @@ impl Recorder {
                     .saturating_add(100)
                     < d.as_millis() as u64
             });
-        let reason = reason.or(if self.timed_out {
-            Some("录音未在时限内完成")
+        let auto_reason = if self.timed_out {
+            Some("录音未在时限内完成".to_owned())
+        } else if let Some(stop_reason) = &self.space_stop {
+            Some(stop_reason.message())
         } else if premature && status.success() {
-            Some("直播源提前结束")
+            Some("直播源提前结束".to_owned())
         } else {
             None
-        });
+        };
+        let reason = reason.map(str::to_owned).or(auto_reason);
         // FFmpeg exits 255 after finalizing on our SIGINT; a stop we asked for
         // is not a failure as long as the output verifies below.
         let graceful = status.success() || self.stop_requested;
@@ -790,7 +1020,7 @@ impl Recorder {
                 .record
                 .error
                 .as_deref()
-                .or(reason)
+                .or(reason.as_deref())
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("FFmpeg: {status}"));
             self.record.error = Some(if errors.trim().is_empty() {
@@ -800,8 +1030,23 @@ impl Recorder {
             });
         }
         if self.record.status != "complete" {
+            // Persist pending recovery intent BEFORE writing the sidecar so a
+            // crash or ENOSPC during sidecar write cannot lose the row from
+            // `recordings recover`. Clear the flag only after the sidecar lands.
+            self.record.recovery_pending = true;
             store.save_recording(&self.record)?;
-            sidecar(&self.record)?;
+            let mut clean = self.record.clone();
+            clean.recovery_pending = false;
+            if let Err(error) = sidecar(&clean) {
+                let context = match self.record.error.as_deref().filter(|s| !s.is_empty()) {
+                    Some(reason) => format!("{reason} ({error:#})"),
+                    None => format!("{error:#}"),
+                };
+                self.finished = true;
+                return Err(error).context(context);
+            }
+            self.record.recovery_pending = false;
+            store.save_recording(&self.record)?;
         }
         self.finished = true;
         Ok(self.record.clone())
@@ -1360,5 +1605,413 @@ mod tests {
             domain.params.get("recording_id").map(String::as_str),
             Some("rec-123")
         );
+    }
+
+    fn live_mp3_server() -> crate::test_support::Server {
+        use std::io::Write;
+        let chunk = crate::test_support::fixture("libmp3lame", "mp3");
+        crate::test_support::Server::new(move |_, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            for _ in 0..30 {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(150));
+            }
+        })
+    }
+
+    fn test_station(url: &str) -> Station {
+        Station {
+            stationuuid: uuid::Uuid::new_v4().to_string(),
+            name: "Space Monitor FM".into(),
+            url: url.into(),
+            bitrate: 128,
+            custom: true,
+            active: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn runtime_space_threshold_accounts_for_bitrate_and_minimum_headroom() {
+        let reserve = 16 * 1024 * 1024;
+        // 128 kbps over 5s = 80 KB < 256 KiB min headroom -> uses 256 KiB floor.
+        let low = serde_json::json!({"streams":[{"bit_rate":"128000"}]});
+        assert_eq!(
+            runtime_space_threshold(16, 0, &low),
+            reserve + SPACE_MIN_HEADROOM_BYTES
+        );
+        // Unknown bitrate falls back to 320 kbps (200 KB < 256 KiB -> uses 256 KiB floor).
+        assert_eq!(
+            runtime_space_threshold(16, 0, &Value::Null),
+            reserve + SPACE_MIN_HEADROOM_BYTES
+        );
+        // High bitrate (1,411,200 bps over 5s = 882,000 B > 256 KiB) scales above minimum headroom.
+        let high = serde_json::json!({"streams":[{"bit_rate":"1411200"}]});
+        assert_eq!(runtime_space_threshold(16, 0, &high), reserve + 882_000);
+        // Extreme values saturate cleanly.
+        let extreme = serde_json::json!({"streams":[{"bit_rate":u64::MAX.to_string()}]});
+        assert_eq!(runtime_space_threshold(u64::MAX, 0, &extreme), u64::MAX);
+    }
+
+    #[test]
+    fn preflight_enforces_at_least_the_runtime_threshold_for_indefinite_and_short_recordings() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+        let server = live_mp3_server();
+        let station = test_station(&server.url);
+        let info = serde_json::json!({"streams":[{"codec_name":"mp3","bit_rate":"128000"}]});
+        let reserve = config.settings.recording_min_free_mb * 1024 * 1024;
+        let runtime_threshold = runtime_space_threshold(
+            config.settings.recording_min_free_mb,
+            station.bitrate,
+            &info,
+        );
+        assert!(runtime_threshold > reserve);
+
+        // Both indefinite (duration: None) and short finite (1s) recordings require
+        // at least runtime_threshold, rejecting reserve + 1 byte before creating dirs.
+        for duration in [None, Some(Duration::from_secs(1))] {
+            let (preflight_req, threshold, _) = preflight_required_space(
+                config.settings.recording_min_free_mb,
+                station.bitrate,
+                &info,
+                duration,
+            );
+            assert_eq!(threshold, runtime_threshold);
+            assert_eq!(preflight_req, runtime_threshold);
+
+            let out_dir = dir.path().join(if duration.is_some() {
+                "short-rejected"
+            } else {
+                "indef-rejected"
+            });
+            let err = Recorder::start_with_metadata_and_space_probe(
+                &config,
+                &store,
+                RecordingMetadata {
+                    station: &station,
+                    track: None,
+                    id: None,
+                    requested_until: None,
+                },
+                &server.url,
+                &out_dir,
+                duration,
+                info.clone(),
+                |_| Ok(reserve + 1),
+            )
+            .err()
+            .expect("reserve + 1 byte must be rejected below runtime threshold");
+            let domain = err.downcast_ref::<DomainError>().unwrap();
+            assert_eq!(domain.code, ErrorCode::InsufficientSpace);
+            assert_eq!(
+                domain.params.get("required").map(String::as_str),
+                Some(runtime_threshold.to_string().as_str())
+            );
+            assert!(!out_dir.exists());
+            assert_eq!(store.recordings_count().unwrap(), 0);
+        }
+
+        // Longer finite recordings whose duration estimate exceeds runtime_threshold
+        // still require the larger duration estimate.
+        let (long_req, threshold, estimated) = preflight_required_space(
+            config.settings.recording_min_free_mb,
+            station.bitrate,
+            &info,
+            Some(Duration::from_secs(600)),
+        );
+        assert!(estimated);
+        assert!(long_req > threshold);
+        assert_eq!(
+            long_req,
+            required_space(
+                config.settings.recording_min_free_mb,
+                station.bitrate,
+                &info,
+                Some(Duration::from_secs(600)),
+            )
+            .0
+        );
+    }
+
+    #[test]
+    fn indefinite_recording_stops_gracefully_on_falling_free_space_in_custom_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+        let custom_dir = dir.path().join("custom-output");
+        let server = live_mp3_server();
+        let station = test_station(&server.url);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut recorder = Recorder::start(
+            &config,
+            &store,
+            &station,
+            &server.url,
+            &custom_dir,
+            None,
+            &stop,
+        )
+        .unwrap();
+        let expected_dir = fs::canonicalize(&custom_dir).unwrap();
+        let partial_path = PathBuf::from(&recorder.record.path);
+        let observed_paths = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let paths_ref = observed_paths.clone();
+        let threshold = 20 * 1024 * 1024;
+        let mut readings = std::collections::VecDeque::from([
+            Ok(50 * 1024 * 1024),
+            Ok(25 * 1024 * 1024),
+            Ok(12 * 1024 * 1024),
+        ]);
+        recorder.set_space_monitor_for_test(Duration::from_millis(20), threshold, move |path| {
+            paths_ref.lock().unwrap().push(path.to_path_buf());
+            if fs::metadata(&partial_path).map(|m| m.len()).unwrap_or(0) == 0 {
+                return Ok(50 * 1024 * 1024);
+            }
+            readings.pop_front().unwrap_or(Ok(12 * 1024 * 1024))
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if recorder.poll().unwrap() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "low-space monitor did not trigger"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let probed = observed_paths.lock().unwrap().clone();
+        assert!(probed.len() >= 3);
+        assert!(probed.iter().all(|path| path == &expected_dir));
+
+        let record = recorder.finish(&config, &store, None).unwrap();
+        assert_eq!(record.status, "interrupted");
+        assert!(!record.recovery_pending);
+        assert!(record.path.ends_with(".part"));
+        assert!(Path::new(&record.path).starts_with(&expected_dir));
+        assert!(record.size_bytes > 0);
+        assert!(Path::new(&format!("{}.json", record.path)).exists());
+
+        // Partial file remains decodable audio.
+        let verified = probe(&config, &record.path, &stop).unwrap();
+        assert_eq!(verified["streams"][0]["codec_name"].as_str(), Some("mp3"));
+
+        // Stop reason and EN/ZH summaries match consistently.
+        let reason_en = SpaceStopReason::LowSpace {
+            available: 12 * 1024 * 1024,
+            threshold,
+        }
+        .message_in(crate::messages::Locale::En);
+        let reason_zh = SpaceStopReason::LowSpace {
+            available: 12 * 1024 * 1024,
+            threshold,
+        }
+        .message_in(crate::messages::Locale::ZhCn);
+        assert!(reason_en.contains("low disk space"));
+        assert!(reason_zh.contains("磁盘空间不足"));
+
+        let mut en_record = record.clone();
+        en_record.error = Some(reason_en.clone());
+        let summary_en = format_recording_summary_in(&en_record, crate::messages::Locale::En);
+        assert!(summary_en.contains("Recording interrupted:"));
+        assert!(summary_en.contains(&reason_en));
+
+        let mut zh_record = record;
+        zh_record.error = Some(reason_zh.clone());
+        let summary_zh = format_recording_summary_in(&zh_record, crate::messages::Locale::ZhCn);
+        assert!(summary_zh.contains("录音 interrupted:"));
+        assert!(summary_zh.contains(&reason_zh));
+    }
+
+    #[test]
+    fn runtime_space_check_failures_tolerate_transient_errors_and_stop_when_persistent() {
+        // Transient failures recover and allow normal finalization to complete.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let config = crate::test_support::config(dir.path());
+            let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+            let server = live_mp3_server();
+            let station = test_station(&server.url);
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut recorder = Recorder::start(
+                &config,
+                &store,
+                &station,
+                &server.url,
+                &config.recording_dir,
+                Some(Duration::from_secs(1)),
+                &stop,
+            )
+            .unwrap();
+            let mut responses = std::collections::VecDeque::from([
+                Err(std::io::Error::other("transient statvfs failure 1")),
+                Err(std::io::Error::other("transient statvfs failure 2")),
+                Ok(100 * 1024 * 1024),
+            ]);
+            recorder.set_space_monitor_for_test(
+                Duration::from_millis(20),
+                16 * 1024 * 1024,
+                move |_| responses.pop_front().unwrap_or(Ok(100 * 1024 * 1024)),
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !recorder.poll().unwrap() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            let record = recorder.finish(&config, &store, None).unwrap();
+            assert_eq!(record.status, "complete");
+            assert!(record.error.is_none());
+            assert!(Path::new(&record.path).exists());
+            assert!(!record.path.ends_with(".part"));
+        }
+
+        // Persistent failures stop gracefully with a localized reason and preserve partial audio.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let config = crate::test_support::config(dir.path());
+            let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+            let server = live_mp3_server();
+            let station = test_station(&server.url);
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut recorder = Recorder::start(
+                &config,
+                &store,
+                &station,
+                &server.url,
+                &config.recording_dir,
+                None,
+                &stop,
+            )
+            .unwrap();
+            recorder.set_space_monitor_for_test(
+                Duration::from_millis(15),
+                16 * 1024 * 1024,
+                move |_| Err(std::io::Error::other("statvfs io error")),
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !recorder.poll().unwrap() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            let record = recorder.finish(&config, &store, None).unwrap();
+            assert_eq!(record.status, "interrupted");
+            assert!(record.path.ends_with(".part"));
+            assert!(Path::new(&record.path).exists());
+            assert!(
+                record
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("statvfs io error")
+            );
+            let en = SpaceStopReason::CheckFailed("statvfs io error".into())
+                .message_in(crate::messages::Locale::En);
+            let zh = SpaceStopReason::CheckFailed("statvfs io error".into())
+                .message_in(crate::messages::Locale::ZhCn);
+            assert!(en.contains("could not check free disk space"));
+            assert!(zh.contains("无法检查磁盘剩余空间"));
+        }
+    }
+
+    #[test]
+    fn low_space_finalization_failure_keeps_partial_audio_and_recovery_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+        let out_dir = dir.path().join("restricted-out");
+        let server = live_mp3_server();
+        let station = test_station(&server.url);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut recorder = Recorder::start(
+            &config,
+            &store,
+            &station,
+            &server.url,
+            &out_dir,
+            None,
+            &stop,
+        )
+        .unwrap();
+        let partial_path = PathBuf::from(&recorder.record.path);
+        let sidecar_path = PathBuf::from(format!("{}.json", partial_path.display()));
+        let partial_for_probe = partial_path.clone();
+        let recording_id = recorder.record.id.clone();
+        let threshold = 20 * 1024 * 1024;
+        recorder.set_space_monitor_for_test(Duration::from_millis(15), threshold, move |_| {
+            if fs::metadata(&partial_for_probe)
+                .map(|m| m.len())
+                .unwrap_or(0)
+                == 0
+            {
+                return Ok(50 * 1024 * 1024);
+            }
+            Ok(8 * 1024 * 1024)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !recorder.poll().unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Replace the sidecar file with a directory of the same name so atomic
+        // rename fails with EISDIR even when tests run as root.
+        fs::remove_file(&sidecar_path).unwrap();
+        fs::create_dir(&sidecar_path).unwrap();
+        let finish_err = recorder.finish(&config, &store, None).unwrap_err();
+        let err_text = format!("{finish_err:#}");
+        assert!(
+            err_text.contains(&threshold.to_string()),
+            "returned error must retain low-space reason: {err_text}"
+        );
+        assert!(partial_path.exists());
+
+        let saved = store.recording(&recording_id).unwrap();
+        assert_eq!(saved.status, "interrupted");
+        assert!(saved.recovery_pending);
+        let original_error = saved
+            .error
+            .clone()
+            .expect("low-space reason must be stored");
+        assert!(original_error.contains(&threshold.to_string()));
+
+        // Repeated failed recovery attempts keep recovery_pending=true and
+        // preserve the exact original stop reason without duplicating errors.
+        for _ in 0..2 {
+            assert_eq!(recover(&store).unwrap().len(), 1);
+            let still_pending = store.recording(&recording_id).unwrap();
+            assert!(still_pending.recovery_pending);
+            assert_eq!(
+                still_pending.error.as_deref(),
+                Some(original_error.as_str())
+            );
+        }
+
+        // Remove the blocking directory and recover: sidecar lands, pending clears,
+        // and the actionable low-space reason survives intact in both DB and sidecar.
+        fs::remove_dir(&sidecar_path).unwrap();
+        assert!(recover(&store).unwrap().is_empty());
+        let recovered = store.recording(&recording_id).unwrap();
+        assert_eq!(recovered.status, "interrupted");
+        assert!(!recovered.recovery_pending);
+        assert_eq!(recovered.error.as_deref(), Some(original_error.as_str()));
+        assert!(partial_path.exists());
+        assert!(sidecar_path.is_file());
+        let sidecar_record: Recording =
+            serde_json::from_slice(&fs::read(&sidecar_path).unwrap()).unwrap();
+        assert_eq!(
+            sidecar_record.error.as_deref(),
+            Some(original_error.as_str())
+        );
+        assert!(!sidecar_record.recovery_pending);
     }
 }
