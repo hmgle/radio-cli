@@ -138,10 +138,13 @@ downloads and catalog HTTP requests are outside the budget.
 
 Before recording, radio-cli checks the destination filesystem (including any
 custom `--output-dir`). It prefers the probed audio bitrate, then the container
-bitrate, then the catalog bitrate to estimate the required size. The configured
-`recording_min_free_mb` reserve is added to that estimate. If duration or
-bitrate is unknown, only the reserve can be checked at startup and the total
-size is reported as unknown.
+bitrate, then the catalog bitrate to estimate the required size, adds the
+configured `recording_min_free_mb` reserve, and enforces at least the runtime
+stop threshold (`recording_min_free_mb` plus the bounded check/finalization
+headroom). This covers the initial 2-second window before the first periodic
+check and prevents indefinite, unknown-bitrate, or very short recordings from
+starting already below the runtime threshold. If duration or bitrate is
+unknown, the total recording size is still reported as unknown.
 
 While FFmpeg is running, radio-cli continues to monitor free space on the actual
 recording destination filesystem every 2 seconds. `recording_min_free_mb` serves

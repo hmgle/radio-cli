@@ -499,6 +499,25 @@ fn runtime_space_threshold(reserve_mb: u64, station_kbps: u32, info: &Value) -> 
     reserve.saturating_add(headroom)
 }
 
+/// Startup preflight requires at least the runtime stop threshold so an
+/// indefinite, unknown-bitrate, or very short recording never starts already
+/// below the runtime threshold and eats into `recording_min_free_mb` before the
+/// first periodic check fires.
+fn preflight_required_space(
+    reserve_mb: u64,
+    station_kbps: u32,
+    info: &Value,
+    duration: Option<Duration>,
+) -> (u64, u64, bool) {
+    let (estimated, space_estimated) = required_space(reserve_mb, station_kbps, info, duration);
+    let runtime_threshold = runtime_space_threshold(reserve_mb, station_kbps, info);
+    (
+        estimated.max(runtime_threshold),
+        runtime_threshold,
+        space_estimated,
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use super::*;
@@ -573,6 +592,29 @@ impl Recorder {
         duration: Option<Duration>,
         info: Value,
     ) -> Result<Self> {
+        Self::start_with_metadata_and_space_probe(
+            config,
+            store,
+            metadata,
+            url,
+            dir,
+            duration,
+            info,
+            |path| fs2::available_space(path),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_metadata_and_space_probe(
+        config: &Config,
+        store: &Store,
+        metadata: RecordingMetadata<'_>,
+        url: &str,
+        dir: &Path,
+        duration: Option<Duration>,
+        info: Value,
+        mut preflight_space: impl FnMut(&Path) -> std::io::Result<u64>,
+    ) -> Result<Self> {
         let station = metadata.station;
         let track = metadata
             .track
@@ -611,7 +653,7 @@ impl Recorder {
             .to_owned();
         let (extension, muxer) = format_for_codec(&codec)?;
         let dir = std::path::absolute(dir)?;
-        let (required, space_estimated) = required_space(
+        let (required, runtime_threshold, space_estimated) = preflight_required_space(
             config.settings.recording_min_free_mb,
             station.bitrate,
             &info,
@@ -631,7 +673,7 @@ impl Recorder {
                 Err(error) => return Err(error.into()),
             }
         }
-        let available = fs2::available_space(ancestor)?;
+        let available = preflight_space(ancestor)?;
         if available < required {
             bail!(
                 DomainError::new(ErrorCode::InsufficientSpace)
@@ -768,11 +810,6 @@ impl Recorder {
             requested_duration_ms,
             requested_until,
         };
-        let runtime_threshold = runtime_space_threshold(
-            config.settings.recording_min_free_mb,
-            station.bitrate,
-            &info,
-        );
         let now = Instant::now();
         let mut recorder = Self {
             space_estimated,
@@ -1595,6 +1632,88 @@ mod tests {
         // Extreme values saturate cleanly.
         let extreme = serde_json::json!({"streams":[{"bit_rate":u64::MAX.to_string()}]});
         assert_eq!(runtime_space_threshold(u64::MAX, 0, &extreme), u64::MAX);
+    }
+
+    #[test]
+    fn preflight_enforces_at_least_the_runtime_threshold_for_indefinite_and_short_recordings() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+        let server = live_mp3_server();
+        let station = test_station(&server.url);
+        let info = serde_json::json!({"streams":[{"codec_name":"mp3","bit_rate":"128000"}]});
+        let reserve = config.settings.recording_min_free_mb * 1024 * 1024;
+        let runtime_threshold = runtime_space_threshold(
+            config.settings.recording_min_free_mb,
+            station.bitrate,
+            &info,
+        );
+        assert!(runtime_threshold > reserve);
+
+        // Both indefinite (duration: None) and short finite (1s) recordings require
+        // at least runtime_threshold, rejecting reserve + 1 byte before creating dirs.
+        for duration in [None, Some(Duration::from_secs(1))] {
+            let (preflight_req, threshold, _) = preflight_required_space(
+                config.settings.recording_min_free_mb,
+                station.bitrate,
+                &info,
+                duration,
+            );
+            assert_eq!(threshold, runtime_threshold);
+            assert_eq!(preflight_req, runtime_threshold);
+
+            let out_dir = dir.path().join(if duration.is_some() {
+                "short-rejected"
+            } else {
+                "indef-rejected"
+            });
+            let err = Recorder::start_with_metadata_and_space_probe(
+                &config,
+                &store,
+                RecordingMetadata {
+                    station: &station,
+                    track: None,
+                    id: None,
+                    requested_until: None,
+                },
+                &server.url,
+                &out_dir,
+                duration,
+                info.clone(),
+                |_| Ok(reserve + 1),
+            )
+            .err()
+            .expect("reserve + 1 byte must be rejected below runtime threshold");
+            let domain = err.downcast_ref::<DomainError>().unwrap();
+            assert_eq!(domain.code, ErrorCode::InsufficientSpace);
+            assert_eq!(
+                domain.params.get("required").map(String::as_str),
+                Some(runtime_threshold.to_string().as_str())
+            );
+            assert!(!out_dir.exists());
+            assert_eq!(store.recordings_count().unwrap(), 0);
+        }
+
+        // Longer finite recordings whose duration estimate exceeds runtime_threshold
+        // still require the larger duration estimate.
+        let (long_req, threshold, estimated) = preflight_required_space(
+            config.settings.recording_min_free_mb,
+            station.bitrate,
+            &info,
+            Some(Duration::from_secs(600)),
+        );
+        assert!(estimated);
+        assert!(long_req > threshold);
+        assert_eq!(
+            long_req,
+            required_space(
+                config.settings.recording_min_free_mb,
+                station.bitrate,
+                &info,
+                Some(Duration::from_secs(600)),
+            )
+            .0
+        );
     }
 
     #[test]
