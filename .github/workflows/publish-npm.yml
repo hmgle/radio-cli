@@ -3,6 +3,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (vX.Y.Z) to publish; defaults to selected tag ref
+        required: false
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -38,17 +43,27 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.cross && format('aarch64-apple-darwin,{0}', matrix.target) || matrix.target }}
       - name: Check that the release tag matches the crate version
         env:
-          TAG_NAME: ${{ github.ref_name }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          test "$GITHUB_REF_TYPE" = tag || {
-            echo "Publishing requires a version tag; select vX.Y.Z when running manually." >&2
-            exit 1
-          }
+          if [ -n "$INPUT_TAG" ]; then
+            git rev-parse --verify "refs/tags/$TAG_NAME" >/dev/null || {
+              echo "Tag $TAG_NAME does not exist." >&2
+              exit 1
+            }
+          else
+            test "$GITHUB_REF_TYPE" = tag || {
+              echo "Publishing requires a version tag; select vX.Y.Z when running manually." >&2
+              exit 1
+            }
+          fi
           version=$(cargo metadata --no-deps --locked --format-version 1 | jq -er '.packages[] | select(.name == "radio-cli") | .version')
           test "$TAG_NAME" = "v$version" || {
             echo "Release tag $TAG_NAME does not match crate version $version." >&2
@@ -83,17 +98,20 @@ jobs:
           npm pack "npm/dist/@hmgle/radio-cli-${{ matrix.platform }}" --pack-destination "$work" >/dev/null
           npm pack npm/dist/@hmgle/radio-cli --pack-destination "$work" >/dev/null
           prefix="$work/prefix"
-          # The platform tarball satisfies the wrapper's optional dependency at
-          # the exact version, so the install never reaches the registry.
-          npm install --prefix "$prefix" --no-audit --no-fund \
-            "$work/hmgle-radio-cli-${{ matrix.platform }}-$version.tgz"
-          npm install --prefix "$prefix" --no-audit --no-fund \
-            "$work/hmgle-radio-cli-$version.tgz"
           if [ "${{ matrix.cross }}" = "true" ]; then
+            npm install --prefix "$prefix" --no-audit --no-fund --force \
+              "$work/hmgle-radio-cli-${{ matrix.platform }}-$version.tgz" \
+              "$work/hmgle-radio-cli-$version.tgz"
             test -x "$prefix/node_modules/.bin/radio"
             test -x "$prefix/node_modules/@hmgle/radio-cli-${{ matrix.platform }}/bin/radio"
             echo "Skipping foreign-architecture execution check on cross-compile runner."
           else
+            # The platform tarball satisfies the wrapper's optional dependency at
+            # the exact version, so the install never reaches the registry.
+            npm install --prefix "$prefix" --no-audit --no-fund \
+              "$work/hmgle-radio-cli-${{ matrix.platform }}-$version.tgz"
+            npm install --prefix "$prefix" --no-audit --no-fund \
+              "$work/hmgle-radio-cli-$version.tgz"
             "$prefix/node_modules/.bin/radio" --version
             : >"$work/radio.toml"
             "$prefix/node_modules/.bin/radio" --data-dir "$work/data" --config "$work/radio.toml" doctor
@@ -113,6 +131,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
