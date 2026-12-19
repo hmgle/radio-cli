@@ -1990,4 +1990,254 @@ mod tests {
             assert!(execute(Command::Cancel, &mut engine, &mut filter, &mut job, &view).is_err());
         }
     }
+
+    #[test]
+    fn queued_stop_and_record_stop_leave_engine_stopped_and_allow_later_starts() {
+        use super::super::command;
+        use crate::engine::{PlaybackState, RecordingState};
+        use crate::test_support::{self, Server, response};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_support::config(dir.path());
+        config.settings.auto_sync_days = 0;
+        config.settings.mpv = test_support::fake_mpv(dir.path()).to_string_lossy().into();
+        let bytes = test_support::fixture("libmp3lame", "mp3");
+        let server = Server::new(move |_, s| response(s, 200, "audio/mpeg", &bytes));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut engine = Engine::new(config, stop.clone()).unwrap();
+        engine.enable_background_media().unwrap();
+        let station_a = Station {
+            stationuuid: uuid::Uuid::new_v4().to_string(),
+            name: "Station A".into(),
+            url: server.url.clone(),
+            custom: true,
+            active: true,
+            ..Default::default()
+        };
+        let station_b = Station {
+            stationuuid: uuid::Uuid::new_v4().to_string(),
+            name: "Station B".into(),
+            url: server.url.clone(),
+            custom: true,
+            active: true,
+            ..Default::default()
+        };
+        engine.store().upsert(&station_a).unwrap();
+        engine.store().upsert(&station_b).unwrap();
+        let view = Arc::new(Mutex::new(View::new(engine.status().clone())));
+        let mut filter = Filter::default();
+        let mut job = None;
+
+        // Play -> Stop leaves playback stopped.
+        let (sender, receiver) = command::channel(16);
+        sender
+            .send(Command::Play(station_a.stationuuid.clone()))
+            .unwrap();
+        sender.send(Command::Stop).unwrap();
+        for cmd in receiver.try_iter() {
+            execute(cmd, &mut engine, &mut filter, &mut job, &view).unwrap();
+        }
+        engine.tick().unwrap();
+        assert_eq!(engine.status().playback_state, PlaybackState::Idle);
+        assert!(!engine.playback_active());
+
+        // Play(A) -> Stop -> Play(B) starts Station B.
+        sender
+            .send(Command::Play(station_a.stationuuid.clone()))
+            .unwrap();
+        sender.send(Command::Stop).unwrap();
+        sender
+            .send(Command::Play(station_b.stationuuid.clone()))
+            .unwrap();
+        for cmd in receiver.try_iter() {
+            execute(cmd, &mut engine, &mut filter, &mut job, &view).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !engine.status().playing() {
+            assert!(Instant::now() < deadline);
+            engine.tick().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            engine.status().station.as_ref().unwrap().stationuuid,
+            station_b.stationuuid
+        );
+
+        // Record / RecordToggle -> RecordStop leaves recording idle.
+        sender
+            .send(Command::Record {
+                uuid: None,
+                duration: None,
+                dir: None,
+            })
+            .unwrap();
+        sender.send(Command::RecordToggle).unwrap();
+        sender.send(Command::RecordStop).unwrap();
+        for cmd in receiver.try_iter() {
+            execute(cmd, &mut engine, &mut filter, &mut job, &view).unwrap();
+        }
+        engine.tick().unwrap();
+        assert_eq!(engine.status().recording_state, RecordingState::Idle);
+        assert!(!engine.status().recording());
+
+        // Record submitted after RecordStop starts recording.
+        sender.send(Command::RecordStop).unwrap();
+        sender
+            .send(Command::Record {
+                uuid: None,
+                duration: None,
+                dir: None,
+            })
+            .unwrap();
+        for cmd in receiver.try_iter() {
+            execute(cmd, &mut engine, &mut filter, &mut job, &view).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.status().recording_state != RecordingState::Recording {
+            assert!(
+                Instant::now() < deadline,
+                "expected recording to start, got {:?}",
+                engine.status().recording_state
+            );
+            engine.tick().unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn pending_background_startups_cannot_revive_stopped_session() {
+        use crate::engine::{PlaybackState, RecordingState};
+        use crate::test_support::{self, Server, response};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_support::config(dir.path());
+        config.settings.auto_sync_days = 0;
+
+        let fake = test_support::fake_mpv(dir.path());
+        let mpv_started = dir.path().join("mpv-started");
+        let mpv_release = dir.path().join("mpv-release");
+        let slow_mpv = dir.path().join("slow-mpv");
+        std::fs::write(
+            &slow_mpv,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\nexec '{}' \"$@\"\n",
+                mpv_started.display(),
+                mpv_release.display(),
+                fake.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_mpv, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let probe_started = dir.path().join("probe-started");
+        let probe_release = dir.path().join("probe-release");
+        let slow_probe = dir.path().join("slow-ffprobe");
+        std::fs::write(
+            &slow_probe,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\nexec ffprobe \"$@\"\n",
+                probe_started.display(),
+                probe_release.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        config.settings.mpv = slow_mpv.to_string_lossy().into();
+        config.settings.ffprobe = slow_probe.to_string_lossy().into();
+        let bytes = test_support::fixture("libmp3lame", "mp3");
+        let server = Server::new(move |_, s| response(s, 200, "audio/mpeg", &bytes));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut engine = Engine::new(config, stop).unwrap();
+        engine.enable_background_media().unwrap();
+        let station = Station {
+            stationuuid: uuid::Uuid::new_v4().to_string(),
+            name: "Slow Start Station".into(),
+            url: server.url.clone(),
+            custom: true,
+            active: true,
+            ..Default::default()
+        };
+        engine.store().upsert(&station).unwrap();
+        let view = Arc::new(Mutex::new(View::new(engine.status().clone())));
+        let mut filter = Filter::default();
+        let mut job = None;
+
+        // Start playback in background, wait until slow-mpv is running, then stop before it finishes.
+        execute(
+            Command::Play(station.stationuuid.clone()),
+            &mut engine,
+            &mut filter,
+            &mut job,
+            &view,
+        )
+        .unwrap();
+        assert_eq!(engine.status().playback_state, PlaybackState::Connecting);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !mpv_started.exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        execute(Command::Stop, &mut engine, &mut filter, &mut job, &view).unwrap();
+        std::fs::write(&mpv_release, b"go").unwrap();
+        for _ in 0..20 {
+            engine.tick().unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.status().playback_state, PlaybackState::Idle);
+        assert!(!engine.playback_active());
+
+        // Now start playback (mpv_release exists so it starts immediately), then start a slow recording probe and stop it.
+        execute(
+            Command::Play(station.stationuuid),
+            &mut engine,
+            &mut filter,
+            &mut job,
+            &view,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !engine.status().playing() {
+            assert!(Instant::now() < deadline);
+            engine.tick().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        execute(
+            Command::Record {
+                uuid: None,
+                duration: None,
+                dir: None,
+            },
+            &mut engine,
+            &mut filter,
+            &mut job,
+            &view,
+        )
+        .unwrap();
+        assert_eq!(engine.status().recording_state, RecordingState::Probing);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !probe_started.exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        execute(
+            Command::RecordStop,
+            &mut engine,
+            &mut filter,
+            &mut job,
+            &view,
+        )
+        .unwrap();
+        std::fs::write(&probe_release, b"go").unwrap();
+        for _ in 0..20 {
+            engine.tick().unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.status().recording_state, RecordingState::Idle);
+        assert!(!engine.status().recording());
+        engine.shutdown().unwrap();
+    }
 }

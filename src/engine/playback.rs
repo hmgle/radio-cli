@@ -1049,6 +1049,7 @@ impl PlaybackController {
         if let Some((_, _, task)) = self.player_start.take() {
             // A completed task may already contain a Player. Drop it away
             // from controls so its child reaping cannot block cancellation.
+            task.cancel();
             let lock = session._lock.clone();
             if let Ok(cleanup) = Background::start("radio-player-cancel", move |_| {
                 let _lock = lock;

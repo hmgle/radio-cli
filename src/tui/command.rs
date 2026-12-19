@@ -7,17 +7,89 @@ use anyhow::{Result, bail};
 use clap::{CommandFactory, Parser};
 use std::{path::PathBuf, time::Duration};
 
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+    mpsc::{self, Receiver, Sender, SyncSender},
+};
 use std::time::Instant;
 
+struct QueuedCommand {
+    seq: u64,
+    command: Command,
+}
+
+#[derive(Default)]
+struct ChannelState {
+    next_seq: AtomicU64,
+    playback_stop_seq: AtomicU64,
+    recording_stop_seq: AtomicU64,
+}
+
+impl ChannelState {
+    fn wrap(&self, command: Command) -> QueuedCommand {
+        let seq = self.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        match &command {
+            Command::Stop => {
+                self.playback_stop_seq.fetch_max(seq, Ordering::Release);
+                self.recording_stop_seq.fetch_max(seq, Ordering::Release);
+            }
+            Command::RecordStop => {
+                self.recording_stop_seq.fetch_max(seq, Ordering::Release);
+            }
+            _ => {}
+        }
+        QueuedCommand { seq, command }
+    }
+
+    fn is_cancelled(&self, seq: u64, command: &Command) -> bool {
+        (starts_playback(command) && seq < self.playback_stop_seq.load(Ordering::Acquire))
+            || (starts_recording(command) && seq < self.recording_stop_seq.load(Ordering::Acquire))
+    }
+}
+
 pub(super) struct CommandSender {
-    normal: SyncSender<Command>,
-    control: Sender<Command>,
+    normal: SyncSender<QueuedCommand>,
+    control: Sender<QueuedCommand>,
+    state: Arc<ChannelState>,
 }
 pub(super) struct CommandReceiver {
-    normal: Receiver<Command>,
-    control: Receiver<Command>,
+    normal: Receiver<QueuedCommand>,
+    control: Receiver<QueuedCommand>,
+    state: Arc<ChannelState>,
 }
+
+fn podcast_starts_playback(action: &crate::podcast::Action) -> bool {
+    matches!(
+        action,
+        crate::podcast::Action::Play { .. }
+            | crate::podcast::Action::Resume
+            | crate::podcast::Action::Jump { .. }
+            | crate::podcast::Action::Queue {
+                action: crate::podcast::QueueAction::Start { .. }
+                    | crate::podcast::QueueAction::Play { .. }
+            }
+    )
+}
+
+fn starts_playback(command: &Command) -> bool {
+    match command {
+        Command::Play(_)
+        | Command::PlayRecording(_)
+        | Command::Random(_)
+        | Command::PlayOpenedEpisode(_)
+        | Command::ShowPodcastSubtitles(_) => true,
+        Command::Podcast(action)
+        | Command::CurrentPodcast(action)
+        | Command::PodcastRequest { action, .. } => podcast_starts_playback(action),
+        _ => false,
+    }
+}
+
+fn starts_recording(command: &Command) -> bool {
+    matches!(command, Command::Record { .. } | Command::RecordToggle)
+}
+
 fn priority(command: &Command) -> bool {
     matches!(
         command,
@@ -37,52 +109,81 @@ fn priority(command: &Command) -> bool {
 pub(super) fn channel(capacity: usize) -> (CommandSender, CommandReceiver) {
     let (normal, normal_rx) = mpsc::sync_channel(capacity);
     let (control, control_rx) = mpsc::channel();
+    let state = Arc::new(ChannelState::default());
     (
-        CommandSender { normal, control },
+        CommandSender {
+            normal,
+            control,
+            state: state.clone(),
+        },
         CommandReceiver {
             normal: normal_rx,
             control: control_rx,
+            state,
         },
     )
 }
 impl CommandSender {
     pub fn try_send(&self, command: Command) -> Result<(), String> {
-        if priority(&command) {
-            self.control.send(command).map_err(|e| e.to_string())
+        let is_priority = priority(&command);
+        let item = self.state.wrap(command);
+        if is_priority {
+            self.control.send(item).map_err(|e| e.to_string())
         } else {
-            self.normal.try_send(command).map_err(|e| e.to_string())
+            self.normal.try_send(item).map_err(|e| e.to_string())
         }
     }
     #[cfg(test)]
     pub fn send(&self, command: Command) -> Result<(), String> {
-        if priority(&command) {
-            self.control.send(command).map_err(|e| e.to_string())
+        let is_priority = priority(&command);
+        let item = self.state.wrap(command);
+        if is_priority {
+            self.control.send(item).map_err(|e| e.to_string())
         } else {
-            self.normal.send(command).map_err(|e| e.to_string())
+            self.normal.send(item).map_err(|e| e.to_string())
         }
     }
 }
 impl CommandReceiver {
     #[cfg(test)]
     pub fn try_recv(&self) -> Result<Command, mpsc::TryRecvError> {
-        self.control.try_recv().or_else(|_| self.normal.try_recv())
+        loop {
+            if let Ok(item) = self.control.try_recv() {
+                return Ok(item.command);
+            }
+            match self.normal.try_recv() {
+                Ok(item) if !self.state.is_cancelled(item.seq, &item.command) => {
+                    return Ok(item.command);
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return self.control.try_recv().map(|item| item.command);
+                }
+                Err(mpsc::TryRecvError::Empty) => return Err(mpsc::TryRecvError::Empty),
+            }
+        }
     }
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Command, mpsc::RecvTimeoutError> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Ok(command) = self.control.try_recv() {
-                return Ok(command);
+            if let Ok(item) = self.control.try_recv() {
+                return Ok(item.command);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             match self
                 .normal
                 .recv_timeout(remaining.min(Duration::from_millis(10)))
             {
-                Ok(command) => return Ok(command),
+                Ok(item) => {
+                    if !self.state.is_cancelled(item.seq, &item.command) {
+                        return Ok(item.command);
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return self
                         .control
                         .try_recv()
+                        .map(|item| item.command)
                         .map_err(|_| mpsc::RecvTimeoutError::Disconnected);
                 }
                 Err(_) if Instant::now() >= deadline => {
@@ -647,4 +748,141 @@ pub(super) fn completion_candidates(
     let mut unique = std::collections::HashSet::new();
     result.retain(|candidate| unique.insert(candidate.clone()));
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_invalidates_earlier_playback_and_recording_starts_but_allows_later_ones() {
+        let (sender, receiver) = channel(16);
+        sender.send(Command::Play("station-a".into())).unwrap();
+        sender.send(Command::PlayRecording("rec-1".into())).unwrap();
+        sender.send(Command::Random(Filter::default())).unwrap();
+        sender.send(Command::PlayOpenedEpisode(0)).unwrap();
+        sender
+            .send(Command::ShowPodcastSubtitles("ep-1".into()))
+            .unwrap();
+        sender
+            .send(Command::Podcast(crate::podcast::Action::Play {
+                id: "ep-1".into(),
+                from_start: false,
+                speed: None,
+            }))
+            .unwrap();
+        sender
+            .send(Command::Podcast(crate::podcast::Action::Resume))
+            .unwrap();
+        sender
+            .send(Command::Podcast(crate::podcast::Action::Jump {
+                id: "ep-1".into(),
+                time: "00:10".into(),
+            }))
+            .unwrap();
+        sender
+            .send(Command::Podcast(crate::podcast::Action::Queue {
+                action: crate::podcast::QueueAction::Start {
+                    id: "ep-1".into(),
+                    auto_next: false,
+                },
+            }))
+            .unwrap();
+        sender
+            .send(Command::Podcast(crate::podcast::Action::Queue {
+                action: crate::podcast::QueueAction::Play { auto_next: true },
+            }))
+            .unwrap();
+        sender
+            .send(Command::Record {
+                uuid: None,
+                duration: None,
+                dir: None,
+            })
+            .unwrap();
+        sender.send(Command::RecordToggle).unwrap();
+        sender.send(Command::Search(Filter::default(), 7)).unwrap();
+        sender.send(Command::Stop).unwrap();
+        sender.send(Command::Play("station-b".into())).unwrap();
+
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(50)),
+            Ok(Command::Stop)
+        ));
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(50)),
+            Ok(Command::Search(_, 7))
+        ));
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(50)),
+            Ok(Command::Play(ref id)) if id == "station-b"
+        ));
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn record_stop_invalidates_earlier_recording_starts_without_cancelling_playback() {
+        let (sender, receiver) = channel(16);
+        sender.send(Command::Play("station-a".into())).unwrap();
+        sender
+            .send(Command::Record {
+                uuid: None,
+                duration: None,
+                dir: None,
+            })
+            .unwrap();
+        sender.send(Command::RecordToggle).unwrap();
+        sender.send(Command::RecordStop).unwrap();
+        sender
+            .send(Command::Record {
+                uuid: Some("station-a".into()),
+                duration: None,
+                dir: None,
+            })
+            .unwrap();
+
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(50)),
+            Ok(Command::RecordStop)
+        ));
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(50)),
+            Ok(Command::Play(ref id)) if id == "station-a"
+        ));
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(50)),
+            Ok(Command::Record {
+                uuid: Some(ref id),
+                ..
+            }) if id == "station-a"
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn stop_remains_responsive_under_full_normal_backlog() {
+        let (sender, receiver) = channel(4);
+        for i in 0..4 {
+            sender
+                .try_send(Command::Play(format!("station-{i}")))
+                .unwrap();
+        }
+        assert!(sender.try_send(Command::Play("overflow".into())).is_err());
+        sender.try_send(Command::Stop).unwrap();
+
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(20)),
+            Ok(Command::Stop)
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
 }
