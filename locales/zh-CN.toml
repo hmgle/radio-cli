@@ -68,7 +68,7 @@ usage_error = "用法错误：{detail}"
 recording_started = "正在录音"
 recording_reconnected = "录音流已重连 {count} 次；音频可能有缺口"
 recording_gap_marker = "音频可能有缺口"
-recording_space_unestimated = "正在录音：时长或码率未知，仅检查最低可用空间，无法估算总大小"
+recording_space_unestimated = "正在录音：时长或码率未知，无法估算总大小；录制期间将按保留阈值监控剩余空间"
 recording_stopped_low_space = "因磁盘空间不足停止录音：可用 {available} 字节，停止阈值 {threshold} 字节"
 recording_stopped_space_check_failed = "无法检查磁盘剩余空间，已停止录音：{error}"
 

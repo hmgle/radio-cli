@@ -70,7 +70,7 @@ usage_error = "Usage error: {detail}"
 recording_started = "Recording"
 recording_reconnected = "Stream reconnected {count} time(s); audio may have gaps"
 recording_gap_marker = "audio may have gaps"
-recording_space_unestimated = "Recording: duration or bitrate unknown; only the free-space reserve was checked, total size cannot be estimated"
+recording_space_unestimated = "Recording: duration or bitrate unknown; total size cannot be estimated, free space is monitored against the reserve threshold"
 recording_stopped_low_space = "Stopped recording due to low disk space: {available} bytes available, reserve threshold {threshold} bytes"
 recording_stopped_space_check_failed = "Stopped recording: could not check free disk space ({error})"
 
