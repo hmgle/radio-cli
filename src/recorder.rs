@@ -387,6 +387,13 @@ pub fn recover(store: &Store) -> Result<Vec<String>> {
     recover_in(store, None)
 }
 
+fn is_generic_recovery_error(error: Option<&str>) -> bool {
+    match error.map(str::trim) {
+        None | Some("") => true,
+        Some(text) => text.starts_with("上一个会话未正常结束") || text.starts_with("恢复失败:"),
+    }
+}
+
 pub fn recover_in(store: &Store, runtime_dir: Option<&Path>) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
     for mut r in store.unfinished_recordings()? {
@@ -407,6 +414,9 @@ pub fn recover_in(store: &Store, runtime_dir: Option<&Path>) -> Result<Vec<Strin
         } else {
             None
         };
+        let preserved_error = (!is_generic_recovery_error(r.error.as_deref()))
+            .then(|| r.error.clone())
+            .flatten();
         let result = (|| -> Result<()> {
             if r.status == "finalizing" {
                 return complete_finalization(store, &mut r);
@@ -421,14 +431,18 @@ pub fn recover_in(store: &Store, runtime_dir: Option<&Path>) -> Result<Vec<Strin
             }
             let retry = r.recovery_pending;
             if retry {
-                r.error = Some(
-                    if Path::new(&r.path).exists() {
-                        "上一个会话未正常结束；临时文件保留，元数据已恢复"
-                    } else {
-                        "上一个会话未正常结束；音频文件缺失，元数据已恢复"
+                let exists = Path::new(&r.path).exists();
+                r.error = match &preserved_error {
+                    Some(existing) if exists => Some(existing.clone()),
+                    Some(existing) if existing.contains("音频文件缺失") => {
+                        Some(existing.clone())
                     }
-                    .into(),
-                );
+                    Some(existing) => Some(format!("{existing}；音频文件缺失，元数据已恢复")),
+                    None if exists => {
+                        Some("上一个会话未正常结束；临时文件保留，元数据已恢复".into())
+                    }
+                    None => Some("上一个会话未正常结束；音频文件缺失，元数据已恢复".into()),
+                };
             }
             r.recovery_pending = false;
             sidecar(&r)?;
@@ -442,7 +456,14 @@ pub fn recover_in(store: &Store, runtime_dir: Option<&Path>) -> Result<Vec<Strin
                 "恢复失败: 录音 {} ({})：{error:#}；使用 recordings recover 重试",
                 r.id, r.path
             );
-            r.error = Some(message.clone());
+            // Keep an actionable original stop reason (e.g. low disk space) intact
+            // across repeated failed recovery attempts instead of overwriting or
+            // repeatedly appending recovery diagnostics.
+            if preserved_error.is_some() {
+                r.error = preserved_error;
+            } else {
+                r.error = Some(message.clone());
+            }
             r.recovery_pending = true;
             if let Err(db_error) = store.save_recording(&r) {
                 warnings.push(format!("{message}；数据库: {db_error:#}"));
@@ -1009,20 +1030,23 @@ impl Recorder {
             });
         }
         if self.record.status != "complete" {
+            // Persist pending recovery intent BEFORE writing the sidecar so a
+            // crash or ENOSPC during sidecar write cannot lose the row from
+            // `recordings recover`. Clear the flag only after the sidecar lands.
+            self.record.recovery_pending = true;
             store.save_recording(&self.record)?;
-            if let Err(error) = sidecar(&self.record) {
-                // Keep partial audio and recovery metadata resumable if writing
-                // the sidecar fails (for example on ENOSPC during finalization).
-                self.record.recovery_pending = true;
-                let detail = format!("{error:#}");
-                self.record.error = Some(match self.record.error.take() {
-                    Some(existing) if !existing.is_empty() => format!("{existing}; {detail}"),
-                    _ => detail,
-                });
-                let _ = store.save_recording(&self.record);
+            let mut clean = self.record.clone();
+            clean.recovery_pending = false;
+            if let Err(error) = sidecar(&clean) {
+                let context = match self.record.error.as_deref().filter(|s| !s.is_empty()) {
+                    Some(reason) => format!("{reason} ({error:#})"),
+                    None => format!("{error:#}"),
+                };
                 self.finished = true;
-                return Err(error);
+                return Err(error).context(context);
             }
+            self.record.recovery_pending = false;
+            store.save_recording(&self.record)?;
         }
         self.finished = true;
         Ok(self.record.clone())
@@ -1901,8 +1925,6 @@ mod tests {
 
     #[test]
     fn low_space_finalization_failure_keeps_partial_audio_and_recovery_pending() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let config = crate::test_support::config(dir.path());
         let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
@@ -1922,45 +1944,74 @@ mod tests {
         )
         .unwrap();
         let partial_path = PathBuf::from(&recorder.record.path);
+        let sidecar_path = PathBuf::from(format!("{}.json", partial_path.display()));
         let partial_for_probe = partial_path.clone();
         let recording_id = recorder.record.id.clone();
-        recorder.set_space_monitor_for_test(
-            Duration::from_millis(15),
-            20 * 1024 * 1024,
-            move |_| {
-                if fs::metadata(&partial_for_probe)
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-                    == 0
-                {
-                    return Ok(50 * 1024 * 1024);
-                }
-                Ok(8 * 1024 * 1024)
-            },
-        );
+        let threshold = 20 * 1024 * 1024;
+        recorder.set_space_monitor_for_test(Duration::from_millis(15), threshold, move |_| {
+            if fs::metadata(&partial_for_probe)
+                .map(|m| m.len())
+                .unwrap_or(0)
+                == 0
+            {
+                return Ok(50 * 1024 * 1024);
+            }
+            Ok(8 * 1024 * 1024)
+        });
         let deadline = Instant::now() + Duration::from_secs(5);
         while !recorder.poll().unwrap() {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
         }
-        // Make destination directory read-only so sidecar write fails during finalization.
-        fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o500)).unwrap();
-        let finish_result = recorder.finish(&config, &store, None);
-        fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o700)).unwrap();
-
-        assert!(finish_result.is_err());
+        // Replace the sidecar file with a directory of the same name so atomic
+        // rename fails with EISDIR even when tests run as root.
+        fs::remove_file(&sidecar_path).unwrap();
+        fs::create_dir(&sidecar_path).unwrap();
+        let finish_err = recorder.finish(&config, &store, None).unwrap_err();
+        let err_text = format!("{finish_err:#}");
+        assert!(
+            err_text.contains(&threshold.to_string()),
+            "returned error must retain low-space reason: {err_text}"
+        );
         assert!(partial_path.exists());
+
         let saved = store.recording(&recording_id).unwrap();
         assert_eq!(saved.status, "interrupted");
         assert!(saved.recovery_pending);
-        assert!(saved.error.is_some());
+        let original_error = saved
+            .error
+            .clone()
+            .expect("low-space reason must be stored");
+        assert!(original_error.contains(&threshold.to_string()));
 
-        // Recovery succeeds once destination directory is writable again.
+        // Repeated failed recovery attempts keep recovery_pending=true and
+        // preserve the exact original stop reason without duplicating errors.
+        for _ in 0..2 {
+            assert_eq!(recover(&store).unwrap().len(), 1);
+            let still_pending = store.recording(&recording_id).unwrap();
+            assert!(still_pending.recovery_pending);
+            assert_eq!(
+                still_pending.error.as_deref(),
+                Some(original_error.as_str())
+            );
+        }
+
+        // Remove the blocking directory and recover: sidecar lands, pending clears,
+        // and the actionable low-space reason survives intact in both DB and sidecar.
+        fs::remove_dir(&sidecar_path).unwrap();
         assert!(recover(&store).unwrap().is_empty());
         let recovered = store.recording(&recording_id).unwrap();
         assert_eq!(recovered.status, "interrupted");
         assert!(!recovered.recovery_pending);
+        assert_eq!(recovered.error.as_deref(), Some(original_error.as_str()));
         assert!(partial_path.exists());
-        assert!(Path::new(&format!("{}.json", recovered.path)).exists());
+        assert!(sidecar_path.is_file());
+        let sidecar_record: Recording =
+            serde_json::from_slice(&fs::read(&sidecar_path).unwrap()).unwrap();
+        assert_eq!(
+            sidecar_record.error.as_deref(),
+            Some(original_error.as_str())
+        );
+        assert!(!sidecar_record.recovery_pending);
     }
 }
