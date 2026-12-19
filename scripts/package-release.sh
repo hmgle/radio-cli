@@ -2,6 +2,7 @@
 set -euo pipefail
 
 # Build and smoke-test on the target's native host from a clean tracked checkout.
+# Apple Silicon macOS may also cross-compile x86_64-apple-darwin archives.
 git diff --quiet HEAD -- || { printf '%s\n' 'Commit tracked changes before packaging.' >&2; exit 1; }
 case "$(uname -s):$(uname -m)" in
     Linux:x86_64) release_native=x86_64-unknown-linux-musl ;;
@@ -14,9 +15,14 @@ if (( $# > 1 )); then
     exit 1
 fi
 release_target=${1:-$release_native}
+release_cross=0
 if [[ "$release_target" != "$release_native" ]]; then
-    printf 'Build and validate %s on its native host (this host: %s).\n' "$release_target" "$release_native" >&2
-    exit 1
+    if [[ "$release_native" == aarch64-apple-darwin && "$release_target" == x86_64-apple-darwin ]]; then
+        release_cross=1
+    else
+        printf 'Build and validate %s on its native host (this host: %s).\n' "$release_target" "$release_native" >&2
+        exit 1
+    fi
 fi
 release_tar=tar
 if [[ "$release_target" == *-apple-darwin ]]; then
@@ -42,7 +48,11 @@ case "$release_target" in
     x86_64-apple-darwin)
         test "$(lipo -archs "$release_binary")" = x86_64 ;;
 esac
-release_version=$("$release_binary" --version | awk '{print $2}')
+if (( release_cross )); then
+    release_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)
+else
+    release_version=$("$release_binary" --version | awk '{print $2}')
+fi
 case "$release_version" in
     ''|*[!0-9A-Za-z.+-]*) printf '%s\n' 'Invalid release version.' >&2; exit 1 ;;
 esac
@@ -61,11 +71,24 @@ git archive HEAD README.md README.zh-CN.md LICENSE CHANGELOG.md CONTRIBUTING.md 
     docs/troubleshooting.md docs/troubleshooting.zh-CN.md \
     docs/json-contract.md docs/json-contract.zh-CN.md \
     locales/LICENSE.unicode | tar -x -C "$release_dir"
-for release_shell in bash zsh fish; do
-    "$release_binary" --lang en completions "$release_shell" > "$release_dir/completions/radio.$release_shell"
-done
-mv "$release_dir/completions/radio.zsh" "$release_dir/completions/_radio"
-"$release_binary" --lang en man > "$release_dir/man/radio.1"
+if (( release_cross )); then
+    release_host_binary=${RADIO_HOST_BINARY:-"target/$release_native/release/radio"}
+    if [[ ! -x "$release_host_binary" ]]; then
+        cargo build --release --locked --target "$release_native"
+    fi
+    test "$("$release_host_binary" --version)" = "radio $release_version"
+    for release_shell in bash zsh fish; do
+        "$release_host_binary" --lang en completions "$release_shell" > "$release_dir/completions/radio.$release_shell"
+    done
+    mv "$release_dir/completions/radio.zsh" "$release_dir/completions/_radio"
+    "$release_host_binary" --lang en man > "$release_dir/man/radio.1"
+else
+    for release_shell in bash zsh fish; do
+        "$release_binary" --lang en completions "$release_shell" > "$release_dir/completions/radio.$release_shell"
+    done
+    mv "$release_dir/completions/radio.zsh" "$release_dir/completions/_radio"
+    "$release_binary" --lang en man > "$release_dir/man/radio.1"
+fi
 {
     git rev-parse HEAD
     git rev-parse 'HEAD^{tree}'
@@ -85,10 +108,15 @@ release_epoch=$(git show -s --format=%ct HEAD)
 mkdir "$release_staging/check"
 "$release_tar" -xf "target/dist/$release_name.tar.gz" -C "$release_staging/check"
 release_extracted="$release_staging/check/$release_name/radio"
-test "$("$release_extracted" --version)" = "radio $release_version"
-: > "$release_staging/doctor.toml"
-"$release_extracted" --lang en --config "$release_staging/doctor.toml" \
-    --data-dir "$release_staging/doctor-data" doctor
+test -x "$release_extracted"
+if (( release_cross )); then
+    printf '%s\n' "Skipping foreign-architecture execution check on $release_native host."
+else
+    test "$("$release_extracted" --version)" = "radio $release_version"
+    : > "$release_staging/doctor.toml"
+    "$release_extracted" --lang en --config "$release_staging/doctor.toml" \
+        --data-dir "$release_staging/doctor-data" doctor
+fi
 (cd target/dist && release_sha256 "radio-cli-v$release_version-"*.tar.gz > SHA256SUMS)
 # Only this task-owned, version-validated output directory is replaced.
 rm -rf -- "target/dist/$release_name"

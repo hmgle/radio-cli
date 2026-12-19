@@ -40,8 +40,10 @@ jobs:
         include:
           - runner: macos-15
             target: aarch64-apple-darwin
-          - runner: macos-15-intel
+            cross: false
+          - runner: macos-15
             target: x86_64-apple-darwin
+            cross: true
     runs-on: ${{ matrix.runner }}
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -51,16 +53,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: ${{ matrix.target }}
-      - run: |
+          targets: ${{ matrix.cross && format('aarch64-apple-darwin,{0}', matrix.target) || matrix.target }}
+      - if: ${{ !matrix.cross }}
+        run: |
           brew install ffmpeg-full mpv gnu-tar
           echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
-      - run: |
+      - if: ${{ matrix.cross }}
+        run: brew install gnu-tar
+      - if: ${{ !matrix.cross }}
+        run: |
           mpv --version
           ffmpeg -version
           ffprobe -version
-      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
-      - run: cargo test --all-targets --all-features --locked
+      - run: cargo clippy --all-targets --all-features --locked --target "${{ matrix.target }}" -- -D warnings
+      - if: ${{ !matrix.cross }}
+        run: cargo test --all-targets --all-features --locked
       - run: scripts/package-release.sh "${{ matrix.target }}"
       - uses: actions/upload-artifact@v4
         with:

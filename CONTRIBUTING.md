@@ -35,17 +35,22 @@ All CI gates must pass before merge.
 ## Release archives
 
 Run `scripts/package-release.sh [target]` from a clean tracked checkout on the
-target's native host. Supported targets are `x86_64-unknown-linux-musl`,
+target's native host (Apple Silicon macOS may also cross-compile
+`x86_64-apple-darwin`). Supported targets are `x86_64-unknown-linux-musl`,
 `aarch64-apple-darwin`, and `x86_64-apple-darwin`. Linux needs `musl-tools`;
 macOS needs `brew install gnu-tar`. Install the Rust target with `rustup target
-add <target>` and ensure mpv, FFmpeg and ffprobe are on `PATH`.
+add <target>` and ensure mpv, FFmpeg and ffprobe are on `PATH` for native tests
+and `doctor` checks.
 
-The script checks the executable architecture, creates the archive, then runs
-`--version` and `doctor` from the extracted package with isolated configuration.
-Each archive includes `BUILDINFO`, English completions and the manual. CI only
-assembles the `release-archives` artifact and combined `SHA256SUMS` after all
-test, MSRV, packaging and audit jobs pass; publishing a GitHub Release is a
-separate step.
+The script checks the executable architecture, creates the archive, generates
+English completions and the manual, and runs `--version` and `doctor` from the
+extracted package with isolated configuration on native hosts (skipping
+foreign-architecture execution when cross-compiling `x86_64-apple-darwin` on
+Apple Silicon). Each archive includes `BUILDINFO`, English completions and the
+manual. CI cross-compiles `x86_64-apple-darwin` on `macos-15` (Apple Silicon)
+and runs full clippy/tests on Linux and Apple Silicon macOS; it only assembles
+the `release-archives` artifact and combined `SHA256SUMS` after all test, MSRV,
+packaging and audit jobs pass; publishing a GitHub Release is a separate step.
 
 ## Publishing a release
 

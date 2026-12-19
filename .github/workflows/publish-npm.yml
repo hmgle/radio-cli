@@ -18,12 +18,15 @@ jobs:
           - runner: ubuntu-latest
             target: x86_64-unknown-linux-musl
             platform: linux-x64
+            cross: false
           - runner: macos-15
             target: aarch64-apple-darwin
             platform: darwin-arm64
-          - runner: macos-15-intel
+            cross: false
+          - runner: macos-15
             target: x86_64-apple-darwin
             platform: darwin-x64
+            cross: true
     runs-on: ${{ matrix.runner }}
     # The environment name has to match the trusted publisher configuration on
     # npmjs.com. GitHub creates the environment on the first run if it does not
@@ -37,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.cross && format('aarch64-apple-darwin,{0}', matrix.target) || matrix.target }}
       - name: Check that the release tag matches the crate version
         env:
           TAG_NAME: ${{ github.ref_name }}
@@ -64,6 +67,8 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then
             sudo apt-get update
             sudo apt-get install -y musl-tools ffmpeg mpv
+          elif [ "${{ matrix.cross }}" = "true" ]; then
+            brew install gnu-tar
           else
             brew install ffmpeg-full mpv gnu-tar
             echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
@@ -84,9 +89,15 @@ jobs:
             "$work/hmgle-radio-cli-${{ matrix.platform }}-$version.tgz"
           npm install --prefix "$prefix" --no-audit --no-fund \
             "$work/hmgle-radio-cli-$version.tgz"
-          "$prefix/node_modules/.bin/radio" --version
-          : >"$work/radio.toml"
-          "$prefix/node_modules/.bin/radio" --data-dir "$work/data" --config "$work/radio.toml" doctor
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            test -x "$prefix/node_modules/.bin/radio"
+            test -x "$prefix/node_modules/@hmgle/radio-cli-${{ matrix.platform }}/bin/radio"
+            echo "Skipping foreign-architecture execution check on cross-compile runner."
+          else
+            "$prefix/node_modules/.bin/radio" --version
+            : >"$work/radio.toml"
+            "$prefix/node_modules/.bin/radio" --data-dir "$work/data" --config "$work/radio.toml" doctor
+          fi
       # Publishing from the runner that built the binary keeps the provenance
       # attestation tied to the real build.
       - name: Publish the platform package to npm
