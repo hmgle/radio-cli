@@ -51,25 +51,32 @@ impl CommandQueue {
             || (starts_recording(command) && seq < self.recording_stop_seq)
     }
 
-    fn push(&mut self, command: Command) {
+    fn push(&mut self, command: Command) -> bool {
         self.next_seq += 1;
         let seq = self.next_seq;
+        let before = self.normal.len();
         match &command {
             Command::Stop => {
                 self.playback_stop_seq = self.playback_stop_seq.max(seq);
                 self.recording_stop_seq = self.recording_stop_seq.max(seq);
+                self.normal.retain(|item| {
+                    !starts_playback(&item.command) && !starts_recording(&item.command)
+                });
             }
             Command::RecordStop => {
                 self.recording_stop_seq = self.recording_stop_seq.max(seq);
+                self.normal.retain(|item| !starts_recording(&item.command));
             }
             _ => {}
         }
+        let evicted = self.normal.len() < before;
         let item = QueuedCommand { seq, command };
         if priority(&item.command) {
             self.control.push_back(item);
         } else {
             self.normal.push_back(item);
         }
+        evicted
     }
 
     fn pop_next(&mut self, not_full: &Condvar) -> Option<Command> {
@@ -184,7 +191,9 @@ impl CommandSender {
         if !priority(&command) && queue.normal.len() >= queue.capacity {
             return Err("sending on a full channel".into());
         }
-        queue.push(command);
+        if queue.push(command) {
+            self.inner.not_full.notify_all();
+        }
         self.inner.not_empty.notify_one();
         Ok(())
     }
@@ -199,7 +208,9 @@ impl CommandSender {
         if queue.receiver_closed {
             return Err("sending on a closed channel".into());
         }
-        queue.push(command);
+        if queue.push(command) {
+            self.inner.not_full.notify_all();
+        }
         self.inner.not_empty.notify_one();
         Ok(())
     }
@@ -942,11 +953,47 @@ mod tests {
         }
         assert!(sender.try_send(Command::Play("overflow".into())).is_err());
         sender.try_send(Command::Stop).unwrap();
+        // Evicting invalidated starts frees capacity immediately for a new start.
+        sender.try_send(Command::Play("station-b".into())).unwrap();
 
         assert!(matches!(
             receiver.recv_timeout(Duration::from_millis(20)),
             Ok(Command::Stop)
         ));
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(20)),
+            Ok(Command::Play(ref id)) if id == "station-b"
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        // RecordStop evicts queued recording starts while preserving unrelated items in order.
+        let (sender, receiver) = channel(4);
+        sender
+            .try_send(Command::Search(Filter::default(), 1))
+            .unwrap();
+        sender.try_send(Command::RecordToggle).unwrap();
+        sender.try_send(Command::Play("station-a".into())).unwrap();
+        sender
+            .try_send(Command::Record {
+                uuid: None,
+                duration: None,
+                dir: None,
+            })
+            .unwrap();
+        assert!(sender.try_send(Command::Refresh).is_err());
+        sender.try_send(Command::RecordStop).unwrap();
+        sender.try_send(Command::Refresh).unwrap();
+
+        assert!(matches!(receiver.try_recv(), Ok(Command::RecordStop)));
+        assert!(matches!(receiver.try_recv(), Ok(Command::Search(_, 1))));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::Play(ref id)) if id == "station-a"
+        ));
+        assert!(matches!(receiver.try_recv(), Ok(Command::Refresh)));
         assert!(matches!(
             receiver.try_recv(),
             Err(mpsc::TryRecvError::Empty)
