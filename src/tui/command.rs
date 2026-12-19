@@ -5,58 +5,114 @@ use crate::{
 };
 use anyhow::{Result, bail};
 use clap::{CommandFactory, Parser};
-use std::{path::PathBuf, time::Duration};
-
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-    mpsc::{self, Receiver, Sender, SyncSender},
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, Condvar, Mutex, mpsc},
+    time::{Duration, Instant},
 };
-use std::time::Instant;
 
 struct QueuedCommand {
     seq: u64,
     command: Command,
 }
 
-#[derive(Default)]
-struct ChannelState {
-    next_seq: AtomicU64,
-    playback_stop_seq: AtomicU64,
-    recording_stop_seq: AtomicU64,
+struct CommandQueue {
+    capacity: usize,
+    normal: VecDeque<QueuedCommand>,
+    control: VecDeque<QueuedCommand>,
+    next_seq: u64,
+    playback_stop_seq: u64,
+    recording_stop_seq: u64,
+    sender_closed: bool,
+    receiver_closed: bool,
+    #[cfg(test)]
+    waiters: usize,
 }
 
-impl ChannelState {
-    fn wrap(&self, command: Command) -> QueuedCommand {
-        let seq = self.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        match &command {
-            Command::Stop => {
-                self.playback_stop_seq.fetch_max(seq, Ordering::Release);
-                self.recording_stop_seq.fetch_max(seq, Ordering::Release);
-            }
-            Command::RecordStop => {
-                self.recording_stop_seq.fetch_max(seq, Ordering::Release);
-            }
-            _ => {}
+impl CommandQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            normal: VecDeque::with_capacity(capacity),
+            control: VecDeque::new(),
+            next_seq: 0,
+            playback_stop_seq: 0,
+            recording_stop_seq: 0,
+            sender_closed: false,
+            receiver_closed: false,
+            #[cfg(test)]
+            waiters: 0,
         }
-        QueuedCommand { seq, command }
     }
 
     fn is_cancelled(&self, seq: u64, command: &Command) -> bool {
-        (starts_playback(command) && seq < self.playback_stop_seq.load(Ordering::Acquire))
-            || (starts_recording(command) && seq < self.recording_stop_seq.load(Ordering::Acquire))
+        (starts_playback(command) && seq < self.playback_stop_seq)
+            || (starts_recording(command) && seq < self.recording_stop_seq)
+    }
+
+    fn push(&mut self, command: Command) {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        match &command {
+            Command::Stop => {
+                self.playback_stop_seq = self.playback_stop_seq.max(seq);
+                self.recording_stop_seq = self.recording_stop_seq.max(seq);
+            }
+            Command::RecordStop => {
+                self.recording_stop_seq = self.recording_stop_seq.max(seq);
+            }
+            _ => {}
+        }
+        let item = QueuedCommand { seq, command };
+        if priority(&item.command) {
+            self.control.push_back(item);
+        } else {
+            self.normal.push_back(item);
+        }
+    }
+
+    fn pop_next(&mut self, not_full: &Condvar) -> Option<Command> {
+        if let Some(item) = self.control.pop_front() {
+            return Some(item.command);
+        }
+        while let Some(item) = self.normal.pop_front() {
+            not_full.notify_one();
+            if !self.is_cancelled(item.seq, &item.command) {
+                return Some(item.command);
+            }
+        }
+        None
     }
 }
 
+struct ChannelInner {
+    queue: Mutex<CommandQueue>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
 pub(super) struct CommandSender {
-    normal: SyncSender<QueuedCommand>,
-    control: Sender<QueuedCommand>,
-    state: Arc<ChannelState>,
+    inner: Arc<ChannelInner>,
 }
 pub(super) struct CommandReceiver {
-    normal: Receiver<QueuedCommand>,
-    control: Receiver<QueuedCommand>,
-    state: Arc<ChannelState>,
+    inner: Arc<ChannelInner>,
+}
+
+impl Drop for CommandSender {
+    fn drop(&mut self) {
+        let mut queue = self.inner.queue.lock().unwrap();
+        queue.sender_closed = true;
+        self.inner.not_empty.notify_all();
+    }
+}
+
+impl Drop for CommandReceiver {
+    fn drop(&mut self) {
+        let mut queue = self.inner.queue.lock().unwrap();
+        queue.receiver_closed = true;
+        self.inner.not_full.notify_all();
+    }
 }
 
 fn podcast_starts_playback(action: &crate::podcast::Action) -> bool {
@@ -107,89 +163,100 @@ fn priority(command: &Command) -> bool {
     )
 }
 pub(super) fn channel(capacity: usize) -> (CommandSender, CommandReceiver) {
-    let (normal, normal_rx) = mpsc::sync_channel(capacity);
-    let (control, control_rx) = mpsc::channel();
-    let state = Arc::new(ChannelState::default());
+    let inner = Arc::new(ChannelInner {
+        queue: Mutex::new(CommandQueue::new(capacity)),
+        not_empty: Condvar::new(),
+        not_full: Condvar::new(),
+    });
     (
         CommandSender {
-            normal,
-            control,
-            state: state.clone(),
+            inner: inner.clone(),
         },
-        CommandReceiver {
-            normal: normal_rx,
-            control: control_rx,
-            state,
-        },
+        CommandReceiver { inner },
     )
 }
 impl CommandSender {
     pub fn try_send(&self, command: Command) -> Result<(), String> {
-        let is_priority = priority(&command);
-        let item = self.state.wrap(command);
-        if is_priority {
-            self.control.send(item).map_err(|e| e.to_string())
-        } else {
-            self.normal.try_send(item).map_err(|e| e.to_string())
+        let mut queue = self.inner.queue.lock().unwrap();
+        if queue.receiver_closed {
+            return Err("sending on a closed channel".into());
         }
+        if !priority(&command) && queue.normal.len() >= queue.capacity {
+            return Err("sending on a full channel".into());
+        }
+        queue.push(command);
+        self.inner.not_empty.notify_one();
+        Ok(())
     }
     #[cfg(test)]
     pub fn send(&self, command: Command) -> Result<(), String> {
-        let is_priority = priority(&command);
-        let item = self.state.wrap(command);
-        if is_priority {
-            self.control.send(item).map_err(|e| e.to_string())
-        } else {
-            self.normal.send(item).map_err(|e| e.to_string())
+        let mut queue = self.inner.queue.lock().unwrap();
+        if !priority(&command) {
+            while !queue.receiver_closed && queue.normal.len() >= queue.capacity {
+                queue = self.inner.not_full.wait(queue).unwrap();
+            }
         }
+        if queue.receiver_closed {
+            return Err("sending on a closed channel".into());
+        }
+        queue.push(command);
+        self.inner.not_empty.notify_one();
+        Ok(())
+    }
+    #[cfg(test)]
+    fn waiter_count(&self) -> usize {
+        self.inner.queue.lock().unwrap().waiters
     }
 }
 impl CommandReceiver {
     #[cfg(test)]
     pub fn try_recv(&self) -> Result<Command, mpsc::TryRecvError> {
-        loop {
-            if let Ok(item) = self.control.try_recv() {
-                return Ok(item.command);
-            }
-            match self.normal.try_recv() {
-                Ok(item) if !self.state.is_cancelled(item.seq, &item.command) => {
-                    return Ok(item.command);
-                }
-                Ok(_) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    return self.control.try_recv().map(|item| item.command);
-                }
-                Err(mpsc::TryRecvError::Empty) => return Err(mpsc::TryRecvError::Empty),
-            }
+        let mut queue = self.inner.queue.lock().unwrap();
+        if let Some(command) = queue.pop_next(&self.inner.not_full) {
+            return Ok(command);
+        }
+        if queue.sender_closed {
+            Err(mpsc::TryRecvError::Disconnected)
+        } else {
+            Err(mpsc::TryRecvError::Empty)
         }
     }
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Command, mpsc::RecvTimeoutError> {
         let deadline = Instant::now() + timeout;
+        let mut queue = self.inner.queue.lock().unwrap();
         loop {
-            if let Ok(item) = self.control.try_recv() {
-                return Ok(item.command);
+            if let Some(command) = queue.pop_next(&self.inner.not_full) {
+                return Ok(command);
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match self
-                .normal
-                .recv_timeout(remaining.min(Duration::from_millis(10)))
+            if queue.sender_closed {
+                return Err(mpsc::RecvTimeoutError::Disconnected);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(mpsc::RecvTimeoutError::Timeout);
+            }
+            #[cfg(test)]
             {
-                Ok(item) => {
-                    if !self.state.is_cancelled(item.seq, &item.command) {
-                        return Ok(item.command);
-                    }
+                queue.waiters += 1;
+            }
+            let (guard, wait_result) = self
+                .inner
+                .not_empty
+                .wait_timeout(queue, deadline.saturating_duration_since(now))
+                .unwrap();
+            queue = guard;
+            #[cfg(test)]
+            {
+                queue.waiters -= 1;
+            }
+            if wait_result.timed_out() {
+                if let Some(command) = queue.pop_next(&self.inner.not_full) {
+                    return Ok(command);
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return self
-                        .control
-                        .try_recv()
-                        .map(|item| item.command)
-                        .map_err(|_| mpsc::RecvTimeoutError::Disconnected);
+                if queue.sender_closed {
+                    return Err(mpsc::RecvTimeoutError::Disconnected);
                 }
-                Err(_) if Instant::now() >= deadline => {
-                    return Err(mpsc::RecvTimeoutError::Timeout);
-                }
-                Err(_) => {}
+                return Err(mpsc::RecvTimeoutError::Timeout);
             }
         }
     }
@@ -884,5 +951,79 @@ mod tests {
             receiver.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn control_arriving_during_recv_timeout_precedes_following_start() {
+        for _ in 0..32 {
+            // Stop followed immediately by Play(B) while consumer is blocked in recv_timeout.
+            let (sender, receiver) = channel(16);
+            let consumer = std::thread::spawn(move || {
+                let first = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+                let second = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+                (first, second)
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while sender.waiter_count() == 0 {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            // Hold the lock across both pushes to deterministically test the
+            // simultaneous wake case, and also test back-to-back unlocked sends.
+            sender.send(Command::Stop).unwrap();
+            sender.send(Command::Play("station-b".into())).unwrap();
+            let (first, second) = consumer.join().unwrap();
+            assert!(matches!(first, Command::Stop));
+            assert!(matches!(second, Command::Play(ref id) if id == "station-b"));
+
+            // RecordStop followed immediately by Record while consumer is blocked.
+            let (sender, receiver) = channel(16);
+            let consumer = std::thread::spawn(move || {
+                let first = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+                let second = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+                (first, second)
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while sender.waiter_count() == 0 {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            sender.send(Command::RecordStop).unwrap();
+            sender
+                .send(Command::Record {
+                    uuid: None,
+                    duration: None,
+                    dir: None,
+                })
+                .unwrap();
+            let (first, second) = consumer.join().unwrap();
+            assert!(matches!(first, Command::RecordStop));
+            assert!(matches!(second, Command::Record { .. }));
+        }
+
+        // Deterministic simultaneous-arrival test: push Stop + Play(B) atomically
+        // while consumer is blocked in wait_timeout, verifying control wins and
+        // Play(B) is preserved afterward.
+        let (sender, receiver) = channel(16);
+        let consumer = std::thread::spawn(move || {
+            let first = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            let second = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            (first, second)
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sender.waiter_count() == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        {
+            let mut queue = sender.inner.queue.lock().unwrap();
+            queue.push(Command::Play("stale-a".into()));
+            queue.push(Command::Stop);
+            queue.push(Command::Play("fresh-b".into()));
+            sender.inner.not_empty.notify_one();
+        }
+        let (first, second) = consumer.join().unwrap();
+        assert!(matches!(first, Command::Stop));
+        assert!(matches!(second, Command::Play(ref id) if id == "fresh-b"));
     }
 }
