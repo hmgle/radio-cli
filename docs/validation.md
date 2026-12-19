@@ -1,5 +1,21 @@
 # 验证记录
 
+## v0.15.0 发版与验证 · 2026-12-19
+
+版本 `v0.15.0`（tag 指向 `f87794d`，含 `#110` 非侵入并发录音/字幕查询/解耦离线 ASR、通过 `--no-ff` 合并提交 `f0a0108` 合入的 `#97`/`#98`/`#101` 全部 9 个历史提交、`serde_json 1.0.157` 与 `serde`/`serde_core`/`serde_derive 1.0.230` 安全更新，以及 `macos-15` 交叉编译 `x86_64-apple-darwin` 归档修复）。保持 Rust 1.89 MSRV 与 schema v11。
+
+- **本地验证（`cab8d60`）**：`cargo fmt --check`、`cargo clippy --all-targets --all-features --locked -- -D warnings`、`cargo audit`（0 漏洞 / 0 警告）、`cargo publish --dry-run --locked --allow-dirty` 及 `setsid -w cargo test --all-targets --all-features --locked` 全部通过；另 `f87794d` 通过 `bash -n scripts/package-release.sh`、工作流 YAML 校验、`release_script_pins_english_generated_files` 及 `bug_history_properties`（6/6）；`44f7fff` 通过 `node --test scripts/tests/publish-npm.test.cjs`（6/6）。
+- **CI 过程与修复**：
+  - `a50a64a` 原 `main` CI [50316625158](https://github.com/hmgle/radio-cli/actions/runs/50316625158) 因 `serde_json 1.0.154` 三项公告（`RUSTSEC-2026-0649`/`0650`/`0659`）与 Homebrew Intel macOS（Tier 3）`gobject-introspection` 源码构建失败。
+  - `cab8d60` 的 `main` CI [50439212198](https://github.com/hmgle/radio-cli/actions/runs/50439212198) 在 5/6 通过后，`macos-15-intel` 再次卡在 `brew install` 超过 21 分钟，遂取消并改为在 `macos-15`（Apple Silicon）上交叉编译 `x86_64-apple-darwin`（`f87794d`）。
+  - `f87794d` 的 [main CI 50441347898](https://github.com/hmgle/radio-cli/actions/runs/50441347898) **7/7 全部通过**（`msrv`、`audit`、`musl`、`test`、`macOS (aarch64-apple-darwin)`、`macOS (x86_64-apple-darwin)` 7m13s 及 `Verified release archives`）。
+  - 三平台归档与 `SHA256SUMS` / `BUILDINFO`（提交 `f87794d`、tree `a49b14df…`、目标架构与 `Cargo.lock` 摘要）校验一致；上传草稿后再次核对 SHA-256 并发布 [GitHub Release v0.15.0](https://github.com/hmgle/radio-cli/releases/tag/v0.15.0)（`2026-12-19T04:21:03Z`）。
+- **注册表发布与冒烟**：
+  - [crates.io 工作流 50442749425](https://github.com/hmgle/radio-cli/actions/runs/50442749425) 成功；公共索引确认 `radio-cli 0.15.0`（`yanked: false`、`rust_version: 1.89`）。
+  - 首次 [npm 工作流 50442749382](https://github.com/hmgle/radio-cli/actions/runs/50442749382) 中 `linux-x64` 与 `darwin-arm64` 发布成功，`darwin-x64` 因跨架构 `npm install` 触发 `EBADPLATFORM` 失败；提交 `44f7fff` 为跨架构验证增加 `--force` 并支持 `workflow_dispatch -f tag=vX.Y.Z` 检出既有 tag 补发，补发运行 [50443472447](https://github.com/hmgle/radio-cli/actions/runs/50443472447) **4/4 全部成功**（`main` CI [50443466928](https://github.com/hmgle/radio-cli/actions/runs/50443466928) 亦通过）。
+  - 四个 npm 包（`@hmgle/radio-cli`、`linux-x64`、`darwin-x64`、`darwin-arm64`）均已公开可见 `0.15.0`；本地 Linux x64 隔离目录 `npm install` 实测 `radio --version` 输出 `radio 0.15.0`，`radio doctor` 各项检查全部 `OK`。
+- **Issue 同步**：已核实并关闭 `#99`、`#100`（此前已在 `main` 修复），并在 `v0.15.0` 发布后关闭 `#97`、`#98`、`#101`。
+
 ## v0.14.1 发版与本地复核 · 2026-12-18
 
 版本 `v0.14.1`（合并提交 `b1222b3`，2026-12-06 10:02 UTC 发布，保持 Rust 1.89 MSRV 与 schema v11，打开数据库时幂等补建 `station_votes`、`station_custom`、`station_country_sort`、`recording_unfinished`、`podcast_continue` 五个索引）。发版时 [main CI](https://github.com/hmgle/radio-cli/actions/runs/47633304350)（含 Linux `test`、`msrv`、`audit`、`musl`、Intel/Apple Silicon `macOS` 与 `Verified release archives`）、[crates.io 工作流](https://github.com/hmgle/radio-cli/actions/runs/47636310012) 及 [npm 工作流](https://github.com/hmgle/radio-cli/actions/runs/47636309935) 均已通过。[GitHub Release](https://github.com/hmgle/radio-cli/releases/tag/v0.14.1)
