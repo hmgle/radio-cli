@@ -136,15 +136,30 @@ downloads and catalog HTTP requests are outside the budget.
 
 ## Disk space
 
-Before recording, radio-cli checks the destination filesystem. It prefers the
-probed audio bitrate, then the container bitrate, then the catalog bitrate to
-estimate the required size. The configured `recording_min_free_mb` reserve is
-added to that estimate.
+Before recording, radio-cli checks the destination filesystem (including any
+custom `--output-dir`). It prefers the probed audio bitrate, then the container
+bitrate, then the catalog bitrate to estimate the required size. The configured
+`recording_min_free_mb` reserve is added to that estimate. If duration or
+bitrate is unknown, only the reserve can be checked at startup and the total
+size is reported as unknown.
 
-If duration or bitrate is unknown, only the reserve can be checked and the total
-size is reported as unknown. The preflight cannot guarantee that the disk will
-not fill during a long recording, so monitor the destination when free space is
-tight. See the [configuration reference](configuration.md#recording-settings)
+While FFmpeg is running, radio-cli continues to monitor free space on the actual
+recording destination filesystem every 2 seconds. `recording_min_free_mb` serves
+as the runtime reserve floor, plus a small bounded headroom buffer covering
+audio written between checks, graceful FFmpeg shutdown, and metadata/sidecar
+writes. If free space drops below that threshold—or if free-space checks fail
+three times in a row—radio-cli stops FFmpeg through its normal bounded graceful
+finalization path, marks the recording `interrupted`, preserves the `.part`
+audio file and recovery metadata, and reports the stop reason consistently in
+both CLI and TUI. If finalization cannot write the sidecar (for example on
+`ENOSPC`), the recording stays marked `recovery_pending` so `radio recordings
+recover` can finish recovery after space is freed.
+
+Runtime overhead is limited to one filesystem free-space query every 2 seconds
+per active recording. Runtime monitoring reduces the risk of exhausting the
+filesystem, but it is still a guard rather than a reservation: another process
+or concurrent recording can consume the remaining space between checks or during
+finalization. See the [configuration reference](configuration.md#recording-settings)
 for the related settings.
 
 ## Privacy and compliance

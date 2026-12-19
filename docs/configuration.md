@@ -112,11 +112,13 @@ bytes already discarded upstream.
 | `ffprobe` | `"ffprobe"` | Executable name or path used to inspect streams before recording. |
 | `recording_dir` | `<data>/recordings` | Destination directory. Relative values are resolved at startup. |
 | `probe_timeout_secs` | `5` | Integer from 1 to 300. Independent codec-probe budget before recording. |
-| `recording_min_free_mb` | `16` | Positive MiB reserve. It is added to the estimated recording size when one can be calculated. |
+| `recording_min_free_mb` | `16` | Positive MiB reserve. Used for startup preflight (added to the estimated recording size when known) and as the runtime reserve floor while recording (plus bounded check/finalization headroom). |
 
-The space preflight is a guard, not a reservation. If duration or bitrate is
-unknown, radio-cli checks only the configured reserve and reports that the total
-size cannot be estimated. See the [recording guide](recording.md).
+The space preflight and 2-second runtime monitor are guards, not a reservation.
+If duration or bitrate is unknown, startup preflight checks only the configured
+reserve and reports that the total size cannot be estimated; runtime checks
+continue monitoring the destination filesystem while recording. See the
+[recording guide](recording.md).
 
 ## Podcast settings
 

@@ -245,20 +245,8 @@ impl RecordingController {
                     .unwrap_or_else(|| record.status.clone()),
             }
         };
+        session.status.message = recorder::format_recording_summary(&record);
         session.status.recording_path = record.path;
-        session.status.message = crate::t!("recording_result", "status" => record.status, "path" => session.status.recording_path);
-        if record.reconnects > 0 {
-            session.status.message.push_str(&format!(
-                " · {}",
-                crate::t!("recording_reconnected", "count" => record.reconnects)
-            ));
-        }
-        if record.status != "complete" {
-            session
-                .status
-                .message
-                .push_str(&format!(" ({})", record.error.unwrap_or_default()));
-        }
     }
 
     pub(super) fn stop_recording(
@@ -382,5 +370,100 @@ impl RecordingController {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_stops_tui_recording_on_low_disk_space_and_surfaces_reason() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = crate::test_support::fake_mpv(dir.path())
+            .to_string_lossy()
+            .into();
+        let chunk = crate::test_support::fixture("libmp3lame", "mp3");
+        let server = crate::test_support::Server::new(move |_, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            for _ in 0..30 {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+        let custom_dir = dir.path().join("tui-custom-rec");
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut engine = Engine::new(config, stop).unwrap();
+        engine.enable_background_media().unwrap();
+        let station = Station {
+            stationuuid: uuid::Uuid::new_v4().to_string(),
+            name: "TUI Space FM".into(),
+            url: server.url.clone(),
+            bitrate: 128,
+            custom: true,
+            active: true,
+            ..Default::default()
+        };
+        engine.store().upsert(&station).unwrap();
+        engine.play(&station.stationuuid).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !engine.status().playing() {
+            assert!(Instant::now() < deadline);
+            engine.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        engine.record_current(None, Some(&custom_dir)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.recording.recorder.is_none() {
+            assert!(Instant::now() < deadline);
+            engine.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let threshold = 20 * 1024 * 1024;
+        engine
+            .recording
+            .recorder
+            .as_mut()
+            .unwrap()
+            .set_space_monitor_for_test(Duration::from_millis(15), threshold, move |_| {
+                Ok(10 * 1024 * 1024)
+            });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            engine.status().recording_state,
+            RecordingState::Failed { .. }
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "expected low-space stop, got {:?}",
+                engine.status().recording_state
+            );
+            engine.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let saved = engine.store().recordings(1).unwrap().remove(0);
+        assert_eq!(saved.status, "interrupted");
+        assert!(saved.path.ends_with(".part"));
+        assert!(std::path::Path::new(&saved.path).exists());
+        assert_eq!(
+            engine.status().message,
+            recorder::format_recording_summary(&saved)
+        );
+        let RecordingState::Failed { reason } = &engine.status().recording_state else {
+            panic!("expected failed recording state with low-space reason");
+        };
+        assert_eq!(Some(reason.as_str()), saved.error.as_deref());
+        assert!(reason.contains(&threshold.to_string()));
+        engine.shutdown().unwrap();
     }
 }
