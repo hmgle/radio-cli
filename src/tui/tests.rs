@@ -3176,20 +3176,28 @@ fn slow_external_tasks_leave_controls_responsive_and_ignore_stale_results() {
     .unwrap();
     std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o700)).unwrap();
     config.settings.ffprobe = slow.to_string_lossy().into();
-    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let seen = requests.clone();
-    let server = Server::new(move |_, stream| {
-        seen.fetch_add(1, Ordering::Relaxed);
-        thread::sleep(Duration::from_secs(2));
-        response(stream, 200, "application/json", b"[]");
-    });
-    config.settings.api_url = Some(server.url.clone());
-    let stop = Arc::new(AtomicBool::new(false));
-    let engine = Engine::new(config, stop.clone()).unwrap();
     let mut good = station("good");
     good.url = "https://example.com/good".into();
     let mut bad = station("bad");
     bad.url = "https://example.com/fail".into();
+    // Hold each connection in the test until the corresponding control action
+    // has completed. A published UI state alone doesn't imply an HTTP request.
+    let click = format!("POST /json/url/{} ", good.stationuuid);
+    let refresh = format!("GET /json/stations/byuuid/{} ", bad.stationuuid);
+    let (click_tx, click_rx) = mpsc::channel();
+    let (refresh_tx, refresh_rx) = mpsc::channel();
+    let server = Server::new(move |request, stream| {
+        if request.starts_with(&click) {
+            let _ = click_tx.send(stream.try_clone().unwrap());
+        } else if request.starts_with(&refresh) {
+            let _ = refresh_tx.send(stream.try_clone().unwrap());
+        } else {
+            response(stream, 404, "text/plain", b"unexpected request");
+        }
+    });
+    config.settings.api_url = Some(server.url.clone());
+    let stop = Arc::new(AtomicBool::new(false));
+    let engine = Engine::new(config, stop.clone()).unwrap();
     engine.store().upsert(&good).unwrap();
     engine.store().upsert(&bad).unwrap();
     let shared = Arc::new(Mutex::new(View::new(engine.status().clone())));
@@ -3199,35 +3207,42 @@ fn slow_external_tasks_leave_controls_responsive_and_ignore_stale_results() {
     let initial_filter = App::restore(engine.store(), engine.config().settings.resume)
         .unwrap()
         .filter;
-    let handle =
-        thread::spawn(move || worker::run(engine, receiver, output, worker_stop, initial_filter));
-    let wait = |check: &dyn Fn(&View) -> bool, budget: Duration| {
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        crate::process::WATCH_TASK.with(|slot| slot.set(("radio-refresh", done_tx)).unwrap());
+        worker::run(engine, receiver, output, worker_stop, initial_filter)
+    });
+    let wait = |label: &str, check: &dyn Fn(&View) -> bool, budget: Duration| {
         let deadline = Instant::now() + budget;
         loop {
             if check(&shared.lock().unwrap()) {
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "worker response exceeded {budget:?}"
-            );
+            assert!(Instant::now() < deadline, "{label} exceeded {budget:?}");
             thread::sleep(Duration::from_millis(5));
         }
     };
     sender
         .send(Command::Play(good.stationuuid.clone()))
         .unwrap();
-    wait(&|v| v.status.playing(), Duration::from_secs(3));
-    // Click reporting is still waiting on a slow HTTP response.
+    wait(
+        "initial playback",
+        &|v| v.status.playing(),
+        Duration::from_secs(3),
+    );
+    let mut click_stream = click_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("click report did not reach the fixture");
     sender.send(Command::Doctor).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     while !marker.exists() {
-        assert!(Instant::now() < deadline);
+        assert!(Instant::now() < deadline, "doctor did not start the probe");
         thread::sleep(Duration::from_millis(5));
     }
     sender.send(Command::Volume(37)).unwrap();
     sender.send(Command::Pause).unwrap();
     wait(
+        "volume and pause",
         &|v| v.status.volume == 37 && v.status.paused(),
         Duration::from_millis(250),
     );
@@ -3238,20 +3253,30 @@ fn slow_external_tasks_leave_controls_responsive_and_ignore_stale_results() {
             dir: None,
         })
         .unwrap();
-    wait(&|v| v.status.recording(), Duration::from_secs(1));
+    wait(
+        "recording start",
+        &|v| v.status.recording(),
+        Duration::from_secs(1),
+    );
     sender.send(Command::RecordStop).unwrap();
     sender.send(Command::Volume(41)).unwrap();
     wait(
+        "recording stop and volume",
         &|v| !v.status.recording() && v.status.volume == 41,
         Duration::from_millis(250),
     );
     sender.send(Command::Play(bad.stationuuid.clone())).unwrap();
     wait(
+        "station refresh",
         &|v| v.status.message == crate::t!("playback_refreshing"),
         Duration::from_secs(2),
     );
+    let mut refresh_stream = refresh_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("station refresh did not reach the fixture before Stop");
     sender.send(Command::Stop).unwrap();
     wait(
+        "playback stop during refresh",
         &|v| v.status.message == crate::t!("playback_stopped"),
         Duration::from_millis(250),
     );
@@ -3259,11 +3284,42 @@ fn slow_external_tasks_leave_controls_responsive_and_ignore_stale_results() {
         .send(Command::Play(good.stationuuid.clone()))
         .unwrap();
     wait(
+        "replacement playback",
         &|v| {
             v.status.playing() && v.status.station.as_ref().unwrap().stationuuid == good.stationuuid
         },
         Duration::from_secs(2),
     );
+    // A stale refresh could replace the stream even if the station ID stays
+    // unchanged. Wait for the result, then force another worker tick.
+    bad.url = "https://example.com/recovered".into();
+    response(
+        &mut refresh_stream,
+        200,
+        "application/json",
+        &serde_json::to_vec(&[bad]).unwrap(),
+    );
+    assert!(
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("refresh did not finish"),
+        "refresh failed before returning its late result"
+    );
+    sender.send(Command::Volume(43)).unwrap();
+    wait(
+        "post-refresh tick",
+        &|v| v.status.volume == 43,
+        Duration::from_secs(1),
+    );
+    {
+        let view = shared.lock().unwrap();
+        assert!(view.status.playing());
+        assert_eq!(view.status.source_url, good.url);
+        assert_eq!(
+            view.status.station.as_ref().unwrap().stationuuid,
+            good.stationuuid
+        );
+    }
     let start = Instant::now();
     stop.store(true, Ordering::Relaxed);
     drop(sender);
@@ -3272,19 +3328,8 @@ fn slow_external_tasks_leave_controls_responsive_and_ignore_stale_results() {
         start.elapsed() < Duration::from_secs(1),
         "shutdown waited for HTTP or doctor"
     );
-    thread::sleep(Duration::from_secs(2));
-    assert_eq!(
-        shared
-            .lock()
-            .unwrap()
-            .status
-            .station
-            .as_ref()
-            .unwrap()
-            .stationuuid,
-        good.stationuuid
-    );
-    assert!(requests.load(Ordering::Relaxed) >= 2);
+    // Keep the click response pending through shutdown.
+    response(&mut click_stream, 200, "application/json", b"[]");
     let log = std::fs::read_to_string(fake.with_extension("commands")).unwrap();
     assert!(log.contains("[\"set_property\",\"volume\",37]"));
     assert!(log.contains("[\"cycle\",\"pause\"]"));

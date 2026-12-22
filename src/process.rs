@@ -237,6 +237,14 @@ pub(crate) fn open_directory(
     Ok(())
 }
 
+// A fixture can observe a task spawned by its own worker even after cancellation
+// drops the receiver. Notify only after the result has been sent or discarded.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WATCH_TASK: std::cell::OnceCell<(&'static str, std::sync::mpsc::Sender<bool>)>
+        = const { std::cell::OnceCell::new() };
+}
+
 /// A cancellable task whose blocking I/O never holds up the media owner.
 /// Dropping it cancels subprocesses and ignores any late network result.
 pub struct Background<T> {
@@ -251,8 +259,21 @@ impl<T: Send + 'static> Background<T> {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let (sender, result) = std::sync::mpsc::sync_channel(1);
+        #[cfg(test)]
+        let observer = WATCH_TASK.with(|slot| {
+            slot.get()
+                .filter(|(task, _)| *task == name)
+                .map(|(_, tx)| tx.clone())
+        });
         thread::Builder::new().name(name.into()).spawn(move || {
-            let _ = sender.send(work(flag));
+            let value = work(flag);
+            #[cfg(test)]
+            let succeeded = value.is_ok();
+            let _ = sender.send(value);
+            #[cfg(test)]
+            if let Some(observer) = observer {
+                let _ = observer.send(succeeded);
+            }
         })?;
         Ok(Self { cancel, result })
     }
