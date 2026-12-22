@@ -1,6 +1,6 @@
 # JSON output and process exits
 
-**English** | [简体中文](json-contract.zh-CN.md)
+**English** | [简体中文](json-contract.zh-CN.md) · [Agent Skills guide](agent-skills.md)
 
 Use global `--json-v2` for a consistent machine-readable response. On success,
 stdout contains exactly one JSON value: `{"ok":true,"data":...}`. Commands

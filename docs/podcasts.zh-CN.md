@@ -1,6 +1,6 @@
 # 播客
 
-[English](podcasts.md) | **简体中文**
+[English](podcasts.md) | **简体中文** · [Agent Skills 使用指南](agent-skills.zh-CN.md)
 
 radio-cli 支持公开 RSS 2.0、Atom 的音频附件，独立保存播客订阅、历史、进度和下载。
 小宇宙节目有公开 RSS 时即可订阅；分享链接不保证能发现 RSS。不支持账号同步、

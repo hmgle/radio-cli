@@ -1,6 +1,6 @@
 # Recording guide
 
-**English** | [简体中文](recording.zh-CN.md)
+**English** | [简体中文](recording.zh-CN.md) · [Agent Skills guide](agent-skills.md)
 
 radio-cli records the selected audio stream with FFmpeg using stream copy. It does
 not re-encode, transcode, or intentionally alter audio quality. Recording works

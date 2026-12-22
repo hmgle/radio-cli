@@ -1,6 +1,6 @@
 # JSON 输出与进程退出码
 
-[English](json-contract.md) | **简体中文**
+[English](json-contract.md) | **简体中文** · [Agent Skills 使用指南](agent-skills.zh-CN.md)
 
 需要统一的机器可读响应时，使用全局 `--json-v2`。成功时 stdout 恰好包含一个 JSON 值：
 `{"ok":true,"data":...}`。没有结果的命令返回 `null`。失败时为

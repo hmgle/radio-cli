@@ -17,7 +17,7 @@ point. Command-line options take precedence over the file.
 | Podcast downloads | `<data>/podcasts/` | `<data>/podcasts/` |
 | Command history | `<data>/command-history.json` | `<data>/command-history.json` |
 | Artwork cache | `<data>/artwork/` | `<data>/artwork/` |
-| Runtime lock | `<data>/run/media.lock` | `<data>/run/media.lock` |
+| Runtime locks | `<data>/run/` (`media.lock`, `speech-inference.lock`, per-recording/audio locks) | `<data>/run/` (`media.lock`, `speech-inference.lock`, per-recording/audio locks) |
 
 Resolution rules:
 
@@ -302,11 +302,19 @@ Mutable state belongs to the selected data directory:
 - `command-history.json` keeps up to 100 TUI commands. Commands containing URL
   credentials are not saved.
 - `artwork/` is a bounded, disposable image cache.
-- `run/media.lock` serializes playback, recording, and TUI media sessions.
+- `run/media.lock` serializes TUI, foreground playback, and podcast
+  download/mark sessions. Standalone `radio record`, `recordings info/recover/remove/transcript`,
+  and `podcast transcript` do **not** acquire `media.lock` — they use
+  per-recording locks (`run/recordings/*.lock`), the cross-process speech
+  inference lock (`run/speech-inference.lock`, concurrency 1), and per-episode
+  audio locks (`run/podcast-audio/*.lock`) so background captures and offline
+  transcript work coexist with an open TUI.
 
-One data directory allows one media session at a time. Other one-shot queries and
-favorite operations can still open the database. Use separate `--data-dir`
-values for concurrent manual sessions.
+One data directory allows one playback/TUI session (`media.lock`) at a time,
+while catalog queries, favorites, standalone concurrent recordings, and bounded
+transcript operations can run alongside it. Use separate `--data-dir` values
+for concurrent manual TUI sessions. See the
+[Agent Skills guide](agent-skills.md) for the full lock-layering matrix.
 
 ## Live subtitles
 

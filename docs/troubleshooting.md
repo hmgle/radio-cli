@@ -95,19 +95,31 @@ recovers. A finite or flapping source may still fail after retries are exhausted
 
 ## Another media session owns the data directory
 
-Only one playback, recording, or TUI media session can use a data directory at a
-time. This prevents competing app processes from controlling the same runtime
-lock and recording state. The failure uses exit status 4.
+Only one TUI, foreground playback, or podcast download/mark session can hold
+`media.lock` in a data directory at a time. The failure uses exit status 4
+(`media_busy`).
 
-Close the other session, or isolate a concurrent manual session with another
+Close the other session, or isolate a concurrent manual TUI session with another
 data directory:
 
 ```sh
 radio --data-dir /tmp/radio-second tui
 ```
 
-One-shot catalog queries and favorite operations can still open the database
-while a media session is running.
+One-shot catalog queries, favorites, standalone `radio record`,
+`recordings list/info/recover/remove/transcript`, and `podcast transcript` do
+not acquire `media.lock` and can run alongside an open TUI. Per-resource
+conflicts use dedicated exit-1 error codes:
+
+- `recording_in_use`: the target recording is currently active, playing,
+  transcribing, or awaiting recovery (`recordings recover`).
+- `subtitle_busy`: another TUI live/progressive subtitle job or CLI offline ASR
+  job holds the speech inference lock (concurrency 1).
+- `remote_seek_unsupported`: windowed remote podcast ASR (`podcast transcript --transcribe`)
+  requires HTTP `206` Range support; download the episode first or rely on feed
+  / imported captions.
+
+See the [Agent Skills guide](agent-skills.md) for the full concurrency model.
 
 ## Configuration changes do not apply
 

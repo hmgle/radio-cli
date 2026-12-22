@@ -1,6 +1,6 @@
 # 录音指南
 
-[English](recording.md) | **简体中文**
+[English](recording.md) | **简体中文** · [Agent Skills 使用指南](agent-skills.zh-CN.md)
 
 radio-cli 使用 FFmpeg 以流拷贝方式录制选中的音频流，不重新编码、不转码，
 也不会主动改变音质。录音既可在 TUI 中操作，也可通过独立 CLI 命令完成。

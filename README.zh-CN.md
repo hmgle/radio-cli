@@ -5,7 +5,7 @@
 [![Crates.io](https://img.shields.io/crates/v/radio-cli.svg?logo=rust)](https://crates.io/crates/radio-cli)
 [![npm](https://img.shields.io/npm/v/@hmgle/radio-cli.svg?logo=npm)](https://www.npmjs.com/package/@hmgle/radio-cli)
 [![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-dea584.svg?logo=rust)](https://github.com/hmgle/radio-cli/blob/main/Cargo.toml)
-[![Linux 与 macOS](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-blue.svg)](#环境要求)
+[![Linux 与 macOS](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-blue.svg)](docs/installation.zh-CN.md#环境要求)
 [![MIT 许可证](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -16,8 +16,9 @@ mpv 负责播放，FFmpeg 以流拷贝方式录音。无需账号或 API Key。
 - 发现和订阅公开播客、管理收听队列和下载，并在 TUI 中跟随同步字幕。见[播客指南](docs/podcasts.zh-CN.md)。
 - 浏览 [Radio Browser](https://www.radio-browser.info/) 目录，在本地搜索，
   按国家/地区、语言、标签和码率筛选，并随机播放匹配电台。
-- 使用键盘优先的 TUI，或用 CLI 编写脚本；支持兼容旧格式的 `--json` 和稳定的
-  `--json-v2` 输出。
+- 使用键盘优先的 TUI，或用 CLI 编写脚本；支持兼容旧格式的 `--json`、稳定的
+  `--json-v2` 输出、并发独立录音、有界字幕读取、本地离线 ASR，以及内置的
+  [Agent Skills](docs/agent-skills.zh-CN.md)（`skills/radio-cli-*`）。
 - 收藏、历史、自定义电台、设置和录音都保存在本机。
 - 可选本地直播字幕，支持 SenseVoice 或 Qwen3；见[字幕安装](docs/configuration.zh-CN.md#直播字幕)。
 - 可播放任意 HTTP(S) 流地址，或保存带备用地址的自定义电台。
@@ -219,12 +220,16 @@ radio podcast play EPISODE_ID
 | 命令 | 用途 |
 | --- | --- |
 | `radio play <UUID\|URL>` | 播放电台、HTTP(S) 流、播客订阅源或小宇宙单集 |
-| `radio record <UUID> [--duration D] [--output-dir DIR]` | 录制已保存电台，直到停止或达到时长 |
+| `radio record <UUID> [--duration D \| --until RFC3339] [--id UUID] [--output-dir DIR]` | 并发录制已保存电台，不阻塞已打开的 TUI |
 | `radio recordings list [PAGE]` | 列出录音记录 |
+| `radio recordings info <ID>` | 输出单条录音的完整 JSON 元数据 |
+| `radio recordings transcript <ID> [OPTIONS] [--transcribe]` | 读取已缓存的录音字幕，或对已停止录音执行离线 ASR |
 | `radio recordings recover` | 重试中断录音的待收尾发布 |
 | `radio recordings play <ID>` | 播放录音 |
-| `radio recordings remove <ID> [--index-only]` | 删除录音及文件，或只删除索引记录 |
+| `radio recordings remove <ID> [--index-only]` | 删除录音及文件（或仅删索引）并清理派生字幕缓存 |
 | `radio recordings open` | 打开录音目录 |
+| `radio podcast transcript <ID> [OPTIONS] [--transcribe]` | 按时间窗读取播客字幕，或不阻塞 TUI 执行分段离线 ASR |
+| `radio subtitles setup\|doctor\|models ...` | 管理可选本地语音运行时与模型 |
 | `radio devices` | 列出 mpv 音频输出设备 |
 | `radio doctor` | 检查媒体工具、录音路径和剩余空间 |
 
@@ -257,6 +262,9 @@ radio play 'https://www.xiaoyuzhoufm.com/episode/<episode-id>'
 radio station add "我的电台" https://example.com/live \
   --backup-url https://example.com/backup
 radio record <UUID> --duration 30m --output-dir ./recordings
+radio record <UUID> --until 2026-12-22T22:00:00+08:00 --id "$(uuidgen)"
+radio --json-v2 recordings transcript <RECORDING_ID> --from 00:00 --to 05:00
+radio --json-v2 podcast transcript <EPISODE_ID> --from 00:00 --to 05:00
 radio --json-v2 search jazz
 radio completions zsh > _radio
 ```
@@ -338,8 +346,11 @@ jump_to_playing = "<F6>"
 中断的录音保留临时文件，可用 `radio recordings list` 查看；
 `radio recordings recover` 可重试未完成的发布。
 
-暂停播放不会暂停录音。切换电台会结束当前录音。`--duration` 接受秒、`s`、`m`、`h`，
-范围为 1 秒至 365 天。格式、空间预检、重连和恢复步骤见
+暂停播放不会暂停录音。TUI 中切换电台会结束当前 TUI 录音。独立 `radio record`
+不占用播放 `media.lock`，可在同一数据目录中与打开的 TUI 并行多路录台，支持
+`--duration`（1 秒至 365 天）或 `--until <RFC3339>` 及可选 `--id <UUID>`；可用
+`radio recordings info <ID>` 查看详情，用 `radio recordings transcript <ID>` 读取或
+离线转写已完成录音。格式、空间预检、重连和恢复步骤见
 [录音指南](docs/recording.zh-CN.md)。
 
 ## 故障排查
@@ -349,7 +360,7 @@ jump_to_playing = "<F6>"
 | 缺少 mpv、FFmpeg 或 ffprobe | 安装工具后运行 `radio doctor` |
 | 目录为空或过旧 | 运行 `radio sync`，检查网络和代理设置 |
 | 流播放失败或没有声音 | 用 mpv 直接试播 URL，检查音量和静音状态，再运行 `radio devices` |
-| 另一个会话占用数据目录 | 关闭其他 TUI/播放/录音会话，或换用 `--data-dir` |
+| 另一个会话占用数据目录 | 关闭其他 TUI、播放或播客下载/标记会话，或换用 `--data-dir`（独立 `record` 与字幕读取可与 TUI 共存） |
 | 配置修改不生效 | 检查配置路径、TOML 语法和未知字段，然后重启 radio-cli |
 | 会话偏好或播放历史未保存 | 关闭同一数据目录的其他会话后重启 TUI，并确认数据库可写、空间充足 |
 | 录音不完整或无法发布 | 保留 `.part` 文件，查看 `radio recordings list`，再运行 `radio recordings recover` |
@@ -378,7 +389,9 @@ mpv 测试使用空音频输出，找不到 mpv 时跳过，可用
 | --- | --- |
 | [安装指南](docs/installation.zh-CN.md) | 运行依赖、npm/crates/源码安装、发行包校验 |
 | [配置参考](docs/configuration.zh-CN.md) | 全部配置项、路径、语言、恢复、artwork、快捷键 |
-| [录音指南](docs/recording.zh-CN.md) | 格式、文件、恢复、重连、空间检查 |
+| [播客指南](docs/podcasts.zh-CN.md) | 订阅、发现、队列、下载、书签、同步字幕与离线转写 |
+| [录音指南](docs/recording.zh-CN.md) | 格式、文件、并发录音、恢复、重连、空间检查 |
+| [Agent Skills 使用指南](docs/agent-skills.zh-CN.md) | 官方 [Agent Skills](skills/README.md)、锁分层、外部调度与 AI 工作流 |
 | [故障排查](docs/troubleshooting.zh-CN.md) | 常见故障、代理、设备、退出码 |
 | [JSON 输出契约](docs/json-contract.zh-CN.md) | JSON 结构、错误码与进程退出码 |
 | [更新日志](CHANGELOG.md)（英文） | 版本说明与兼容性变化 |
