@@ -95,11 +95,12 @@ systemd-run --user --unit="radio-rec-${REC_ID}" \
   --output-dir "/path/to/recordings"
 ```
 
-### 2. Delayed one-shot or daily capture (Linux `systemd-run --user`)
+### 2. Delayed one-shot capture (Linux `systemd-run --user`)
 
-Starts **later** at a scheduled time (use `--on-active=15m` for a relative
-delay, `--on-calendar="*-*-* 20:00:00"` for daily 20:00, or an explicit future
-`--on-calendar="<YYYY-MM-DD HH:MM:SS>"`):
+Starts **once** at a later time (`--on-active=15m` for a relative delay, or a
+one-shot future timestamp `--on-calendar="<YYYY-MM-DD HH:MM:SS>"`). Do **not**
+reuse a pre-generated fixed `--id` on a recurring `--on-calendar` timer (the
+second run will fail with `recording_exists`):
 
 ```sh
 REC_ID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
@@ -109,6 +110,15 @@ systemd-run --user --unit="radio-rec-${REC_ID}" \
   /usr/local/bin/radio --json-v2 record "<STATION_UUID>" \
   --duration 1h \
   --id "$REC_ID"
+```
+
+For **recurring** `systemd` timers (e.g., daily at 20:00), generate a fresh
+lowercase `--id` inside each trigger via a wrapper command or script:
+
+```sh
+systemd-run --user --unit="radio-rec-daily" \
+  --on-calendar="*-*-* 20:00:00" \
+  /bin/sh -c 'mkdir -p "$HOME/.local/state/radio-cli" && REC_ID=$(uuidgen | tr "[:upper:]" "[:lower:]") && echo "$REC_ID" >> "$HOME/.local/state/radio-cli/daily-ids.log" && exec /usr/local/bin/radio --json-v2 record "<STATION_UUID>" --duration 1h --id "$REC_ID"'
 ```
 
 ### 3. Recurring capture (`cron`)
