@@ -1,5 +1,21 @@
 # 验证记录
 
+## v0.16.0 发版与验证 · 2026-12-22
+
+版本 `v0.16.0`（tag 指向 `--no-ff` 合并提交 `de42e0a`，合入 `feat/agent-skills` 含准备提交 `71ee8ba` 与 `feat/recording-windowed-asr` 录音分段离线 ASR、三轮复核加固修复、官方三套 Agent Skills 及双语文档与离线契约测试）。保持 Rust 1.89 MSRV 与 schema v11。
+
+- **本地验证（`71ee8ba`）**：
+  - `cargo fmt --check`、`cargo clippy --all-targets --all-features --locked -- -D warnings`、`cargo +1.89.0 check --all-targets --all-features --locked`、`cargo audit`（367 个锁定依赖，0 漏洞 / 0 警告）、`bash -n scripts/package-release.sh`、`node --test scripts/tests/publish-npm.test.cjs`（6/6）、`uv run --no-project --python 3.12 python tests/speech_worker.py`（7/7）全部通过。
+  - `setsid -w cargo test --all-targets --all-features --locked` 全部通过（含录音分段 ASR 窗口规划/EOF/换文件/损坏局部缓存/并发锁回归，以及 `tests/skills_docs.rs` 离线 CLI 契约、调度模板与文档锚点校验）。
+  - `cargo package --list --locked --allow-dirty`（89 个文件，确认不含 `npm/` 与内部文件）与 `cargo publish --dry-run --locked --allow-dirty` 编译校验通过。
+- **CI 与 GitHub Release**：
+  - `de42e0a` 的 [main CI 50961982242](https://github.com/hmgle/radio-cli/actions/runs/50961982242) **7/7 一次全部通过**（`msrv` 54s、`audit` 2m32s、`musl` 2m43s、`test` 6m46s、`macOS (x86_64-apple-darwin)` 4m46s、`macOS (aarch64-apple-darwin)` 12m0s 及 `Verified release archives` 10s）。
+  - 下载 `release-archives` 核对 `SHA256SUMS` 与三份 `BUILDINFO`（提交 `de42e0a`、tree `986ede5e…`、目标架构与 `Cargo.lock` SHA-256），确认三平台归档均包含 `skills/radio-cli-{recording,transcript,library}/SKILL.md` 及 `docs/agent-skills*.md` 且无内部文件泄漏；上传草稿并重新下载复核 `SHA256SUMS` 一致后发布 [GitHub Release v0.16.0](https://github.com/hmgle/radio-cli/releases/tag/v0.16.0)（`2026-12-22T03:37:33Z`）。
+- **注册表发布与冒烟**：
+  - [crates.io 工作流 50964754713](https://github.com/hmgle/radio-cli/actions/runs/50964754713) 成功（1m1s）；公共索引确认 `radio-cli 0.16.0`（`yanked: false`、`rust_version: 1.89`）。
+  - [npm 工作流 50964754665](https://github.com/hmgle/radio-cli/actions/runs/50964754665) **4/4 一次全部成功**（`linux-x64` 2m34s、`darwin-arm64` 4m51s、`darwin-x64` 5m10s、`wrapper` 21s）；四个 npm 包（`@hmgle/radio-cli`、`linux-x64`、`darwin-x64`、`darwin-arm64`）均已公开可见 `0.16.0`。
+  - 本地 Linux x64 隔离目录 `npm install @hmgle/radio-cli@0.16.0` 实测 `radio --version` 输出 `radio 0.16.0`，`radio --lang en recordings transcript --help` 包含 `"for the requested window"`，`radio doctor` 各项检查（`mpv`、`ffmpeg`、`ffprobe`、`recording_dir`、`recording_space`）全部 `OK`。
+
 ## v0.15.0 发版与验证 · 2026-12-19
 
 版本 `v0.15.0`（tag 指向 `f87794d`，含 `#110` 非侵入并发录音/字幕查询/解耦离线 ASR、通过 `--no-ff` 合并提交 `f0a0108` 合入的 `#97`/`#98`/`#101` 全部 9 个历史提交、`serde_json 1.0.157` 与 `serde`/`serde_core`/`serde_derive 1.0.230` 安全更新，以及 `macos-15` 交叉编译 `x86_64-apple-darwin` 归档修复）。保持 Rust 1.89 MSRV 与 schema v11。

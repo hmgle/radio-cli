@@ -77,6 +77,8 @@ OPML 导出在目标目录写临时文件，剔除 XML 1.0 控制字符，写入
 
 渐进字幕沿用 `.partial.json` 路径。读取器兼容 v1 快照，开始识别时将有效进度原子整理为 v2 基线；之后每个 15 秒窗口仅追加一条含编号、已知结尾及字幕片段的记录，并同步数据，`MAX_WINDOW_INDEX` 防止 `u64` 窗口计算溢出。重启忽略末尾未写完的记录，保留已完成的静音窗口与跳播区间；达到 10 MiB 上限前尝试整理。结束时按既有格式发布完整字幕，语音分段在毫秒以下保留严格递增时间戳，并精确匹配多轮字幕历史。旧版程序只能读取旧格式的部分缓存。
 
+已停止录音的离线转写（`recordings transcript <ID> --transcribe`）自 `0.16.0` 起复用相同的 15 秒窗口规划与 1 秒前后解码上下文，并持久化 `<stem>.transcript.partial.json` 增量缓存。该命令持共享 `RecordingLock`（与 `recordings play` 并存）与非阻塞 `.partial.lock`，仅在存在未覆盖窗口需要推理时才获取 `InferenceLock`，全程不占 `media.lock`。FFmpeg 窗口解码在非零起点使用混合 `-ss <t> -i <input> -copyts -start_at_zero -ss <t>` 规避 Ogg Vorbis/Opus 越界 seek 回退到末尾页的问题；当窗口解码确认请求起点已越过 EOF 时直接返回 `coverage: "none"` / `status: "uncovered"`，不启动语音工作进程也不写入假覆盖。局部缓存记录并校验音频文件的磁盘指纹（`size_bytes`、`mtime_ns`、`dev`、`ino`），在推理前与推理中防止替换音频文件导致新旧字幕混拼，同时保留纯读场景在音频已移走时读取旧缓存的能力；加载器不回退不可信的数据库估算时长，显式校验片段与窗口/已知结尾的一致性以拒绝损坏缓存，纯读路径使用有界 `complete -> partial -> complete` 读取避免晋升竞态误报 `missing`。全窗覆盖后自动晋升为既有完整 v1 缓存，`recordings remove` 同步清理完整缓存、局部缓存与对应锁文件。官方 Agent Skills（`skills/radio-cli-{recording,transcript,library}`）与中英文指南（`docs/agent-skills*.md`）随 `scripts/package-release.sh` 打入三平台发布归档，并由 `tests/skills_docs.rs` 做离线 CLI 契约、调度模板与文档链接校验。
+
 媒体探测独占进程组，进程状态与有界输出读取共用超时。取消或超时会清理进程组。打开录音目录只等待桌面启动器，文件管理器可以继续运行。日期由 Jiff 处理，写入的 UTC 时间保留既有的 `+00:00` 偏移与小数精度。
 
 ## 后续扩展
