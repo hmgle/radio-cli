@@ -8,5 +8,5 @@ pub use models::{Action, InferenceLock, acquire_inference, manage};
 
 pub(crate) use live::transcribe;
 
-pub(crate) use chunks::{ChunkRecognizer, decode_chunk};
+pub(crate) use chunks::{ChunkRecognizer, DecodedChunk, decode_chunk, decode_chunk_optional};
 pub(crate) use models::check_available as check_transcription;
