@@ -64,12 +64,14 @@ release_dir="$release_staging/$release_name"
 mkdir -p "$release_dir/completions" "$release_dir/man"
 cp "$release_binary" "$release_dir/radio"
 git archive HEAD README.md README.zh-CN.md LICENSE CHANGELOG.md CONTRIBUTING.md SECURITY.md config.example.toml assets/demo.svg \
+    docs/agent-skills.md docs/agent-skills.zh-CN.md \
     docs/configuration.md docs/configuration.zh-CN.md \
     docs/installation.md docs/installation.zh-CN.md \
     docs/recording.md docs/recording.zh-CN.md \
     docs/podcasts.md docs/podcasts.zh-CN.md \
     docs/troubleshooting.md docs/troubleshooting.zh-CN.md \
     docs/json-contract.md docs/json-contract.zh-CN.md \
+    skills \
     locales/LICENSE.unicode | tar -x -C "$release_dir"
 if (( release_cross )); then
     release_host_binary=${RADIO_HOST_BINARY:-"target/$release_native/release/radio"}
