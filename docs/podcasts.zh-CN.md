@@ -250,7 +250,8 @@ radio podcast transcript EPISODE_ID --from 05:00 --to 10:00 --transcribe --json-
 阻塞。显式传入 `--transcribe` 时，分段转写会先获取独立推理并发锁再探测远端 HTTP Range
 （校验 `206` 与有效 `Content-Range`），对同集写者使用非阻塞锁（冲突返回 `subtitle_busy`），
 绝不覆盖已有完整或并发导入字幕；远端不支持 Range 定位时返回 `remote_seek_unsupported`，
-不会静默下载整集。
+不会静默下载整集。如需通过整集连续解码显式重建已有的 `local-asr` 完整字幕缓存（同时仍保留
+手动 `--file` 导入的字幕），可执行 `radio podcast subtitles EPISODE_ID --transcribe`。
 
 脚本可读取 `podcast episodes` 返回的 `items[].id`；节目 ID 来自 `podcast list`
 或 `podcast add`。日常交互优先使用上面的菜单和当前单集命令。

@@ -325,7 +325,10 @@ the dedicated inference lock before probing remote HTTP range support (`206`
 with valid `Content-Range`), uses nonblocking per-episode writer locks
 (returning `subtitle_busy` on contention), never overwrites existing complete or
 concurrently imported captions, and rejects non-seekable remote audio URLs with
-`remote_seek_unsupported` rather than downloading the full episode.
+`remote_seek_unsupported` rather than downloading the full episode. To
+explicitly rebuild an existing `local-asr` caption cache via continuous
+full-episode decoding (while still preserving explicit `--file` imports), run
+`radio podcast subtitles EPISODE_ID --transcribe`.
 
 Use the `items[].id` field from `podcast episodes` for scripts. Feed IDs come
 from `podcast list` or `podcast add`. Interactive use should prefer the menus
