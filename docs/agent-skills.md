@@ -109,9 +109,10 @@ Markdown notes or inspecting local code uses your host agent's file tools.
 - **Try asking**:
   > "Find two high-bitrate classical or jazz stations in my catalog, then set up `systemd-run --user` recordings for each starting tonight at 20:00 for 1 hour using lowercase recording IDs so I can keep listening in `radio tui`."
 - **What the agent does**: Resolves station UUIDs via `radio --json-v2 search`,
-  checks `radio --json-v2 doctor`, generates lowercase IDs
-  (`uuidgen | tr '[:upper:]' '[:lower:]'`), distinguishes immediate
-  `systemd-run --user` from delayed `--on-calendar=...`, confirms before
+  checks `radio --json-v2 doctor`, generates verified non-empty lowercase IDs
+  (`/proc/sys/kernel/random/uuid` on Linux, falling back to `uuidgen` + `tr` on
+  macOS with `test -n`), distinguishes immediate `systemd-run --user` from
+  delayed/recurring `--on-active` / `--on-calendar` timers, confirms before
   scheduling, and leaves `media.lock` untouched.
 
 ### 2. Record a Live Broadcast, Verify Reconnects, and Summarize a Window Offline

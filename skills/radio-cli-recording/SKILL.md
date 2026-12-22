@@ -48,12 +48,15 @@ coordinate via per-recording `RecordingLock`.
    - Malformed `--duration`, `--until`, or `--id` fail CLI parsing with
      `usage_error` (exit `2`); past `--until` fails with `until_expired`
      (exit `1`), and `--until` > 365 days fails with `duration_range` (exit `2`).
-3. **Pre-generate a lowercase UUIDv4 for `--id`.**
+3. **Pre-generate a lowercase UUIDv4 for `--id` and fail if empty.**
    - `radio record --id` normalizes UUIDs to lowercase, while
-     `recordings info <ID>` performs an exact DB lookup. Normalize with
-     `uuidgen | tr '[:upper:]' '[:lower:]'` and retain the ID for correlation
-     even if the job is still running or killed. Duplicate IDs fail with
-     `recording_exists` (`INSERT ONLY`).
+     `recordings info <ID>` performs an exact DB lookup.
+   - On Linux, prefer `/proc/sys/kernel/random/uuid` (kernel-built-in lowercase
+     UUIDv4, no `uuid-runtime` package needed); portably across Linux and
+     macOS, fall back to `uuidgen` **before** lowercasing and guard with
+     `test -n "$REC_ID"` so a missing/failed generator never logs an empty ID
+     or runs `radio --id ""`. Duplicate IDs fail with `recording_exists`
+     (`INSERT ONLY`).
 4. **Understand per-recording locks.**
    - Exclusive `RecordingLock`: active `record`, `recordings recover`,
      `recordings remove`.
@@ -81,9 +84,12 @@ coordinate via per-recording `RecordingLock`.
 
 1. Verify station UUID (`radio --json-v2 info <UUID>`) and optionally check
    readiness (`radio --json-v2 doctor`).
-2. Generate and keep a lowercase ID:
+2. Generate and verify a non-empty lowercase ID (Linux kernel UUID, falling
+   back to `uuidgen` on macOS):
    ```sh
-   REC_ID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+   REC_ID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen) \
+     && test -n "$REC_ID" \
+     && REC_ID=$(printf '%s' "$REC_ID" | tr '[:upper:]' '[:lower:]')
    printf '%s\n' "$REC_ID"
    radio --json-v2 record "<STATION_UUID>" --duration 30m --id "$REC_ID"
    # Or wall-clock stop deadline (must be in the future):

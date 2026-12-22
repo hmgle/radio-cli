@@ -385,8 +385,15 @@ fn skills_frontmatter_rules_contracts_and_error_coverage() {
         );
     }
     assert!(
-        rec_ref.contains("--on-active") && rec_ref.contains("mkdir -p"),
-        "recording scheduler templates must distinguish delayed start and create log dir"
+        rec_ref.contains("--on-active")
+            && rec_ref.contains("mkdir -p")
+            && rec_ref.contains("/proc/sys/kernel/random/uuid")
+            && rec_ref.contains("test -n \"$REC_ID\""),
+        "recording scheduler templates must distinguish delayed start, create log dir, and guard UUID generation"
+    );
+    assert!(
+        !rec_ref.contains("$(uuidgen | tr") && !rec_skill.contains("$(uuidgen | tr"),
+        "must not pipe uuidgen directly to tr without checking generator exit status"
     );
     // Verify crontab(5) fenced blocks contain no unescaped `%`.
     if let Some((_, after_cron)) = rec_ref.split_once("```cron\n")

@@ -100,9 +100,10 @@ cp -r skills/radio-cli-* ~/.agents/skills/
 - **对 AI 说**：
   > 「在我的目录里找两台高码率的古典或爵士电台，用 `systemd-run --user` 各建一个今晚 20:00 开始、录 1 小时的定时任务，提前生成小写录音 ID，别影响我当前开着的 `radio tui`。」
 - **背后发生了什么**：Agent 先用 `radio --json-v2 search` 核实电台 UUID，用
-  `radio --json-v2 doctor` 检查工具与空间，生成规范化小写 UUID
-  （`uuidgen | tr '[:upper:]' '[:lower:]'`），明确区分立即启动与 `--on-calendar`
-  定时启动，经确认后提交调度，全程不碰 `media.lock`。
+  `radio --json-v2 doctor` 检查工具与空间，生成非空小写 UUID（Linux 直接读取
+  `/proc/sys/kernel/random/uuid`，macOS 回退 `uuidgen` + `tr` 并以 `test -n` 校验），
+  明确区分立即启动与 `--on-active` / `--on-calendar` 延迟或循环定时任务，经确认后
+  提交调度，全程不碰 `media.lock`。
 
 ### 2. 检查录音重连缺口并离线分段转写总结
 - **触发 Skill**：`radio-cli-recording` + `radio-cli-transcript`（+ 宿主 Agent 文件写入）

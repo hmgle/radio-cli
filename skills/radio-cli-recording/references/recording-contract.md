@@ -75,8 +75,15 @@ All commands support global `--json-v2`, `--lang <en|zh-CN>`, `--config <FILE>`,
 
 ## External Scheduler Templates
 
-Always use the absolute `radio` path, ensure log directories exist, normalize
-UUIDs to lowercase, and retain the ID for `recordings info`.
+Always use the absolute `radio` path, ensure log directories exist, generate a
+verified non-empty lowercase UUID, and retain the ID for `recordings info`.
+- **Cross-platform UUID note:** Linux provides lowercase UUIDv4 natively at
+  `/proc/sys/kernel/random/uuid` (no `uuidgen` / `uuid-runtime` package
+  required). macOS provides `uuidgen` (uppercase by default, normalized via
+  `tr`). Never pipe `uuidgen | tr` directly in POSIX `/bin/sh` without checking
+  the generator first: `tr` exits `0` even when `uuidgen` is missing, which
+  would log an empty ID and invoke `radio --id ""`. Always check
+  `test -n "$REC_ID"` before logging, scheduling, or executing `radio`.
 
 ### 1. Immediate detached capture (Linux `systemd-run --user`)
 
@@ -84,15 +91,15 @@ Starts **immediately** in the background and stops at a future wall-clock
 deadline (e.g., 1 hour from now on GNU `date`):
 
 ```sh
-mkdir -p "$HOME/.local/state/radio-cli"
-REC_ID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
-UNTIL="$(date -Iseconds -d '+1 hour')"
-printf 'recording_id=%s until=%s\n' "$REC_ID" "$UNTIL"
-systemd-run --user --unit="radio-rec-${REC_ID}" \
-  /usr/local/bin/radio --json-v2 record "<STATION_UUID>" \
-  --until "$UNTIL" \
-  --id "$REC_ID" \
-  --output-dir "/path/to/recordings"
+mkdir -p "$HOME/.local/state/radio-cli" \
+  && REC_ID=$(cat /proc/sys/kernel/random/uuid) && test -n "$REC_ID" \
+  && UNTIL=$(date -Iseconds -d '+1 hour') && test -n "$UNTIL" \
+  && printf 'recording_id=%s until=%s\n' "$REC_ID" "$UNTIL" \
+  && systemd-run --user --unit="radio-rec-${REC_ID}" \
+    /usr/local/bin/radio --json-v2 record "<STATION_UUID>" \
+    --until "$UNTIL" \
+    --id "$REC_ID" \
+    --output-dir "/path/to/recordings"
 ```
 
 ### 2. Delayed one-shot capture (Linux `systemd-run --user`)
@@ -103,39 +110,43 @@ reuse a pre-generated fixed `--id` on a recurring `--on-calendar` timer (the
 second run will fail with `recording_exists`):
 
 ```sh
-REC_ID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
-printf 'recording_id=%s\n' "$REC_ID"
-systemd-run --user --unit="radio-rec-${REC_ID}" \
-  --on-active=15m \
-  /usr/local/bin/radio --json-v2 record "<STATION_UUID>" \
-  --duration 1h \
-  --id "$REC_ID"
+REC_ID=$(cat /proc/sys/kernel/random/uuid) && test -n "$REC_ID" \
+  && printf 'recording_id=%s\n' "$REC_ID" \
+  && systemd-run --user --unit="radio-rec-${REC_ID}" \
+    --on-active=15m \
+    /usr/local/bin/radio --json-v2 record "<STATION_UUID>" \
+    --duration 1h \
+    --id "$REC_ID"
 ```
 
 For **recurring** `systemd` timers (e.g., daily at 20:00), generate a fresh
-lowercase `--id` inside each trigger via a wrapper command or script:
+non-empty UUID inside each trigger via a wrapper command or script:
 
 ```sh
 systemd-run --user --unit="radio-rec-daily" \
   --on-calendar="*-*-* 20:00:00" \
-  /bin/sh -c 'mkdir -p "$HOME/.local/state/radio-cli" && REC_ID=$(uuidgen | tr "[:upper:]" "[:lower:]") && echo "$REC_ID" >> "$HOME/.local/state/radio-cli/daily-ids.log" && exec /usr/local/bin/radio --json-v2 record "<STATION_UUID>" --duration 1h --id "$REC_ID"'
+  /bin/sh -c 'mkdir -p "$HOME/.local/state/radio-cli" && REC_ID=$(cat /proc/sys/kernel/random/uuid) && test -n "$REC_ID" && echo "$REC_ID" >> "$HOME/.local/state/radio-cli/daily-ids.log" && exec /usr/local/bin/radio --json-v2 record "<STATION_UUID>" --duration 1h --id "$REC_ID"'
 ```
 
 ### 3. Recurring capture (`cron`)
 
 Avoid unescaped `%` in `crontab(5)` entries (`crontab` turns `%` into a newline
-and passes the rest on stdin); use `echo` or invoke a wrapper script:
+and passes the rest on stdin). The line below uses Linux's
+`/proc/sys/kernel/random/uuid` with a macOS `uuidgen` fallback, aborts before
+logging or running `radio` if no UUID is produced, and uses `echo` + `tr`:
 
 ```cron
-0 8 * * 1-5 mkdir -p "$HOME/.local/state/radio-cli" && REC_ID=$(uuidgen | tr '[:upper:]' '[:lower:]') && echo "$REC_ID" >> "$HOME/.local/state/radio-cli/cron-ids.log" && /usr/local/bin/radio --json-v2 record "<STATION_UUID>" --duration 1h --id "$REC_ID" >> "$HOME/.local/state/radio-cli/cron.jsonl" 2>> "$HOME/.local/state/radio-cli/cron.log"
+0 8 * * 1-5 mkdir -p "$HOME/.local/state/radio-cli" && REC_ID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen) && test -n "$REC_ID" && REC_ID=$(echo "$REC_ID" | tr '[:upper:]' '[:lower:]') && echo "$REC_ID" >> "$HOME/.local/state/radio-cli/cron-ids.log" && /usr/local/bin/radio --json-v2 record "<STATION_UUID>" --duration 1h --id "$REC_ID" >> "$HOME/.local/state/radio-cli/cron.jsonl" 2>> "$HOME/.local/state/radio-cli/cron.log"
 ```
 
 ### 4. Delayed one-shot capture (`at`)
 
 ```sh
-mkdir -p "$HOME/.local/state/radio-cli"
-REC_ID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
-printf 'recording_id=%s\n' "$REC_ID"
-printf '/usr/local/bin/radio --json-v2 record "%s" --duration 45m --id "%s" >> "%s/at.jsonl" 2>> "%s/at.log"\n' \
-  "<STATION_UUID>" "$REC_ID" "$HOME/.local/state/radio-cli" "$HOME/.local/state/radio-cli" | at 20:00
+mkdir -p "$HOME/.local/state/radio-cli" \
+  && REC_ID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen) \
+  && test -n "$REC_ID" \
+  && REC_ID=$(printf '%s' "$REC_ID" | tr '[:upper:]' '[:lower:]') \
+  && printf 'recording_id=%s\n' "$REC_ID" \
+  && printf '/usr/local/bin/radio --json-v2 record "%s" --duration 45m --id "%s" >> "%s/at.jsonl" 2>> "%s/at.log"\n' \
+    "<STATION_UUID>" "$REC_ID" "$HOME/.local/state/radio-cli" "$HOME/.local/state/radio-cli" | at 20:00
 ```

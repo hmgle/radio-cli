@@ -293,7 +293,8 @@ radio play 'https://www.xiaoyuzhoufm.com/episode/<episode-id>'
 radio station add "My Station" https://example.com/live \
   --backup-url https://example.com/backup
 radio record <UUID> --duration 30m --output-dir ./recordings
-radio record <UUID> --until "$(date -Iseconds -d '+1 hour')" --id "$(uuidgen | tr '[:upper:]' '[:lower:]')"
+REC_ID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen) && test -n "$REC_ID" && \
+  radio record <UUID> --until "$(date -Iseconds -d '+1 hour')" --id "$(printf '%s' "$REC_ID" | tr '[:upper:]' '[:lower:]')"
 radio --json-v2 recordings transcript <RECORDING_ID> --from 00:00 --to 05:00
 radio --json-v2 podcast transcript <EPISODE_ID> --from 00:00 --to 05:00
 radio --json-v2 search jazz
