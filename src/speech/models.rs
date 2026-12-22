@@ -615,6 +615,56 @@ pub(super) fn runtime_check(config: &Config, stop: &std::sync::Arc<AtomicBool>) 
     Ok(())
 }
 
+fn run_uv(command: &mut Command, stop: &std::sync::Arc<AtomicBool>) -> Result<()> {
+    command.env_remove("UV_EXCLUDE_NEWER");
+    let bytes = crate::process::output(command, Duration::from_secs(600), stop)?;
+    eprintln!("{}", String::from_utf8_lossy(&bytes));
+    Ok(())
+}
+
+fn create_runtime_venv(uv: &str, target: &Path, stop: &std::sync::Arc<AtomicBool>) -> Result<()> {
+    let primary = run_uv(
+        Command::new(uv)
+            .args([
+                "--no-config",
+                "venv",
+                "--python",
+                "3.12",
+                "--managed-python",
+                "--clear",
+            ])
+            .arg(target),
+        stop,
+    );
+    match primary {
+        Ok(()) => Ok(()),
+        Err(err) if !stop.load(Ordering::Relaxed) => {
+            let detail = format!("{err:#}");
+            if detail.contains("--managed-python")
+                && (detail.contains("unexpected argument") || detail.contains("unrecognized"))
+            {
+                run_uv(
+                    Command::new(uv)
+                        .args([
+                            "--no-config",
+                            "venv",
+                            "--python",
+                            "3.12",
+                            "--python-preference",
+                            "only-managed",
+                            "--clear",
+                        ])
+                        .arg(target),
+                    stop,
+                )
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub fn manage(
     config: &Config,
     action: Action,
@@ -630,36 +680,24 @@ pub fn manage(
                 cancelled(stop)?;
                 let requirements = root(config).join("requirements-2.0.1.lock");
                 fs::write(&requirements, include_str!("requirements.lock"))?;
-                let run = |command: &mut Command| -> Result<()> {
-                    command.env_remove("UV_EXCLUDE_NEWER");
-                    let bytes = crate::process::output(command, Duration::from_secs(600), stop)?;
-                    eprintln!("{}", String::from_utf8_lossy(&bytes));
-                    Ok(())
-                };
-                run(Command::new(&config.settings.subtitles.uv)
-                    .args([
-                        "--no-config",
-                        "venv",
-                        "--python",
-                        "3.12",
-                        "--managed-python",
-                        "--clear",
-                    ])
-                    .arg(runtime(config)))?;
-                run(Command::new(&config.settings.subtitles.uv)
-                    .args([
-                        "--no-config",
-                        "pip",
-                        "sync",
-                        "--require-hashes",
-                        "--only-binary",
-                        ":all:",
-                        "--default-index",
-                        "https://pypi.org/simple/",
-                        "--python",
-                    ])
-                    .arg(python(config))
-                    .arg(requirements))?;
+                create_runtime_venv(&config.settings.subtitles.uv, &runtime(config), stop)?;
+                run_uv(
+                    Command::new(&config.settings.subtitles.uv)
+                        .args([
+                            "--no-config",
+                            "pip",
+                            "sync",
+                            "--require-hashes",
+                            "--only-binary",
+                            ":all:",
+                            "--default-index",
+                            "https://pypi.org/simple/",
+                            "--python",
+                        ])
+                        .arg(python(config))
+                        .arg(requirements),
+                    stop,
+                )?;
                 runtime_check(config, stop)?;
             }
             Ok(json!({"runtime":runtime(config),"ready":true}))
@@ -1435,5 +1473,66 @@ mod tests {
         );
         drop(first);
         assert!(acquire_inference(&config).is_ok());
+    }
+
+    #[test]
+    fn create_runtime_venv_falls_back_to_python_preference_for_older_uv() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let target = dir.path().join("venv");
+
+        let write_stub = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        // 1) Modern uv accepts --managed-python on the first call.
+        let modern_log = dir.path().join("modern.log");
+        let modern_uv = write_stub(
+            "uv-modern",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                modern_log.display()
+            ),
+        );
+        create_runtime_venv(modern_uv.to_str().unwrap(), &target, &stop).unwrap();
+        let modern_calls = fs::read_to_string(&modern_log).unwrap();
+        assert_eq!(modern_calls.lines().count(), 1);
+        assert!(modern_calls.contains("--managed-python"));
+
+        // 2) Older uv (e.g. 0.6.6) rejects --managed-python and succeeds via
+        //    --python-preference only-managed fallback.
+        let legacy_log = dir.path().join("legacy.log");
+        let legacy_uv = write_stub(
+            "uv-legacy",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--managed-python\" ]; then\n    echo \"error: unexpected argument '--managed-python' found\" >&2\n    exit 2\n  fi\ndone\nexit 0\n",
+                legacy_log.display()
+            ),
+        );
+        create_runtime_venv(legacy_uv.to_str().unwrap(), &target, &stop).unwrap();
+        let legacy_calls: Vec<String> = fs::read_to_string(&legacy_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(legacy_calls.len(), 2);
+        assert!(legacy_calls[0].contains("--managed-python"));
+        assert!(legacy_calls[1].contains("--python-preference only-managed"));
+
+        // 3) Unrelated failures are NOT retried.
+        let fail_log = dir.path().join("fail.log");
+        let fail_uv = write_stub(
+            "uv-fail",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho 'network unreachable' >&2\nexit 1\n",
+                fail_log.display()
+            ),
+        );
+        assert!(create_runtime_venv(fail_uv.to_str().unwrap(), &target, &stop).is_err());
+        assert_eq!(fs::read_to_string(&fail_log).unwrap().lines().count(), 1);
     }
 }

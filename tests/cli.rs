@@ -2285,7 +2285,7 @@ fn decoupled_offline_asr_guards_concurrency_remote_seeking_and_recording_lifecyc
     fs::create_dir_all(&partial_dir).unwrap();
     let partial_file = partial_dir.join(format!("{partial_key}.partial.json"));
     let source_key = format!(
-        "{}:{}:{}",
+        "{}:{}:{}:v2",
         cfg.settings.subtitles.model,
         cfg.settings.subtitles.language,
         cfg.settings.subtitles.max_segment_secs

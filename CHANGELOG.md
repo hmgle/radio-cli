@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.16.1 — 2026-12-22
+
+- Fix premature EOF truncation in windowed offline ASR (`podcast transcript
+  --transcribe`, TUI progressive podcast captions, and `recordings transcript
+  --transcribe`), notably affecting HE-AACv2 and AAC M4A audio under FFmpeg 9:
+  add a 2-second input-seek preroll backoff while keeping output `-ss` exact,
+  and verify any short read with a bounded EOF probe before accepting
+  `end_ms` (retrying once with a 10-second preroll when audio continues or
+  contradicts known coverage).
+- Prevent partial cache poisoning and out-of-order coverage loss: reject
+  contradictory short/empty reads against committed windows, segments,
+  confirmed `end_ms`, and in-flight probe observations without overwriting
+  completed windows; tighten `confirm_eof_at` tail tolerance to 2 ms; require
+  exact window count in `windows_complete`; replay journal `end_ms` entries
+  directly (including `None`); persist confirmed `end_ms` in complete podcast
+  caches; and promote TUI progressive captions only once all windows are
+  covered.
+- Tag new windowed ASR partial caches with `:v2` so legacy pre-`0.16.1`
+  partials remain readable for pure queries while `--transcribe` cleanly
+  rebuilds them without failing on previously poisoned `end_ms` bounds; keep
+  existing complete, feed, and user-imported caches untouched. Document
+  explicit full-episode cache rebuild with `radio podcast subtitles EPISODE_ID
+  --transcribe` in the English and Chinese podcast guides.
+- Fix `subtitles setup` compatibility with older `uv` releases (such as `uv
+  0.6.6`) by falling back to `--python-preference only-managed` when
+  `--managed-python` is rejected as an unexpected argument.
+
+### Compatibility
+
+- The database schema remains v11 and source builds require Rust 1.89 or newer.
+- Existing complete `local-asr`, feed, and imported caption caches remain
+  directly readable without migration; polluted `local-asr` podcast caches
+  created by `0.16.0` can be rebuilt explicitly with `radio podcast subtitles
+  EPISODE_ID --transcribe`.
+
 ## 0.16.0 — 2026-12-22
 
 - Add windowed offline ASR and incremental `.partial.json` caching for stopped
