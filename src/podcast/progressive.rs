@@ -20,8 +20,8 @@ use std::{
 
 use crate::transcript::{
     CONTEXT, MAX_WINDOW_INDEX, WINDOW, asr_source_key, decode_verified_window,
-    merge_segments as merge, next_window_in_range, parse_asr_language, reconcile_end_ms,
-    window_ranges_ms, windows_complete,
+    known_media_floor_ms, merge_segments as merge, next_window_in_range, parse_asr_language,
+    reconcile_end_ms, window_ranges_ms, windows_complete,
 };
 const CACHE_LIMIT: usize = 10 * 1024 * 1024;
 
@@ -183,6 +183,14 @@ fn source(config: &Config) -> String {
     asr_source_key(config)
 }
 fn read(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
+    read_for_source(config, episode, None)
+}
+
+fn read_for_source(
+    config: &Config,
+    episode: &Episode,
+    expected_source: Option<&str>,
+) -> Result<Option<Partial>> {
     // Lock-free atomic snapshot read: writers only replace via atomic rename or
     // append newline-terminated records, and torn trailing lines are ignored.
     let path = path(config, episode);
@@ -196,6 +204,9 @@ fn read(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
         .transpose()?
         .ok_or_else(|| error(crate::t!("podcast_subtitle_invalid")))?;
     if !matches!(partial.version, 1 | 2) || partial.media != episode.media() {
+        return Ok(None);
+    }
+    if expected_source.is_some_and(|expected| partial.source != expected) {
         return Ok(None);
     }
     let tail = &data[values.byte_offset()..];
@@ -217,9 +228,7 @@ fn read(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
                 partial.windows.insert(index),
                 error(crate::t!("podcast_subtitle_invalid"))
             );
-            if let Some(end) = end {
-                partial.end_ms = Some(partial.end_ms.map_or(end, |prev| prev.max(end)));
-            }
+            partial.end_ms = end;
             partial.segments.extend(cues);
         }
     }
@@ -450,12 +459,12 @@ fn generate_range_with_decoder(
     if transcript::has_complete_or_imported(config, episode)? {
         return Ok(false);
     }
-    let mut partial = read(config, episode)?
-        .filter(|p| p.source == source(config))
-        .unwrap_or_else(|| Partial {
+    let expected_source = source(config);
+    let mut partial =
+        read_for_source(config, episode, Some(&expected_source))?.unwrap_or_else(|| Partial {
             version: 2,
             media: episode.media(),
-            source: source(config),
+            source: expected_source,
             ..Default::default()
         });
     let start_win = (from_ms.unwrap_or(0) / WINDOW).min(MAX_WINDOW_INDEX);
@@ -498,7 +507,6 @@ fn generate_range_with_decoder(
     let mut recognizer: Option<ChunkRecognizer> = None;
     let mut partial_initialized = false;
     let mut end_updated = false;
-    let mut force_compact = false;
     let mut confirmed_past_eof = false;
     let mut cursor = start_win;
 
@@ -518,7 +526,8 @@ fn generate_range_with_decoder(
         let origin = index * WINDOW;
         let start = origin.saturating_sub(CONTEXT);
         let length = origin - start + WINDOW + CONTEXT;
-        let verified = decode_verified_window(start, length, |s, len, preroll| {
+        let known_floor = known_media_floor_ms(&partial.windows, &partial.segments, partial.end_ms);
+        let verified = decode_verified_window(start, length, known_floor, |s, len, preroll| {
             decode_window(config, &input, s, len, preroll, stop)
         })
         .map_err(|e| {
@@ -538,12 +547,16 @@ fn generate_range_with_decoder(
         };
         let audio = verified.audio;
         let chunk_end = start.saturating_add(audio.duration_ms);
-        let prev_end = partial.end_ms;
-        if reconcile_end_ms(&mut partial.end_ms, chunk_end, verified.confirmed_end_ms) {
+        if reconcile_end_ms(
+            &mut partial.end_ms,
+            &partial.windows,
+            &partial.segments,
+            chunk_end,
+            verified.confirmed_end_ms,
+        )
+        .map_err(|e| e.context(crate::t!("podcast_subtitle_window_failed")))?
+        {
             end_updated = true;
-            if prev_end.is_some() && partial.end_ms.is_none() {
-                force_compact = true;
-            }
         }
         let req_from = from_ms.unwrap_or(0);
         if chunk_end <= origin
@@ -598,14 +611,7 @@ fn generate_range_with_decoder(
             store.podcast_episode(&episode.id)?.media() == episode.media(),
             error(crate::t!("podcast_subtitle_changed"))
         );
-        if force_compact {
-            merge(&mut partial.segments, received);
-            partial.windows.insert(index);
-            save(config, episode, &partial)?;
-            force_compact = false;
-        } else {
-            save_window(config, episode, &mut partial, index, received)?;
-        }
+        save_window(config, episode, &mut partial, index, received)?;
         end_updated = false;
         cursor = index.saturating_add(1);
     }
@@ -664,12 +670,12 @@ fn generate_with_decoder(
 ) -> Result<serde_json::Value> {
     let episode = &captions.episode;
     let _partial_lock = try_lock_partial(config, episode)?;
-    let mut partial = read(config, episode)?
-        .filter(|p| p.source == source(config))
-        .unwrap_or_else(|| Partial {
+    let expected_source = source(config);
+    let mut partial =
+        read_for_source(config, episode, Some(&expected_source))?.unwrap_or_else(|| Partial {
             version: 2,
             media: episode.media(),
-            source: source(config),
+            source: expected_source,
             ..Default::default()
         });
     if !partial.segments.is_empty() {
@@ -690,7 +696,6 @@ fn generate_with_decoder(
     save(config, episode, &partial)?;
     let mut past_eof_window: Option<u64> = None;
     let mut end_updated = false;
-    let mut force_compact = false;
     while let Some(index) =
         partial.next_bounded(captions.position.load(Ordering::Relaxed), past_eof_window)
     {
@@ -707,7 +712,8 @@ fn generate_with_decoder(
         let start = origin.saturating_sub(CONTEXT);
         let length = origin - start + WINDOW + CONTEXT;
         progress.store(origin, Ordering::Relaxed);
-        let verified = decode_verified_window(start, length, |s, len, preroll| {
+        let known_floor = known_media_floor_ms(&partial.windows, &partial.segments, partial.end_ms);
+        let verified = decode_verified_window(start, length, known_floor, |s, len, preroll| {
             decode_window(config, &input, s, len, preroll, stop)
         })
         .map_err(|e| {
@@ -722,12 +728,16 @@ fn generate_with_decoder(
         };
         let audio = verified.audio;
         let chunk_end = start.saturating_add(audio.duration_ms);
-        let prev_end = partial.end_ms;
-        if reconcile_end_ms(&mut partial.end_ms, chunk_end, verified.confirmed_end_ms) {
+        if reconcile_end_ms(
+            &mut partial.end_ms,
+            &partial.windows,
+            &partial.segments,
+            chunk_end,
+            verified.confirmed_end_ms,
+        )
+        .map_err(|e| e.context(crate::t!("podcast_subtitle_window_failed")))?
+        {
             end_updated = true;
-            if prev_end.is_some() && partial.end_ms.is_none() {
-                force_compact = true;
-            }
         }
         if chunk_end <= origin {
             past_eof_window = Some(past_eof_window.map_or(index, |prev| prev.min(index)));
@@ -762,14 +772,7 @@ fn generate_with_decoder(
             store.podcast_episode(&episode.id)?.media() == episode.media(),
             error(crate::t!("podcast_subtitle_changed"))
         );
-        if force_compact {
-            merge(&mut partial.segments, received);
-            partial.windows.insert(index);
-            save(config, episode, &partial)?;
-            force_compact = false;
-        } else {
-            save_window(config, episode, &mut partial, index, received)?;
-        }
+        save_window(config, episode, &mut partial, index, received)?;
         end_updated = false;
         progress.store(origin + WINDOW, Ordering::Relaxed);
     }
@@ -1523,5 +1526,70 @@ for line in sys.stdin:
         assert_eq!(ooo_complete.coverage, "complete");
         assert_eq!(ooo_complete.end_ms, Some(true_end_ms));
         assert_eq!(ooo_complete.covered_ranges_ms, vec![[0, true_end_ms]]);
+
+        // 6) Out-of-order contradiction on 120s podcast: window 4 [60s, 75s) succeeds first,
+        //    then 0..120s has window 1 return 15s with probe returning 50ms or None -> MUST error,
+        //    keep {0, 4} in partial (60..75s stays covered), and never promote to complete [0, 29050].
+        fs::remove_file(transcript::path(&config, &episode)).unwrap();
+        let long_end = 120_000u64;
+        generate_range_with_decoder(
+            &config,
+            &store,
+            &episode,
+            Some(60_000),
+            Some(75_000),
+            &stop,
+            |_, _, s, len, _, _| {
+                if s >= long_end {
+                    Ok(None)
+                } else {
+                    Ok(Some(DecodedChunk::for_test(
+                        dir.path().join(format!("l-{s}.pcm")),
+                        s,
+                        (long_end - s).min(len),
+                    )))
+                }
+            },
+            |cfg, inf, s| spawn_worker(cfg, Some(inf), s),
+        )
+        .unwrap();
+
+        for probe_ms in [Some(50u64), None] {
+            let err = generate_range_with_decoder(
+                &config,
+                &store,
+                &episode,
+                Some(0),
+                Some(120_000),
+                &stop,
+                |_, _, s, len, _, _| {
+                    if s == 14_000 {
+                        Ok(Some(DecodedChunk::for_test(
+                            dir.path().join("short-w1-ooo.pcm"),
+                            s,
+                            15_000,
+                        )))
+                    } else if s == 29_000 {
+                        Ok(probe_ms.map(|d| {
+                            DecodedChunk::for_test(dir.path().join("probe-ooo.pcm"), s, d)
+                        }))
+                    } else if s >= long_end {
+                        Ok(None)
+                    } else {
+                        Ok(Some(DecodedChunk::for_test(
+                            dir.path().join(format!("l2-{s}.pcm")),
+                            s,
+                            (long_end - s).min(len),
+                        )))
+                    }
+                },
+                |cfg, inf, s| spawn_worker(cfg, Some(inf), s),
+            );
+            assert!(err.is_err());
+            assert!(!transcript::path(&config, &episode).exists());
+            let kept = load_partial_detailed(&config, &episode).unwrap().unwrap();
+            assert!(kept.end_ms.is_none());
+            assert_eq!(kept.covered_ranges_ms, vec![[0, 15_000], [60_000, 75_000]]);
+        }
     }
 }
