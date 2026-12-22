@@ -79,6 +79,8 @@ OPML 导出在目标目录写临时文件，剔除 XML 1.0 控制字符，写入
 
 已停止录音的离线转写（`recordings transcript <ID> --transcribe`）自 `0.16.0` 起复用相同的 15 秒窗口规划与 1 秒前后解码上下文，并持久化 `<stem>.transcript.partial.json` 增量缓存。该命令持共享 `RecordingLock`（与 `recordings play` 并存）与非阻塞 `.partial.lock`，仅在存在未覆盖窗口需要推理时才获取 `InferenceLock`，全程不占 `media.lock`。FFmpeg 窗口解码在非零起点使用混合 `-ss <t> -i <input> -copyts -start_at_zero -ss <t>` 规避 Ogg Vorbis/Opus 越界 seek 回退到末尾页的问题；当窗口解码确认请求起点已越过 EOF 时直接返回 `coverage: "none"` / `status: "uncovered"`，不启动语音工作进程也不写入假覆盖。局部缓存记录并校验音频文件的磁盘指纹（`size_bytes`、`mtime_ns`、`dev`、`ino`），在推理前与推理中防止替换音频文件导致新旧字幕混拼，同时保留纯读场景在音频已移走时读取旧缓存的能力；加载器不回退不可信的数据库估算时长，显式校验片段与窗口/已知结尾的一致性以拒绝损坏缓存，纯读路径使用有界 `complete -> partial -> complete` 读取避免晋升竞态误报 `missing`。全窗覆盖后自动晋升为既有完整 v1 缓存，`recordings remove` 同步清理完整缓存、局部缓存与对应锁文件。官方 Agent Skills（`skills/radio-cli-{recording,transcript,library}`）与中英文指南（`docs/agent-skills*.md`）随 `scripts/package-release.sh` 打入三平台发布归档，并由 `tests/skills_docs.rs` 做离线 CLI 契约、调度模板与文档链接校验。
 
+自 `0.16.1` 起，播客 CLI/TUI 与录音三条分窗转写路径统一加固短读 EOF 判定：非零起点输入 `-ss` 增加 2 秒 preroll 退让（重试时 10 秒）并保留精确输出 `-ss`，避免 FFmpeg 9 解码 HE-AACv2/AAC M4A 时跳过 `start_ms` 造成短读与偏移；`decode_verified_window` 对短读做 1 秒有界探测（仅空读或 `<= 2ms` 微小尾差确认 EOF），结合惰性计算的已知覆盖下界与当次非空探测终点最多重试原窗一次，仍矛盾或截断则报错并保留已落盘 `.partial.json`。`reconcile_end_ms` 与 journal 回放（直接采用最新 `end_ms`，含 `None`）不再以 `min` 锁死，`windows_complete` 校验精确窗口数量，播客完整缓存持久化已确认 `end_ms` 且 TUI 路径仅在完整覆盖后晋升。`asr_source_key` 追加 `:v2` 后缀以使写路径在严格校验前跳过旧版污染局部缓存（纯读与当前版本仍报损坏）；`subtitles setup` 在 `--managed-python` 不被识别时自动回退 `--python-preference only-managed` 以兼容旧版 `uv`。
+
 媒体探测独占进程组，进程状态与有界输出读取共用超时。取消或超时会清理进程组。打开录音目录只等待桌面启动器，文件管理器可以继续运行。日期由 Jiff 处理，写入的 UTC 时间保留既有的 `+00:00` 偏移与小数精度。
 
 ## 后续扩展
