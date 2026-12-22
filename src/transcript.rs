@@ -551,13 +551,33 @@ fn validate_recording_segments(segments: &mut [Segment]) -> Result<()> {
     Ok(())
 }
 
-fn validate_partial_segment_windows(windows: &BTreeSet<u64>, segments: &[Segment]) -> Result<()> {
+fn validate_partial_segment_windows(
+    windows: &BTreeSet<u64>,
+    end_ms: Option<u64>,
+    segments: &[Segment],
+) -> Result<()> {
+    if let Some(end) = end_ms {
+        for &win in windows {
+            if win.saturating_mul(WINDOW) >= end {
+                return Err(corrupt_recording_cache(
+                    "recording partial window starts at or past confirmed end_ms",
+                ));
+            }
+        }
+    }
     for s in segments {
         let win = s.start_ms / WINDOW;
         let win_end = win.saturating_add(1).saturating_mul(WINDOW);
         if !windows.contains(&win) || s.end_ms > win_end {
             return Err(corrupt_recording_cache(
                 "recording partial segment lies outside covered windows",
+            ));
+        }
+        if let Some(end) = end_ms
+            && s.end_ms > end
+        {
+            return Err(corrupt_recording_cache(
+                "recording partial segment extends past confirmed end_ms",
             ));
         }
     }
@@ -685,7 +705,7 @@ fn read_recording_partial(config: &Config, record: &Recording) -> Result<Option<
         ));
     }
     validate_recording_segments(&mut partial.segments)?;
-    validate_partial_segment_windows(&partial.windows, &partial.segments)?;
+    validate_partial_segment_windows(&partial.windows, partial.end_ms, &partial.segments)?;
     Ok(Some(partial))
 }
 
@@ -693,7 +713,11 @@ fn load_recording_partial(config: &Config, record: &Recording) -> Result<Option<
     let Some(partial) = read_recording_partial(config, record)? else {
         return Ok(None);
     };
-    let end_ms = partial.end_ms.or(record.media_duration_ms);
+    // Only use confirmed EOF (`partial.end_ms`), never an unverified DB estimate
+    // (`record.media_duration_ms`): estimated durations (e.g. ADTS) must neither
+    // truncate actually processed windows nor turn uncovered open intervals into
+    // false `no_speech`.
+    let end_ms = partial.end_ms;
     let covered_ranges_ms = window_ranges_ms(&partial.windows, end_ms);
     Ok(Some(TranscriptInput {
         source: "local-asr",
@@ -974,15 +998,18 @@ fn transcribe_recording_range_with<R>(
             break;
         };
         let chunk_end = start.saturating_add(audio.duration_ms);
-        if audio.duration_ms.saturating_add(2) < length {
+        let reached_eof = audio.duration_ms.saturating_add(2) < length;
+        if reached_eof {
             let next_end = partial.end_ms.map_or(chunk_end, |prev| prev.min(chunk_end));
             if partial.end_ms != Some(next_end) {
                 partial.end_ms = Some(next_end);
                 end_updated = true;
             }
         }
-        if chunk_end <= origin {
-            // Audio ended inside the pre-window context; this window is strictly past EOF.
+        let req_from = from_ms.unwrap_or(0);
+        if chunk_end <= origin || (index == start_win && reached_eof && chunk_end <= req_from) {
+            // Audio ended before this window (or before the user's `--from`
+            // within the first window); never start ASR for out-of-range audio.
             if index == start_win {
                 confirmed_past_eof = true;
             }
@@ -1021,7 +1048,10 @@ fn transcribe_recording_range_with<R>(
             let midpoint = segment.start_ms + (segment.end_ms - segment.start_ms) / 2;
             if (origin..origin + WINDOW).contains(&midpoint) {
                 segment.start_ms = segment.start_ms.max(origin);
-                segment.end_ms = segment.end_ms.min(origin + WINDOW);
+                segment.end_ms = segment.end_ms.min(origin + WINDOW).min(chunk_end);
+                if segment.end_ms <= segment.start_ms {
+                    return Ok(());
+                }
                 validate_recording_segments(std::slice::from_mut(&mut segment))?;
                 if partial.segments.len() + received.len() >= MAX_SEGMENTS {
                     return Err(corrupt_recording_cache(
@@ -2028,6 +2058,7 @@ for line in sys.stdin:
         for (id, file, codec, fmt) in [
             ("rec-eof-mp3", "clip.mp3", "libmp3lame", None),
             ("rec-eof-ogg", "clip.ogg", "libvorbis", None),
+            ("rec-eof-opus", "clip.opus", "libopus", None),
             ("rec-eof-aac", "clip.aac", "aac", Some("adts")),
         ] {
             let path = dir.path().join(file);
@@ -2036,48 +2067,99 @@ for line in sys.stdin:
             let rec = make_recording(id, &path, size, Some(32_000));
             store.save_recording(&rec).unwrap();
 
-            let (returned, confirmed_past_eof) = transcribe_recording_range_with(
-                &config,
-                &store,
-                id,
-                Some(60_000),
-                Some(75_000),
-                &stop,
-                |cfg, p, s| {
-                    let probe = crate::recorder::probe(cfg, p, s)?;
-                    assert!(probe["streams"][0]["codec_name"].as_str().is_some());
-                    Ok(())
-                },
-                decode_chunk_optional,
-                |_, _, _| -> Result<InferenceLock> {
-                    panic!("{id}: past-EOF must never start speech recognizer")
-                },
-                |_, _, _, _| panic!("{id}: past-EOF must never recognize"),
-            )
-            .unwrap();
-            assert!(confirmed_past_eof, "{id} must confirm past EOF");
-            assert!(!recording_partial_path(&config, id).exists(), "{id}");
-            let loaded = load_recording_transcript(&config, &returned).unwrap();
-            assert!(loaded.is_none(), "{id}");
-            let page = build_page_with_eof(
-                returned.id,
-                "recording",
-                loaded,
-                &TranscriptQuery {
-                    from: Some(60_000),
-                    to: Some(75_000),
-                    ..Default::default()
-                },
-                confirmed_past_eof,
-            )
-            .unwrap();
-            assert_eq!(page.coverage, "none", "{id}");
-            assert_eq!(page.status, "uncovered", "{id}");
-            assert!(page.covered_ranges_ms.is_empty(), "{id}");
+            // Test BOTH far past-EOF ([60s, 75s)) AND intra-window past-EOF ([33s, 38s),
+            // same 15s window [30s, 45s) as the 32s end). Neither may launch ASR or write cache.
+            for (from_ms, to_ms) in [(60_000, 75_000), (33_000, 38_000)] {
+                let (returned, confirmed_past_eof) = transcribe_recording_range_with(
+                    &config,
+                    &store,
+                    id,
+                    Some(from_ms),
+                    Some(to_ms),
+                    &stop,
+                    |cfg, p, s| {
+                        let probe = crate::recorder::probe(cfg, p, s)?;
+                        assert!(probe["streams"][0]["codec_name"].as_str().is_some());
+                        Ok(())
+                    },
+                    decode_chunk_optional,
+                    |_, _, _| -> Result<InferenceLock> {
+                        panic!("{id} [{from_ms},{to_ms}): past-EOF must never start recognizer")
+                    },
+                    |_, _, _, _| panic!("{id} [{from_ms},{to_ms}): past-EOF must never recognize"),
+                )
+                .unwrap();
+                assert!(
+                    confirmed_past_eof,
+                    "{id} [{from_ms},{to_ms}) must confirm past EOF"
+                );
+                assert!(!recording_partial_path(&config, id).exists(), "{id}");
+                let loaded = load_recording_transcript(&config, &returned).unwrap();
+                assert!(loaded.is_none(), "{id}");
+                let page = build_page_with_eof(
+                    returned.id,
+                    "recording",
+                    loaded,
+                    &TranscriptQuery {
+                        from: Some(from_ms),
+                        to: Some(to_ms),
+                        ..Default::default()
+                    },
+                    confirmed_past_eof,
+                )
+                .unwrap();
+                assert_eq!(page.coverage, "none", "{id} [{from_ms},{to_ms})");
+                assert_eq!(page.status, "uncovered", "{id} [{from_ms},{to_ms})");
+                assert!(
+                    page.covered_ranges_ms.is_empty(),
+                    "{id} [{from_ms},{to_ms})"
+                );
+            }
         }
 
+        // Valid request starting at 31s (before 32s EOF) within window [30s, 45s) MUST run ASR!
+        let valid_mp3 = dir.path().join("clip.mp3");
+        let valid_size = fs::metadata(&valid_mp3).unwrap().len();
+        let valid_tail = make_recording("rec-valid-31s", &valid_mp3, valid_size, Some(32_000));
+        store.save_recording(&valid_tail).unwrap();
+        let tail_calls = std::cell::Cell::new(0usize);
+        let (_, tail_eof) = transcribe_recording_range_with(
+            &config,
+            &store,
+            &valid_tail.id,
+            Some(31_000),
+            Some(38_000),
+            &stop,
+            |_, _, _| Ok(()),
+            decode_chunk_optional,
+            |_, inf, _| Ok(inf),
+            |_, _, _, emit| {
+                tail_calls.set(tail_calls.get() + 1);
+                emit(seg(31_100, 31_900, "Final second speech"))
+            },
+        )
+        .unwrap();
+        assert!(!tail_eof);
+        assert_eq!(tail_calls.get(), 1);
+        let tail_page = build_page_with_eof(
+            valid_tail.id.clone(),
+            "recording",
+            load_recording_transcript(&config, &valid_tail).unwrap(),
+            &TranscriptQuery {
+                from: Some(31_000),
+                to: Some(38_000),
+                ..Default::default()
+            },
+            tail_eof,
+        )
+        .unwrap();
+        assert_eq!(tail_page.coverage, "partial");
+        assert_eq!(tail_page.status, "ok");
+        assert_eq!(tail_page.items.len(), 1);
+        assert_eq!(tail_page.items[0].text, "Final second speech");
+
         // Low/estimated DB duration on ADTS (e.g., 10s recorded for a 32s ADTS stream)
-        // must NOT hard-truncate legitimate [15s, 30s) transcription.
+        // must NOT hard-truncate legitimate [15s, 30s) transcription OR covered_ranges_ms.
         let adts_path = dir.path().join("clip.aac");
         let adts_size = fs::metadata(&adts_path).unwrap().len();
         let underestimated = make_recording("rec-adts-est", &adts_path, adts_size, Some(10_000));
@@ -2106,11 +2188,72 @@ for line in sys.stdin:
         .unwrap();
         assert!(!past_eof);
         assert_eq!(recognized.get(), 1);
-        let loaded = load_recording_transcript(&config, &underestimated)
-            .unwrap()
-            .unwrap();
-        assert_eq!(loaded.coverage, "partial");
-        assert_eq!(loaded.segments[0].text, "ADTS past estimate");
+        let adts_page = build_page(
+            underestimated.id.clone(),
+            "recording",
+            load_recording_transcript(&config, &underestimated).unwrap(),
+            &TranscriptQuery {
+                from: Some(15_000),
+                to: Some(30_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(adts_page.coverage, "partial");
+        assert_eq!(adts_page.status, "ok");
+        assert_eq!(adts_page.covered_ranges_ms, vec![[15_000, 30_000]]);
+        assert_eq!(adts_page.items[0].text, "ADTS past estimate");
+
+        // Silent [15s, 30s) on underestimated ADTS (DB=10s) must report no_speech (not uncovered)
+        // AND an open-ended query --from 15s (to=None, EOF unknown) must report uncovered (NOT no_speech).
+        let silent_adts = make_recording("rec-adts-silent", &adts_path, adts_size, Some(10_000));
+        store.save_recording(&silent_adts).unwrap();
+        transcribe_recording_range_with(
+            &config,
+            &store,
+            &silent_adts.id,
+            Some(15_000),
+            Some(30_000),
+            &stop,
+            |_, _, _| Ok(()),
+            decode_chunk_optional,
+            |_, inf, _| Ok(inf),
+            |_, _, _, _| Ok(()),
+        )
+        .unwrap();
+        let silent_bounded = build_page(
+            silent_adts.id.clone(),
+            "recording",
+            load_recording_transcript(&config, &silent_adts).unwrap(),
+            &TranscriptQuery {
+                from: Some(15_000),
+                to: Some(30_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(silent_bounded.coverage, "partial");
+        assert_eq!(silent_bounded.status, "no_speech");
+        assert_eq!(silent_bounded.covered_ranges_ms, vec![[15_000, 30_000]]);
+
+        // Even if DB estimate equals 30_000 (matching the partial upper bound), unknown EOF must
+        // NOT mark an open-ended query `--from 15s` as `no_speech`.
+        let mut est30 = silent_adts.clone();
+        est30.media_duration_ms = Some(30_000);
+        let silent_open = build_page(
+            est30.id.clone(),
+            "recording",
+            load_recording_transcript(&config, &est30).unwrap(),
+            &TranscriptQuery {
+                from: Some(15_000),
+                to: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(silent_open.coverage, "partial");
+        assert_eq!(silent_open.status, "uncovered");
+        assert_eq!(silent_open.covered_ranges_ms, vec![[15_000, 30_000]]);
     }
 
     #[test]
@@ -2283,6 +2426,53 @@ for line in sys.stdin:
         let err2 = load_recording_transcript(&config, &rec).unwrap_err();
         assert_eq!(
             err2.downcast_ref::<DomainError>().unwrap().code,
+            ErrorCode::SubtitleFailed
+        );
+
+        // 2b) Confirmed partial end_ms contradicting recorded windows/segments -> SubtitleFailed!
+        //     Case A: windows=[1] (starts at 15s) + cue 16-17s with end_ms=10_000.
+        fs::write(
+            &partial_path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "version": 2,
+                    "path": rec.path,
+                    "size_bytes": rec.size_bytes,
+                    "source": asr_source_key(&config),
+                    "windows": [1],
+                    "end_ms": 10000,
+                    "segments": [{"epoch": 0, "start_ms": 16000, "end_ms": 17000, "text": "Past end_ms"}]
+                })
+            ),
+        )
+        .unwrap();
+        let err_end_win = load_recording_transcript(&config, &rec).unwrap_err();
+        assert_eq!(
+            err_end_win.downcast_ref::<DomainError>().unwrap().code,
+            ErrorCode::SubtitleFailed
+        );
+
+        //     Case B: windows=[0] + end_ms=5_000 but cue extends to 6_000.
+        fs::write(
+            &partial_path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "version": 2,
+                    "path": rec.path,
+                    "size_bytes": rec.size_bytes,
+                    "source": asr_source_key(&config),
+                    "windows": [0],
+                    "end_ms": 5000,
+                    "segments": [{"epoch": 0, "start_ms": 4000, "end_ms": 6000, "text": "Cue past end_ms"}]
+                })
+            ),
+        )
+        .unwrap();
+        let err_end_cue = load_recording_transcript(&config, &rec).unwrap_err();
+        assert_eq!(
+            err_end_cue.downcast_ref::<DomainError>().unwrap().code,
             ErrorCode::SubtitleFailed
         );
 
