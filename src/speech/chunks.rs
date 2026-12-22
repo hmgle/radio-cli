@@ -195,6 +195,8 @@ impl Drop for DecodedChunk {
     }
 }
 
+const DEFAULT_SEEK_PREROLL_MS: u64 = 2_000;
+
 pub(crate) fn decode_chunk(
     config: &Config,
     input: &str,
@@ -213,6 +215,27 @@ pub(crate) fn decode_chunk_optional(
     input: &str,
     start_ms: u64,
     duration_ms: u64,
+    stop: &Arc<AtomicBool>,
+) -> Result<Option<DecodedChunk>> {
+    decode_chunk_with_preroll(
+        config,
+        input,
+        start_ms,
+        duration_ms,
+        DEFAULT_SEEK_PREROLL_MS,
+        stop,
+    )
+}
+
+/// Decodes a bounded audio window using an input-seek preroll backoff so
+/// codecs with priming/SBR preroll (e.g. AAC/HE-AACv2 under FFmpeg 9) start
+/// cleanly at `start_ms` before output `-ss` trims to the exact boundary.
+fn decode_chunk_with_preroll(
+    config: &Config,
+    input: &str,
+    start_ms: u64,
+    duration_ms: u64,
+    preroll_ms: u64,
     stop: &Arc<AtomicBool>,
 ) -> Result<Option<DecodedChunk>> {
     ensure!(
@@ -250,18 +273,22 @@ pub(crate) fn decode_chunk_optional(
         ]);
     }
     if start_ms > 0 {
-        let seek = format!("{:.3}", start_ms as f64 / 1000.);
-        // Hybrid input+output seek with preserved timestamps: fast seek for
-        // large files while preventing Ogg/Vorbis input-seek clamping past EOF.
+        let output_seek = format!("{:.3}", start_ms as f64 / 1000.);
+        let input_seek_ms = start_ms.saturating_sub(preroll_ms);
+        // Hybrid input+output seek with preserved timestamps and preroll backoff:
+        // fast seek for large files while preventing both Ogg/Vorbis input-seek
+        // clamping past EOF and AAC/HE-AAC priming skips past `start_ms`.
+        if input_seek_ms > 0 {
+            let input_seek = format!("{:.3}", input_seek_ms as f64 / 1000.);
+            command.args(["-ss", &input_seek]);
+        }
         command.args([
-            "-ss",
-            &seek,
             "-i",
             input,
             "-copyts",
             "-start_at_zero",
             "-ss",
-            &seek,
+            &output_seek,
         ]);
     } else {
         command.args(["-i", input]);
@@ -468,6 +495,62 @@ mod tests {
                 .path()
                 .extension()
                 .is_some_and(|s| s == "pcm"))
+        );
+    }
+
+    #[test]
+    fn aac_m4a_window_seeks_with_preroll_return_full_windows_and_clean_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let path = dir.path().join("sine-62s.m4a");
+        let stop = Arc::new(AtomicBool::new(false));
+        crate::process::output(
+            Command::new(&config.settings.ffmpeg)
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000",
+                    "-t",
+                    "62",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "64k",
+                ])
+                .arg(&path),
+            Duration::from_secs(15),
+            &stop,
+        )
+        .unwrap();
+        let input = path.to_str().unwrap();
+
+        for start_ms in [14_000, 29_000, 44_000] {
+            let chunk = decode_chunk_optional(&config, input, start_ms, 17_000, &stop)
+                .unwrap()
+                .unwrap();
+            assert_eq!(chunk.start_ms, start_ms);
+            assert!(
+                chunk.duration_ms.saturating_add(2) >= 17_000,
+                "start={start_ms} short-read: {}ms",
+                chunk.duration_ms
+            );
+        }
+        let tail = decode_chunk_optional(&config, input, 59_000, 17_000, &stop)
+            .unwrap()
+            .unwrap();
+        assert!(
+            (2_500..=3_500).contains(&tail.duration_ms),
+            "unexpected tail duration: {}ms",
+            tail.duration_ms
+        );
+        assert!(
+            decode_chunk_optional(&config, input, 65_000, 17_000, &stop)
+                .unwrap()
+                .is_none()
         );
     }
 }
