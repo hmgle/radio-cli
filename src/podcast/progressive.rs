@@ -526,10 +526,12 @@ fn generate_range_with_decoder(
         let origin = index * WINDOW;
         let start = origin.saturating_sub(CONTEXT);
         let length = origin - start + WINDOW + CONTEXT;
-        let known_floor = known_media_floor_ms(&partial.windows, &partial.segments, partial.end_ms);
-        let verified = decode_verified_window(start, length, known_floor, |s, len, preroll| {
-            decode_window(config, &input, s, len, preroll, stop)
-        })
+        let verified = decode_verified_window(
+            start,
+            length,
+            || known_media_floor_ms(&partial.windows, &partial.segments, partial.end_ms),
+            |s, len, preroll| decode_window(config, &input, s, len, preroll, stop),
+        )
         .map_err(|e| {
             if stop.load(Ordering::Relaxed) {
                 return e;
@@ -712,10 +714,12 @@ fn generate_with_decoder(
         let start = origin.saturating_sub(CONTEXT);
         let length = origin - start + WINDOW + CONTEXT;
         progress.store(origin, Ordering::Relaxed);
-        let known_floor = known_media_floor_ms(&partial.windows, &partial.segments, partial.end_ms);
-        let verified = decode_verified_window(start, length, known_floor, |s, len, preroll| {
-            decode_window(config, &input, s, len, preroll, stop)
-        })
+        let verified = decode_verified_window(
+            start,
+            length,
+            || known_media_floor_ms(&partial.windows, &partial.segments, partial.end_ms),
+            |s, len, preroll| decode_window(config, &input, s, len, preroll, stop),
+        )
         .map_err(|e| {
             if stop.load(Ordering::Relaxed) {
                 return e;

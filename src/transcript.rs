@@ -37,6 +37,27 @@ pub(crate) struct VerifiedWindow {
     pub confirmed_end_ms: Option<u64>,
 }
 
+fn partial_coverage_bounds(
+    windows: &BTreeSet<u64>,
+    segments: &[Segment],
+    end_ms: Option<u64>,
+) -> (Option<u64>, u64) {
+    let max_win = windows.iter().next_back().copied();
+    let win_floor = max_win.map(|w| {
+        if end_ms.is_some() {
+            w.saturating_mul(WINDOW).saturating_add(1)
+        } else {
+            w.saturating_add(1).saturating_mul(WINDOW)
+        }
+    });
+    let seg_max = segments.iter().map(|s| s.end_ms).max();
+    let floor = [win_floor, seg_max, end_ms].into_iter().flatten().max();
+    let min_consistent = seg_max
+        .unwrap_or(0)
+        .max(max_win.map_or(0, |w| w.saturating_mul(WINDOW).saturating_add(1)));
+    (floor, min_consistent)
+}
+
 /// Minimum media duration already proven by committed windows, segments, or a
 /// previously confirmed `end_ms`.
 pub(crate) fn known_media_floor_ms(
@@ -44,101 +65,76 @@ pub(crate) fn known_media_floor_ms(
     segments: &[Segment],
     end_ms: Option<u64>,
 ) -> Option<u64> {
-    let win_floor = windows.iter().next_back().map(|&w| {
-        if end_ms.is_some() {
-            w.saturating_mul(WINDOW).saturating_add(1)
-        } else {
-            w.saturating_add(1).saturating_mul(WINDOW)
-        }
-    });
-    let seg_floor = segments.iter().map(|s| s.end_ms).max();
-    [win_floor, seg_floor, end_ms].into_iter().flatten().max()
+    partial_coverage_bounds(windows, segments, end_ms).0
 }
 
-/// Decodes a window `[start, start + length)` and confirms whether any short
-/// read is a genuine EOF rather than a seek/priming truncation.
+/// Decodes a window `[start, start + length)` in at most two seek attempts
+/// (`DEFAULT_SEEK_PREROLL_MS`, then `RETRY_SEEK_PREROLL_MS` when `start > 0`)
+/// and confirms whether any short read is a genuine EOF rather than a
+/// seek/priming truncation.
 ///
-/// Full reads return immediately with zero extra probes. Short reads run a
-/// bounded probe at `start + audio.duration_ms`; if audio continues past that
-/// point (beyond `SHORT_READ_TOLERANCE_MS`) or the candidate EOF contradicts
-/// `known_floor_ms`, the original window is retried once with a wider seek
-/// preroll and errors out if the window still truncates so partial caches are
-/// preserved without writing a false `end_ms`.
+/// Full reads return immediately with zero extra probes and never evaluate
+/// `known_floor_ms`. Short or empty reads lazily evaluate `known_floor_ms` at
+/// most once; if continuing audio or `known_floor_ms` contradicts EOF, the
+/// second attempt retries with a wider seek preroll and errors out if the
+/// window still fails or truncates so partial caches stay intact.
 pub(crate) fn decode_verified_window(
     start: u64,
     length: u64,
-    known_floor_ms: Option<u64>,
+    mut known_floor_ms: impl FnMut() -> Option<u64>,
     mut decode: impl FnMut(u64, u64, u64) -> Result<Option<DecodedChunk>>,
 ) -> Result<Option<VerifiedWindow>> {
-    let mut initial = decode(start, length, DEFAULT_SEEK_PREROLL_MS)?;
-    if initial.is_none() {
-        if known_floor_ms.is_some_and(|floor| start.saturating_add(SHORT_READ_TOLERANCE_MS) < floor)
-        {
-            if start > 0 {
-                initial = decode(start, length, RETRY_SEEK_PREROLL_MS)?;
+    let prerolls: &[u64] = if start > 0 {
+        &[DEFAULT_SEEK_PREROLL_MS, RETRY_SEEK_PREROLL_MS]
+    } else {
+        &[DEFAULT_SEEK_PREROLL_MS]
+    };
+    let mut floor_cache: Option<Option<u64>> = None;
+    let mut floor = || *floor_cache.get_or_insert_with(&mut known_floor_ms);
+    let mut best_duration: Option<u64> = None;
+
+    for &preroll in prerolls {
+        let Some(audio) = decode(start, length, preroll)? else {
+            if floor().is_some_and(|f| start.saturating_add(SHORT_READ_TOLERANCE_MS) < f) {
+                continue;
             }
-            if initial.is_none() {
-                bail!(
-                    "decoded audio window returned empty before known end of media (start_ms={start}, known_floor_ms={})",
-                    known_floor_ms.unwrap()
-                );
-            }
-        } else {
             return Ok(None);
-        }
-    }
-    let audio = initial.expect("checked above");
-    if audio.duration_ms.saturating_add(SHORT_READ_TOLERANCE_MS) >= length {
-        return Ok(Some(VerifiedWindow {
-            audio,
-            confirmed_end_ms: None,
-        }));
-    }
-    let candidate_end = start.saturating_add(audio.duration_ms);
-    let candidate_consistent = known_floor_ms
-        .is_none_or(|floor| candidate_end.saturating_add(SHORT_READ_TOLERANCE_MS * 2) >= floor);
-    if candidate_consistent
-        && let Some(confirmed) = confirm_eof_at(candidate_end, &mut decode)?
-        && known_floor_ms
-            .is_none_or(|floor| confirmed.saturating_add(SHORT_READ_TOLERANCE_MS) >= floor)
-    {
-        return Ok(Some(VerifiedWindow {
-            audio,
-            confirmed_end_ms: Some(confirmed),
-        }));
-    }
-    // Either the probe proved audio continues past `candidate_end`, or the
-    // candidate EOF contradicts known higher coverage / confirmed `end_ms`.
-    // Retry the original window once with a wider input-seek preroll when `start > 0`.
-    if start > 0
-        && let Some(retry) = decode(start, length, RETRY_SEEK_PREROLL_MS)?
-    {
-        if retry.duration_ms.saturating_add(SHORT_READ_TOLERANCE_MS) >= length {
+        };
+        if audio.duration_ms.saturating_add(SHORT_READ_TOLERANCE_MS) >= length {
             return Ok(Some(VerifiedWindow {
-                audio: retry,
+                audio,
                 confirmed_end_ms: None,
             }));
         }
-        if retry.duration_ms > audio.duration_ms {
-            let retry_end = start.saturating_add(retry.duration_ms);
-            let retry_consistent = known_floor_ms
-                .is_none_or(|floor| retry_end.saturating_add(SHORT_READ_TOLERANCE_MS * 2) >= floor);
-            if retry_consistent
-                && let Some(confirmed) = confirm_eof_at(retry_end, &mut decode)?
-                && known_floor_ms
-                    .is_none_or(|floor| confirmed.saturating_add(SHORT_READ_TOLERANCE_MS) >= floor)
-            {
-                return Ok(Some(VerifiedWindow {
-                    audio: retry,
-                    confirmed_end_ms: Some(confirmed),
-                }));
-            }
+        let improved = best_duration.is_none_or(|prev| audio.duration_ms > prev);
+        best_duration = Some(best_duration.map_or(audio.duration_ms, |p| p.max(audio.duration_ms)));
+        if !improved {
+            continue;
+        }
+        let candidate_end = start.saturating_add(audio.duration_ms);
+        let known_floor = floor();
+        let candidate_consistent = known_floor
+            .is_none_or(|f| candidate_end.saturating_add(SHORT_READ_TOLERANCE_MS * 2) >= f);
+        if candidate_consistent
+            && let Some(confirmed) = confirm_eof_at(candidate_end, &mut decode)?
+            && known_floor.is_none_or(|f| confirmed.saturating_add(SHORT_READ_TOLERANCE_MS) >= f)
+        {
+            return Ok(Some(VerifiedWindow {
+                audio,
+                confirmed_end_ms: Some(confirmed),
+            }));
         }
     }
-    bail!(
-        "decoded audio window truncated before end of media (start_ms={start}, expected_ms={length}, got_ms={})",
-        audio.duration_ms
-    )
+
+    match best_duration {
+        Some(got) => bail!(
+            "decoded audio window truncated before end of media (start_ms={start}, expected_ms={length}, got_ms={got})"
+        ),
+        None => bail!(
+            "decoded audio window returned empty before known end of media (start_ms={start}, known_floor_ms={})",
+            floor().unwrap_or(0)
+        ),
+    }
 }
 
 fn confirm_eof_at(
@@ -167,17 +163,12 @@ pub(crate) fn reconcile_end_ms(
 ) -> Result<bool> {
     let next = match (*end_ms, confirmed_end_ms) {
         (prev, Some(confirmed)) => {
-            if let Some(floor) = known_media_floor_ms(windows, segments, prev)
+            let (floor, min_consistent) = partial_coverage_bounds(windows, segments, prev);
+            if let Some(floor) = floor
                 && confirmed.saturating_add(SHORT_READ_TOLERANCE_MS) < floor
             {
                 bail!("confirmed EOF ({confirmed}ms) contradicts known media coverage ({floor}ms)");
             }
-            let min_consistent = segments.iter().map(|s| s.end_ms).max().unwrap_or(0).max(
-                windows
-                    .iter()
-                    .next_back()
-                    .map_or(0, |&w| w.saturating_mul(WINDOW).saturating_add(1)),
-            );
             Some(
                 prev.map_or(confirmed, |p| p.max(confirmed))
                     .max(min_consistent),
@@ -1167,12 +1158,13 @@ fn transcribe_recording_range_with<R>(
         let origin = index * WINDOW;
         let start = origin.saturating_sub(CONTEXT);
         let length = origin - start + WINDOW + CONTEXT;
-        let known_floor = known_media_floor_ms(&partial.windows, &partial.segments, partial.end_ms);
 
-        let Some(verified) =
-            decode_verified_window(start, length, known_floor, |s, len, preroll| {
-                decode_window(config, &record.path, s, len, preroll, stop)
-            })?
+        let Some(verified) = decode_verified_window(
+            start,
+            length,
+            || known_media_floor_ms(&partial.windows, &partial.segments, partial.end_ms),
+            |s, len, preroll| decode_window(config, &record.path, s, len, preroll, stop),
+        )?
         else {
             // Nonzero seek cleanly reached EOF with zero bytes; remaining windows are past EOF.
             if index == start_win {
@@ -2721,29 +2713,44 @@ for line in sys.stdin:
             )))
         };
 
-        // 1) Full read triggers zero extra probes.
+        // 1) Full read triggers zero extra probes and never evaluates known_floor_ms.
         let mut calls = vec![];
-        let full = decode_verified_window(14_000, 17_000, None, |s, len, preroll| {
-            calls.push((s, len, preroll));
-            make(s, len)
-        })
+        let mut floor_evals = 0usize;
+        let full = decode_verified_window(
+            14_000,
+            17_000,
+            || {
+                floor_evals += 1;
+                Some(75_000)
+            },
+            |s, len, preroll| {
+                calls.push((s, len, preroll));
+                make(s, len)
+            },
+        )
         .unwrap()
         .unwrap();
         assert_eq!(full.audio.duration_ms, 17_000);
         assert!(full.confirmed_end_ms.is_none());
+        assert_eq!(floor_evals, 0);
         assert_eq!(calls, vec![(14_000, 17_000, DEFAULT_SEEK_PREROLL_MS)]);
 
         // 2) False short read (16_882ms with 2s preroll on 60s media) probes, sees
         //    continuing audio, retries with wider preroll, and recovers full 17s window.
         calls.clear();
-        let recovered = decode_verified_window(14_000, 17_000, None, |s, len, preroll| {
-            calls.push((s, len, preroll));
-            if preroll < RETRY_SEEK_PREROLL_MS {
-                make(s, 16_882)
-            } else {
-                make(s, len)
-            }
-        })
+        let recovered = decode_verified_window(
+            14_000,
+            17_000,
+            || None,
+            |s, len, preroll| {
+                calls.push((s, len, preroll));
+                if preroll < RETRY_SEEK_PREROLL_MS {
+                    make(s, 16_882)
+                } else {
+                    make(s, len)
+                }
+            },
+        )
         .unwrap()
         .unwrap();
         assert_eq!(recovered.audio.duration_ms, 17_000);
@@ -2760,44 +2767,59 @@ for line in sys.stdin:
         // 3) False short read near true EOF (30_920ms): retry recovers missing 118ms and
         //    confirms exact EOF at 30_920ms via bounded second probe.
         calls.clear();
-        let near_eof = decode_verified_window(14_000, 17_000, None, |s, len, preroll| {
-            calls.push((s, len, preroll));
-            let total = 30_920u64;
-            if s >= total {
-                return Ok(None);
-            }
-            if s == 14_000 && preroll < RETRY_SEEK_PREROLL_MS {
-                make(s, 16_802)
-            } else {
-                make(s, (total - s).min(len))
-            }
-        })
+        let near_eof = decode_verified_window(
+            14_000,
+            17_000,
+            || None,
+            |s, len, preroll| {
+                calls.push((s, len, preroll));
+                let total = 30_920u64;
+                if s >= total {
+                    return Ok(None);
+                }
+                if s == 14_000 && preroll < RETRY_SEEK_PREROLL_MS {
+                    make(s, 16_802)
+                } else {
+                    make(s, (total - s).min(len))
+                }
+            },
+        )
         .unwrap()
         .unwrap();
         assert_eq!(near_eof.audio.duration_ms, 16_920);
         assert_eq!(near_eof.confirmed_end_ms, Some(30_920));
 
         // 4) True EOF with sub-millisecond (0ms) or tiny rounding tail (<= 2ms) confirms EOF.
-        let sub_ms = decode_verified_window(14_000, 17_000, None, |s, _len, _preroll| {
-            if s == 14_000 {
-                make(s, 16_582)
-            } else {
-                assert_eq!(s, 30_582);
-                make(s, 0)
-            }
-        })
+        let sub_ms = decode_verified_window(
+            14_000,
+            17_000,
+            || None,
+            |s, _len, _preroll| {
+                if s == 14_000 {
+                    make(s, 16_582)
+                } else {
+                    assert_eq!(s, 30_582);
+                    make(s, 0)
+                }
+            },
+        )
         .unwrap()
         .unwrap();
         assert_eq!(sub_ms.confirmed_end_ms, Some(30_582));
 
-        let rounded = decode_verified_window(14_000, 17_000, None, |s, _len, _preroll| {
-            if s == 14_000 {
-                make(s, 16_997)
-            } else {
-                assert_eq!(s, 30_997);
-                make(s, 2)
-            }
-        })
+        let rounded = decode_verified_window(
+            14_000,
+            17_000,
+            || None,
+            |s, _len, _preroll| {
+                if s == 14_000 {
+                    make(s, 16_997)
+                } else {
+                    assert_eq!(s, 30_997);
+                    make(s, 2)
+                }
+            },
+        )
         .unwrap()
         .unwrap();
         assert_eq!(rounded.confirmed_end_ms, Some(30_999));
@@ -2805,14 +2827,19 @@ for line in sys.stdin:
         // 4b) Non-trivial probe tail (e.g. 50ms > 2ms) must NOT be accepted as EOF:
         //     it retries with 10s preroll and errors if retry still truncates.
         calls.clear();
-        let tail_50ms_err = decode_verified_window(14_000, 17_000, None, |s, _len, preroll| {
-            calls.push((s, _len, preroll));
-            if s == 14_000 {
-                make(s, 15_000)
-            } else {
-                make(s, 50)
-            }
-        });
+        let tail_50ms_err = decode_verified_window(
+            14_000,
+            17_000,
+            || None,
+            |s, _len, preroll| {
+                calls.push((s, _len, preroll));
+                if s == 14_000 {
+                    make(s, 15_000)
+                } else {
+                    make(s, 50)
+                }
+            },
+        );
         assert!(tail_50ms_err.is_err());
         assert_eq!(
             calls,
@@ -2824,38 +2851,81 @@ for line in sys.stdin:
         );
 
         // 4c) Candidate EOF contradicting known_floor_ms (even if probe returns None) retries
-        //     and errors if still truncated; empty read before known_floor_ms also errors.
-        let contra_err =
-            decode_verified_window(14_000, 17_000, Some(75_000), |s, _len, _preroll| {
+        //     once and errors; empty first attempt followed by contradictory short 10s retry
+        //     makes EXACTLY 2 decode attempts (no duplicate 10s retry) and evaluates floor once.
+        calls.clear();
+        floor_evals = 0;
+        let none_then_short = decode_verified_window(
+            14_000,
+            17_000,
+            || {
+                floor_evals += 1;
+                Some(75_000)
+            },
+            |s, len, preroll| {
+                calls.push((s, len, preroll));
+                if preroll == DEFAULT_SEEK_PREROLL_MS {
+                    Ok(None)
+                } else {
+                    make(s, 15_000)
+                }
+            },
+        );
+        assert!(none_then_short.is_err());
+        assert_eq!(floor_evals, 1);
+        assert_eq!(
+            calls,
+            vec![
+                (14_000, 17_000, DEFAULT_SEEK_PREROLL_MS),
+                (14_000, 17_000, RETRY_SEEK_PREROLL_MS),
+            ]
+        );
+
+        let contra_err = decode_verified_window(
+            14_000,
+            17_000,
+            || Some(75_000),
+            |s, _len, _preroll| {
                 if s == 14_000 {
                     make(s, 15_000)
                 } else {
                     Ok(None)
                 }
-            });
+            },
+        );
         assert!(contra_err.is_err());
         let empty_before_floor =
-            decode_verified_window(14_000, 17_000, Some(75_000), |_, _, _| Ok(None));
+            decode_verified_window(14_000, 17_000, || Some(75_000), |_, _, _| Ok(None));
         assert!(empty_before_floor.is_err());
 
         // 5) Unrecoverable short read (even 10s preroll truncates while probe finds audio) errors.
-        let err = decode_verified_window(14_000, 17_000, None, |s, len, _preroll| {
-            if s == 14_000 {
-                make(s, 16_882)
-            } else {
-                make(s, len)
-            }
-        });
+        let err = decode_verified_window(
+            14_000,
+            17_000,
+            || None,
+            |s, len, _preroll| {
+                if s == 14_000 {
+                    make(s, 16_882)
+                } else {
+                    make(s, len)
+                }
+            },
+        );
         assert!(err.is_err());
 
         // 6) Window 0 truncation while audio continues past candidate_end errors.
-        let err0 = decode_verified_window(0, 16_000, None, |s, len, _preroll| {
-            if s == 0 {
-                make(0, 10_000)
-            } else {
-                make(s, len)
-            }
-        });
+        let err0 = decode_verified_window(
+            0,
+            16_000,
+            || None,
+            |s, len, _preroll| {
+                if s == 0 {
+                    make(0, 10_000)
+                } else {
+                    make(s, len)
+                }
+            },
+        );
         assert!(err0.is_err());
 
         // 7) windows_complete rejects window sets containing out-of-bounds indices.
