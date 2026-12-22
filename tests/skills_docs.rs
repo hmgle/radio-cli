@@ -271,6 +271,77 @@ fn parse_git_archive_paths(script: &str) -> BTreeSet<String> {
     paths
 }
 
+fn validate_archive_dir(root: &Path, dir: &Path, count: &mut usize) -> Result<(), String> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|err| format!("failed to read archived directory {}: {err}", dir.display()))?
+        .map(|entry| {
+            entry
+                .map(|e| e.path())
+                .map_err(|err| format!("failed to read entry in {}: {err}", dir.display()))
+        })
+        .collect::<Result<_, _>>()?;
+    entries.sort();
+    for path in entries {
+        let meta = fs::metadata(&path)
+            .map_err(|err| format!("archived entry {} is unreadable: {err}", path.display()))?;
+        if meta.is_dir() {
+            validate_archive_dir(root, &path, count)?;
+        } else if meta.is_file() {
+            if meta.len() == 0 {
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                return Err(format!("archived file {:?} is empty", rel.display()));
+            }
+            *count += 1;
+        } else {
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            return Err(format!(
+                "archived entry {:?} is not a regular file or directory",
+                rel.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_release_archive_paths(root: &Path, archived: &BTreeSet<String>) -> Result<(), String> {
+    if archived.is_empty() {
+        return Err("scripts/package-release.sh git archive path list is empty".to_owned());
+    }
+    for required in [
+        "docs/agent-skills.md",
+        "docs/agent-skills.zh-CN.md",
+        "skills",
+    ] {
+        if !archived.contains(required) {
+            return Err(format!(
+                "scripts/package-release.sh git archive list missing exact path {required:?} (parsed: {archived:?})"
+            ));
+        }
+    }
+    for rel in archived {
+        let full = root.join(rel);
+        let meta = fs::metadata(&full).map_err(|err| {
+            format!("archived path {rel:?} does not exist or is unreadable: {err}")
+        })?;
+        if meta.is_file() {
+            if meta.len() == 0 {
+                return Err(format!("archived file {rel:?} is empty"));
+            }
+        } else if meta.is_dir() {
+            let mut file_count = 0usize;
+            validate_archive_dir(root, &full, &mut file_count)?;
+            if file_count == 0 {
+                return Err(format!("archived directory {rel:?} contains no files"));
+            }
+        } else {
+            return Err(format!(
+                "archived path {rel:?} is neither a regular file nor a directory"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn skills_frontmatter_rules_contracts_and_error_coverage() {
     let root = repo_root();
@@ -552,23 +623,64 @@ fn public_docs_and_skills_links_anchors_privacy_and_release_archive_paths() {
         }
     }
 
-    // Parse exact `git archive HEAD ...` path arguments in scripts/package-release.sh.
+    // Parse exact `git archive HEAD ...` path arguments in scripts/package-release.sh
+    // and verify every archived input exists and is non-empty.
     let pkg_script = read_text(&root.join("scripts/package-release.sh"));
     let archived = parse_git_archive_paths(&pkg_script);
-    for required in [
-        "docs/agent-skills.md",
-        "docs/agent-skills.zh-CN.md",
-        "skills",
-    ] {
-        assert!(
-            archived.contains(required),
-            "scripts/package-release.sh git archive list missing exact path {required:?} (parsed: {archived:?})"
-        );
-        assert!(
-            root.join(required).exists(),
-            "archived path {required:?} does not exist in repo"
-        );
-    }
+    validate_release_archive_paths(&root, &archived).unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn release_archive_path_validation_rejects_missing_and_empty_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let script = r#"
+git archive HEAD SECURITY.md \
+    docs/agent-skills.md docs/agent-skills.zh-CN.md \
+    locales/LICENSE.unicode \
+    skills | tar -x -C "$release_dir"
+"#;
+    let archived = parse_git_archive_paths(script);
+
+    let write = |rel: &str, content: &[u8]| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, content).unwrap();
+    };
+    write("SECURITY.md", b"# Security\n");
+    write("docs/agent-skills.md", b"# Skills\n");
+    write("docs/agent-skills.zh-CN.md", b"# Skills ZH\n");
+    write("locales/LICENSE.unicode", b"Unicode license\n");
+    write("skills/radio-cli-library/SKILL.md", b"# Skill\n");
+
+    assert!(validate_release_archive_paths(root, &archived).is_ok());
+
+    // Deleting a non-docs archive input must be caught.
+    fs::remove_file(root.join("SECURITY.md")).unwrap();
+    let err = validate_release_archive_paths(root, &archived).unwrap_err();
+    assert!(err.contains("SECURITY.md"), "{err}");
+    write("SECURITY.md", b"# Security\n");
+
+    // Emptying an archived regular file must be caught.
+    write("locales/LICENSE.unicode", b"");
+    let err = validate_release_archive_paths(root, &archived).unwrap_err();
+    assert!(
+        err.contains("locales/LICENSE.unicode") && err.contains("empty"),
+        "{err}"
+    );
+    write("locales/LICENSE.unicode", b"Unicode license\n");
+
+    // Emptying a file inside an archived directory must be caught.
+    write("skills/radio-cli-library/SKILL.md", b"");
+    let err = validate_release_archive_paths(root, &archived).unwrap_err();
+    assert!(err.contains("SKILL.md") && err.contains("empty"), "{err}");
+
+    // Removing all files from an archived directory must be caught.
+    fs::remove_file(root.join("skills/radio-cli-library/SKILL.md")).unwrap();
+    let err = validate_release_archive_paths(root, &archived).unwrap_err();
+    assert!(err.contains("skills") && err.contains("no files"), "{err}");
 }
 
 #[test]
