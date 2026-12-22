@@ -1,27 +1,24 @@
 # radio-cli Transcript Contract & Output Templates
 
-## Transcript Query Parameters
-
-Both `radio podcast transcript <ID>` and `radio recordings transcript <ID>`
-accept the same query flags:
+## Transcript Query Flags (`podcast transcript` & `recordings transcript`)
 
 | Flag | Default | Constraints & Notes |
 | --- | --- | --- |
-| `--from <TIME>` | omitted (start) | Seconds, `MM:SS`, or `HH:MM:SS[.ms]`; must satisfy `from < to` (else `invalid_time_range`, exit `2`) |
-| `--to <TIME>` | omitted (end) | Exclusive upper bound for window overlap (`cue.end_ms > from && cue.start_ms < to`). With `podcast transcript --transcribe`, omitting `--to` transcribes to EOF |
-| `--offset <N>` | `0` | Zero-based item offset for pagination |
-| `--limit <N>` | `100` | `1..=1000` cues per page |
-| `--format <FMT>` | `text` | `text`, `srt`, or `vtt` (used only when `--json` / `--json-v2` is not passed) |
-| `--transcribe` | `false` | Explicitly opt into decoupled offline ASR (never acquires `media.lock`) |
+| `--from <TIME>` | omitted (`0`) | Seconds, `MM:SS`, or `HH:MM:SS[.ms]`; must satisfy `from < to` (else `invalid_time_range`, exit `2`) |
+| `--to <TIME>` | omitted (EOF) | Exclusive upper bound (`cue.end_ms > from && cue.start_ms < to`). With `--transcribe`, omitting `--to` runs to EOF |
+| `--offset <N>` | `0` | Zero-based pagination offset |
+| `--limit <N>` | `100` | `1..=1000` cues per page — applies to `--format text\|srt\|vtt` as well as JSON! |
+| `--format <FMT>` | `text` | `text`, `srt`, or `vtt` (ignored with `--json`/`--json-v2`). Each page restarts SRT numbering at `1` and emits a `WEBVTT` header |
+| `--transcribe` | `false` | Opt into decoupled offline ASR (never acquires `media.lock`). Windowed on `podcast transcript` (v0.15.0+) and on `recordings transcript` (builds newer than v0.15.0; v0.15.0 transcribes the full recording before slicing) |
 
-## `TranscriptPage` JSON Schema (`data` under `--json-v2`)
+## `TranscriptPage` Schema (`data` under `--json-v2`)
 
 ```json
 {
   "id": "ep-123",
   "kind": "episode",
   "source": "local-asr",
-  "language": "auto",
+  "language": null,
   "coverage": "partial",
   "status": "ok",
   "requested_from_ms": 0,
@@ -37,94 +34,78 @@ accept the same query flags:
 }
 ```
 
-Field notes:
-- `kind`: `"episode"` for `podcast transcript`, `"recording"` for
-  `recordings transcript`.
-- `source`:
-  - Complete cache (`coverage == "complete"`): `"feed"` (RSS
-    `<podcast:transcript>` VTT/SRT), `"import"` (user-imported VTT/SRT), or
-    `"local-asr"` (finished offline/progressive ASR).
-  - Partial checkpoint (`coverage == "partial"`): `"local-asr"`.
-  - Missing (`coverage == "none"`): `null`.
-- `language`: normalized nullable string (empty and `"auto"` normalize to
-  `null` in `TranscriptPage`).
+- `kind`: `"episode"` (`podcast transcript`) or `"recording"` (`recordings transcript`).
+- `source`: `"feed" | "import" | "local-asr" | null` (`"local-asr"` for partial checkpoints; `null` when `coverage == "none"`).
+- `language`: normalized nullable string (`""` and `"auto"` normalize to `null`).
 
 ## `coverage` × `status` Decision Matrix
 
-`status` is computed from `total` (matching cues in `[from, to)`), **not**
-`len(items)`. If `status == "ok"` with `items: []` and `total > 0`, your
-`offset >= total` — fix pagination rather than claiming an empty window.
+`status` depends on `total` (all cues matching `[from, to)`), not `len(items)`.
+If `status == "ok"` with `items: []` and `total > 0`, `offset >= total`.
+`coverage: "complete"` means the cache is complete, **not** that a single page
+returned all `total` cues — always check `has_more`!
 
 | `coverage` | `status` | Meaning | Required Agent Behavior |
 | --- | --- | --- | --- |
-| `complete` | `ok` (`total > 0`) | Full captions cached with matching cues | Answer/summarize normally with `[MM:SS]` citations (re-check `offset < total` if `items` is empty). |
-| `complete` | `ok` (`total == 0`) | Covered window for `source: "feed"` or `"import"` containing 0 cues | Report that full captions exist and contain no caption lines in that interval (do **not** claim silence or missing cache). |
-| `complete` | `no_speech` | `source: "local-asr"` covered the window and detected no speech | Report silence / music / no speech detected. |
-| `complete` | `uncovered` | `requested_from_ms >= end_ms` (past EOF) | Report that the requested start time is past the end of the episode/recording; do **not** suggest re-transcribing. |
-| `partial` | `ok` (`total > 0`) | At least one cue matched, **even if only part of the requested window is covered** | Answer from returned cues **and** compare `[requested_from_ms, requested_to_ms]` against `covered_ranges_ms` to disclose any uncovered gaps. |
-| `partial` | `no_speech` | Requested window is fully covered by a partial `local-asr` checkpoint with 0 cues | Report silence / no speech detected in that covered interval, and note overall `coverage` is `partial`. |
-| `partial` | `uncovered` | `total == 0` and requested window is past EOF or not fully covered by `covered_ranges_ms` | Check `covered_ranges_ms` and duration first: if past EOF, report past-EOF; otherwise report the uncovered gap alongside cached ranges and offer `--transcribe` (if authorized) or VTT/SRT import. |
-| `none` | `missing` | No cached transcript exists (and for podcasts, no supported feed transcript was available) | Report clearly that no captions are cached; offer `--transcribe` or `--file` import when appropriate. |
+| `complete` | `ok` (`total > 0`) | Full captions cached with matching cues | Paginate by `has_more`, verify `collected == total`, cite `[MM:SS]` |
+| `complete` | `ok` (`total == 0`) | `"feed"`/`"import"` window with 0 cues | Report no caption lines in that interval (neither silence nor missing cache) |
+| `complete` | `no_speech` | `"local-asr"` covered window with 0 cues | Report silence / music / no speech detected |
+| `complete` | `uncovered` | `requested_from_ms >= end_ms` (past EOF) | Report past-EOF; do not suggest re-transcribing |
+| `partial` | `ok` (`total > 0`) | At least one cue matched, even if part of window is uncovered | Answer from cues and compare `[requested_from_ms, requested_to_ms]` against `covered_ranges_ms` to disclose gaps |
+| `partial` | `no_speech` | Requested window fully covered by partial `"local-asr"` with 0 cues | Report silence in that covered interval and note overall `coverage` is `partial` |
+| `partial` | `uncovered` | `total == 0` and past EOF or not fully covered by `covered_ranges_ms` | Separate past-EOF from uncovered gaps using `covered_ranges_ms` and duration |
+| `none` | `missing` | No cached (or feed-supplied) captions | Report missing captions; offer `--transcribe` or `--file` import when appropriate |
 
-## Caption & Speech CLI Command Matrix
+## Paginated Export Rules (`text` / `srt` / `vtt`)
 
-| Action | Command (`radio --json-v2 ...`) | Output `data` | Locks Acquired |
+1. Do **not** assume `radio podcast transcript <ID> --format srt` exports the
+   whole episode: default `--limit` is `100` (e.g., 101 cues outputs only 100).
+2. For reliable full export:
+   - Query `radio --json-v2 <podcast|recordings> transcript <ID> --limit 1000 --offset 0`,
+     looping `--offset += len(data.items)` while `data.has_more == true`.
+   - Confirm `collected.len() == data.total` (and disclose `coverage`/`covered_ranges_ms`
+     if `partial`).
+   - Format the merged cue list with continuous SRT indices (`1..=N`) or a
+     single `WEBVTT` header at the top of the file.
+
+## Caption & Speech CLI Matrix
+
+| Action | Command (`radio --json-v2 ...`) | Output `data` | Locks |
 | --- | --- | --- | --- |
-| Read podcast transcript | `podcast transcript <ID> [--from T] [--to T] [--offset N] [--limit N]` | `TranscriptPage` | None (lock-free snapshot read on `.partial.json`; fetches feed VTT/SRT if declared & uncached) |
-| Windowed offline podcast ASR | `podcast transcript <ID> --from T --to T --transcribe` | `TranscriptPage` | `InferenceLock` (concurrency 1) + nonblocking `.partial.lock` + shared `EpisodeAudioLock` (if local download exists). Never acquires `media.lock`. |
-| Fetch/count podcast captions | `podcast subtitles <ID>` | `{id, segments}` | None |
-| Import podcast VTT/SRT | `podcast subtitles <ID> --file <PATH>` | `{id, segments}` | Full cache `.lock` (`OverwritePolicy::Replace`) |
-| Whole-episode podcast ASR | `podcast subtitles <ID> --transcribe` | `{id, segments}` | `InferenceLock` + shared `EpisodeAudioLock`; acquires `media.lock` **only** if missing local audio must be downloaded first |
-| Read recording transcript | `recordings transcript <ID> [--from T] [--to T] [--offset N] [--limit N]` | `TranscriptPage` | None |
-| Offline recording ASR | `recordings transcript <ID> --transcribe [...]` | `TranscriptPage` | Shared `RecordingLock` + `InferenceLock` (never acquires `media.lock`) |
-| Check speech readiness | `subtitles doctor` | `{runtime, model, ready}` | Shared `resources.lock` |
-| Setup Python 3.12 runtime | `subtitles setup` | `{runtime, ready}` | Exclusive `resources.lock` |
-| List speech models | `subtitles models list` | `[{id, bytes, license, license_url, present}]` | Shared `resources.lock` (size/type check only) |
-| Install/repair model + VAD | `subtitles models install <ID>` | `{id, removed: false}` | Exclusive `resources.lock` (resumable `.part` + SHA-256) |
-| Verify model + VAD SHA-256 | `subtitles models verify <ID>` | `{id, removed: false}` | Shared `resources.lock` |
-| Remove model (keeps VAD) | `subtitles models remove <ID>` | `{id, removed: true}` | Exclusive `resources.lock` |
+| Read podcast transcript | `podcast transcript <ID> [QUERY]` | `TranscriptPage` | None (lock-free `.partial.json` snapshot; fetches declared feed VTT/SRT if uncached) |
+| Windowed podcast ASR | `podcast transcript <ID> --from T --to T --transcribe` | `TranscriptPage` | `.partial.lock` (nonblocking) + `InferenceLock` (when uncovered windows exist) + shared `EpisodeAudioLock` (if downloaded). No `media.lock`. |
+| Fetch/count captions | `podcast subtitles <ID>` | `{id, segments}` | None |
+| Import VTT/SRT | `podcast subtitles <ID> --file <PATH>` | `{id, segments}` | Full cache `.lock` (`Replace`) |
+| Whole-episode podcast ASR | `podcast subtitles <ID> --transcribe` | `{id, segments}` | `InferenceLock` + shared `EpisodeAudioLock`; acquires `media.lock` **only** if missing audio must be downloaded |
+| Read recording transcript | `recordings transcript <ID> [QUERY]` | `TranscriptPage` | None (lock-free snapshot of complete or `.partial.json` cache) |
+| Offline recording ASR | `recordings transcript <ID> [QUERY] --transcribe` | `TranscriptPage` | Shared `RecordingLock` (coexists with `recordings play`) + nonblocking `.partial.lock` + `InferenceLock` (only when inference is needed). No `media.lock`. Windowed on builds > v0.15.0; whole-recording on v0.15.0. |
+| Speech doctor / setup / models | `subtitles doctor\|setup\|models list\|install\|verify\|remove` | JSON object/array | `resources.lock` (shared for read/verify, exclusive for setup/install/remove) |
 
 ## Speech Model Presets
 
-| Model ID | Approx. Size (incl. VAD) | Languages / Notes |
+| Model ID | Approx. Size (incl. VAD) | Notes |
 | --- | --- | --- |
-| `sensevoice-small-int8` | ~240 MB | Default; Mandarin, Cantonese, English, Japanese, Korean; emits punctuation + ITN |
-| `sensevoice-small-yue-int8` | ~242 MB | Cantonese-only WenetSpeech-Yue fine-tune (legacy compatibility; no punctuation/ITN) |
-| `qwen3-asr-0.6b-int8` | ~988 MB + VAD | Broader multilingual recognition; higher disk and RAM footprint |
+| `sensevoice-small-int8` | ~240 MB | Default; zh/yue/en/ja/ko with punctuation + ITN |
+| `sensevoice-small-yue-int8` | ~242 MB | Cantonese-only legacy preset (no punctuation/ITN) |
+| `qwen3-asr-0.6b-int8` | ~988 MB + VAD | Broader multilingual recognition; higher RAM/disk |
 
-Supported local ASR runtime platforms: Linux glibc `x86_64`, macOS `x86_64`,
-and macOS `arm64` (pure musl Linux is unsupported).
+Supported local ASR platforms: Linux glibc `x86_64`, macOS `x86_64`, macOS `arm64`.
 
 ## Subtitle & Transcript Error Codes
 
-| `error.code` | Exit | Params | Meaning & Agent Action |
+| `error.code` | Exit | Params | Meaning & Action |
 | --- | --- | --- | --- |
-| `invalid_time_range` | `2` | — | `--from >= --to` | Fix time bounds so `from < to` |
-| `subtitle_busy` | `1` | — | Cross-process `InferenceLock` (or `.partial.lock`) is held by TUI speech or another CLI ASR job | Report that speech recognition is busy; wait or retry later without killing the user's TUI |
-| `remote_seek_unsupported` | `1` | — | Remote enclosure did not return HTTP `206` with valid `Content-Range` for windowed ASR | Offer to download the episode first (`radio podcast download <ID>`), then run offline ASR |
-| `recording_in_use` | `1` | — | Recording is active, `finalizing`, or `recovery_pending` | Wait for recording to stop or run `recordings recover` first |
-| `recording_not_transcribable` | `1` | `id`, `status` | Recording is not `complete`/`interrupted` or audio file is missing/empty | Inspect `recordings info <ID>` |
-| `subtitle_runtime` | `1` | — | Isolated speech runtime missing or broken | Offer to run `radio subtitles setup` (with user consent) |
-| `subtitle_model` | `1` | `id` | Unknown or uninstalled model preset | Check `subtitles models list`; offer `subtitles models install <ID>` |
-| `subtitle_integrity` | `1` | `id`, `path` | SHA-256 verification failed or file corrupted | Offer `subtitles models verify <ID>` / reinstall |
-| `subtitle_platform` | `1` | `platform` | Host OS/arch/libc unsupported for local speech runtime | Explain platform limitation; rely on feed/imported VTT/SRT |
-| `subtitle_space` | `1` | `available`, `required` | Insufficient free disk space (bytes, incl. 64 MiB reserve) | Report required vs. available bytes |
-| `subtitle_settings` | `1` | — | Invalid `[subtitles]` config | Check `config.toml` `[subtitles]` section |
-| `subtitle_failed` | `1` | `detail` | Corrupt transcript cache or worker failure | Report detail honestly; never treat corrupt cache as `missing` |
-| `podcast_failed` | `1` | `detail` | Episode not found, ambiguous title, invalid VTT/SRT, enclosure changed, or download busy | Inspect `detail`; resolve exact episode UUID |
-| `media_busy` | `4` | — | Only possible on `podcast subtitles --transcribe` when missing audio must be downloaded while TUI holds `media.lock` | Use windowed `podcast transcript --from ... --to ... --transcribe` instead, or wait for TUI to close |
+| `invalid_time_range` | `2` | — | `--from >= --to`; fix bounds |
+| `subtitle_busy` | `1` | — | `InferenceLock` or `.partial.lock` held by TUI speech or another CLI ASR job; wait instead of killing TUI |
+| `remote_seek_unsupported` | `1` | — | Remote podcast enclosure lacks HTTP `206` + valid `Content-Range`; offer `podcast download <ID>` first |
+| `recording_in_use` | `1` | — | Recording is active, `finalizing`, `recovery_pending`, or holds exclusive `RecordingLock` |
+| `recording_not_transcribable` | `1` | `id`, `status` | Recording not `complete`/`interrupted` or audio file missing/empty |
+| `subtitle_runtime` / `subtitle_model` / `subtitle_integrity` / `subtitle_platform` / `subtitle_space` / `subtitle_settings` | `1` | `id`/`path`/`platform`/`available`/`required` | Speech setup, model, SHA-256, platform, disk space, or `[subtitles]` config failure |
+| `subtitle_failed` | `1` | `detail` | Corrupt complete/partial cache or worker error (never treat as `missing`) |
+| `podcast_failed` | `1` | `detail` | Missing episode, ambiguous title, invalid VTT/SRT, changed enclosure, or download busy |
+| `media_busy` | `4` | — | Only possible on `podcast subtitles --transcribe` when missing audio must be downloaded while TUI holds `media.lock` |
 
-## Structured Output Templates
+## Output Templates
 
-### A. Time-Window Excerpt / Recap
-- **Source**: `<Show> — <Episode>` (or `<Station> · <Recording ID>`) · window `[from–to]`
-- **Coverage**: `<coverage>` (`<source>`, `status: <status>`) — list uncovered sub-ranges if `partial`
-- **Summary**: 2–4 concise sentences answering the question
-- **Key Quotes**: `[MM:SS]` verbatim or lightly cleaned excerpts
-
-### B. Full-Episode / Recording Notes
-- **Metadata**: Title, Show/Station, Duration, Transcript `source` & `coverage`
-- **TL;DR**: 3–5 crisp bullets
-- **Timeline Breakdown**: `[MM:SS]` topic heading + key takeaways
-- **Entities & References**: People, papers, repositories, books, or tools mentioned with `[MM:SS]`
-- **Gaps / Caveats**: Disclose uncovered ranges (`partial`) or recording `reconnects > 0`
+- **Excerpt Recap:** Source + window `[from–to]`, Coverage (`<coverage>` / `<source>` / `<status>` + gaps if partial), 2–4 sentence summary, `[MM:SS]` quotes.
+- **Full Notes:** Metadata (title, show/station, duration, `source`, `coverage`), 3–5 bullet TL;DR, `[MM:SS]` timeline sections, entities/references, and explicit gaps or recording `reconnects > 0` caveats.

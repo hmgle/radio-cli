@@ -254,7 +254,7 @@ Playback, recording, and diagnostics:
 | `radio record <UUID> [--duration D \| --until RFC3339] [--id UUID] [--output-dir DIR]` | Record a saved station concurrently without blocking the TUI |
 | `radio recordings list [PAGE]` | List recording records |
 | `radio recordings info <ID>` | Print one recording's full JSON metadata |
-| `radio recordings transcript <ID> [OPTIONS] [--transcribe]` | Read cached recording captions or run offline ASR on a stopped recording |
+| `radio recordings transcript <ID> [OPTIONS] [--transcribe]` | Read cached recording captions or run windowed offline ASR on a stopped recording |
 | `radio recordings recover` | Retry pending finalization of interrupted recordings |
 | `radio recordings play <ID>` | Play a recording |
 | `radio recordings remove <ID> [--index-only]` | Delete a recording and its files (or index only) plus derived transcript cache |
@@ -293,7 +293,7 @@ radio play 'https://www.xiaoyuzhoufm.com/episode/<episode-id>'
 radio station add "My Station" https://example.com/live \
   --backup-url https://example.com/backup
 radio record <UUID> --duration 30m --output-dir ./recordings
-radio record <UUID> --until 2026-12-22T22:00:00+08:00 --id "$(uuidgen)"
+radio record <UUID> --until 2026-12-23T22:00:00+08:00 --id "$(uuidgen | tr '[:upper:]' '[:lower:]')"
 radio --json-v2 recordings transcript <RECORDING_ID> --from 00:00 --to 05:00
 radio --json-v2 podcast transcript <EPISODE_ID> --from 00:00 --to 05:00
 radio --json-v2 search jazz

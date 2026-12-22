@@ -223,7 +223,7 @@ radio podcast play EPISODE_ID
 | `radio record <UUID> [--duration D \| --until RFC3339] [--id UUID] [--output-dir DIR]` | 并发录制已保存电台，不阻塞已打开的 TUI |
 | `radio recordings list [PAGE]` | 列出录音记录 |
 | `radio recordings info <ID>` | 输出单条录音的完整 JSON 元数据 |
-| `radio recordings transcript <ID> [OPTIONS] [--transcribe]` | 读取已缓存的录音字幕，或对已停止录音执行离线 ASR |
+| `radio recordings transcript <ID> [OPTIONS] [--transcribe]` | 读取已缓存的录音字幕，或对已停止录音执行分段离线 ASR |
 | `radio recordings recover` | 重试中断录音的待收尾发布 |
 | `radio recordings play <ID>` | 播放录音 |
 | `radio recordings remove <ID> [--index-only]` | 删除录音及文件（或仅删索引）并清理派生字幕缓存 |
@@ -262,7 +262,7 @@ radio play 'https://www.xiaoyuzhoufm.com/episode/<episode-id>'
 radio station add "我的电台" https://example.com/live \
   --backup-url https://example.com/backup
 radio record <UUID> --duration 30m --output-dir ./recordings
-radio record <UUID> --until 2026-12-22T22:00:00+08:00 --id "$(uuidgen)"
+radio record <UUID> --until 2026-12-23T22:00:00+08:00 --id "$(uuidgen | tr '[:upper:]' '[:lower:]')"
 radio --json-v2 recordings transcript <RECORDING_ID> --from 00:00 --to 05:00
 radio --json-v2 podcast transcript <EPISODE_ID> --from 00:00 --to 05:00
 radio --json-v2 search jazz
