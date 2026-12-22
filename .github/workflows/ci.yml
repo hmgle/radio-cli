@@ -7,9 +7,27 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+      run_full: ${{ steps.classify.outputs.run_full }}
+      package_release: ${{ steps.classify.outputs.package_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: classify
+        env:
+          CI_BEFORE_SHA: ${{ github.event.before }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 -B scripts/ci-classify.py
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -17,6 +35,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-test
+          cache-bin: false
       - name: Keep npm artifacts out of the packaged crate
         run: |
           set -euo pipefail
@@ -29,22 +51,28 @@ jobs:
       - run: cargo fmt --check
       - uses: astral-sh/setup-uv@v10.3.2
       - run: uv run --no-project --python 3.12 python tests/speech_worker.py
+      - run: python3 -B -m unittest scripts/tests/ci_classify_test.py
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - run: cargo test --all-targets --all-features --locked
-      - run: cargo test --release --test storage catalog_benchmark -- --ignored --nocapture
+
+  benchmark:
+    needs: changes
+    if: ${{ needs.changes.outputs.run_full == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-bench
+          cache-bin: false
+      - run: cargo test --profile ci-bench --locked --test storage catalog_benchmark -- --ignored --nocapture
+
   macos:
-    name: macOS (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            cross: false
-          - runner: macos-15
-            target: x86_64-apple-darwin
-            cross: true
-    runs-on: ${{ matrix.runner }}
+    name: macOS
+    needs: changes
+    if: ${{ needs.changes.outputs.run_full == 'true' }}
+    runs-on: macos-15
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       RADIO_TEST_MPV: mpv
@@ -53,57 +81,125 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: ${{ matrix.cross && format('aarch64-apple-darwin,{0}', matrix.target) || matrix.target }}
-      - if: ${{ !matrix.cross }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: macos-arm64
+          cache-bin: false
+      - name: Install runtime and packaging dependencies
         run: |
-          brew install ffmpeg-full mpv gnu-tar
-          echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
-      - if: ${{ matrix.cross }}
-        run: brew install gnu-tar
-      - if: ${{ !matrix.cross }}
-        run: |
+          set -euo pipefail
+          brew install ffmpeg mpv
+          if ! command -v gtar >/dev/null; then
+            brew install gnu-tar
+          fi
+          encoders=$(ffmpeg -hide_banner -encoders)
+          decoders=$(ffmpeg -hide_banner -decoders)
+          if ! grep -qw libmp3lame <<<"$encoders" || ! grep -qw libopus <<<"$encoders" || ! grep -qw aac <<<"$encoders" || ! grep -qw vorbis <<<"$decoders"; then
+            echo 'Standard Homebrew ffmpeg lacks a required codec; falling back to ffmpeg-full.'
+            brew install ffmpeg-full
+            ffmpeg_full_bin="$(brew --prefix ffmpeg-full)/bin"
+            echo "$ffmpeg_full_bin" >> "$GITHUB_PATH"
+            PATH="$ffmpeg_full_bin:$PATH"
+            export PATH
+          fi
           mpv --version
           ffmpeg -version
           ffprobe -version
-      - run: cargo clippy --all-targets --all-features --locked --target "${{ matrix.target }}" -- -D warnings
-      - if: ${{ !matrix.cross }}
-        run: cargo test --all-targets --all-features --locked
-      - run: scripts/package-release.sh "${{ matrix.target }}"
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --all-targets --all-features --locked
+      - run: cargo clippy --all-targets --all-features --locked --target x86_64-apple-darwin -- -D warnings
+      - name: Package macOS release archives
+        if: ${{ needs.changes.outputs.package_release == 'true' }}
+        run: |
+          set -euo pipefail
+          scripts/package-release.sh aarch64-apple-darwin
+          RADIO_HOST_BINARY=target/aarch64-apple-darwin/release/radio \
+            scripts/package-release.sh x86_64-apple-darwin
       - uses: actions/upload-artifact@v4
+        if: ${{ needs.changes.outputs.package_release == 'true' }}
         with:
-          name: package-${{ matrix.target }}
-          path: target/dist/*.tar.gz
+          name: package-macos
+          path: target/dist/radio-cli-*.tar.gz
           if-no-files-found: error
+      - name: Clean packaged artifacts before saving Rust cache
+        if: ${{ always() }}
+        run: rm -rf target/dist
+
   msrv:
+    needs: changes
+    if: ${{ needs.changes.outputs.run_full == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-msrv
+          cache-bin: false
       - run: cargo check --all-targets --all-features --locked
+
   musl:
+    needs: changes
+    if: ${{ needs.changes.outputs.run_full == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools ffmpeg mpv
-      - run: scripts/package-release.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-musl
+          cache-bin: false
+      - if: ${{ needs.changes.outputs.package_release != 'true' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          cargo check --all-targets --all-features --locked --target x86_64-unknown-linux-musl
+      - if: ${{ needs.changes.outputs.package_release == 'true' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl-tools ffmpeg mpv
+          scripts/package-release.sh
       - uses: actions/upload-artifact@v4
+        if: ${{ needs.changes.outputs.package_release == 'true' }}
         with:
           name: package-x86_64-unknown-linux-musl
-          path: target/dist/*.tar.gz
+          path: target/dist/radio-cli-*.tar.gz
           if-no-files-found: error
+      - name: Clean packaged artifacts before saving Rust cache
+        if: ${{ always() }}
+        run: rm -rf target/dist
+
   audit:
     runs-on: ubuntu-latest
+    env:
+      CARGO_AUDIT_VERSION: 0.22.2
+      CARGO_AUDIT_SHA256: 7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install cargo-audit --version 0.22.2 --locked
-      - run: cargo audit
+      - name: Install verified cargo-audit binary
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}.tgz"
+          curl -fsSL \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${CARGO_AUDIT_VERSION}/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}.tgz" \
+            -o "$archive"
+          printf '%s  %s\n' "$CARGO_AUDIT_SHA256" "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          install -Dm755 \
+            "$RUNNER_TEMP/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}/cargo-audit" \
+            "$RUNNER_TEMP/bin/cargo-audit"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: cargo-audit --version && cargo-audit audit
+
   release-artifacts:
     name: Verified release archives
-    needs: [test, macos, msrv, musl, audit]
+    needs: [changes, test, benchmark, macos, msrv, musl, audit]
+    if: ${{ needs.changes.outputs.package_release == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

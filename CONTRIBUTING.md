@@ -28,9 +28,12 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-targets --all-features --locked
 ```
 
-Formatting is checked on Linux; Clippy and tests run on Linux and both Apple
-Silicon and Intel macOS runners.
-All CI gates must pass before merge.
+Formatting is checked on Linux; full Clippy and tests run on Linux and Apple
+Silicon macOS, plus cross-architecture Clippy for `x86_64-apple-darwin` and
+`cargo check` for `x86_64-unknown-linux-musl` and the MSRV toolchain. Pure
+`docs/**` changes skip macOS, musl, MSRV, benchmark, and release archive jobs
+while still running the full Linux test suite and `cargo-audit`.
+All required CI gates must pass before merge.
 
 ## Release archives
 
@@ -46,11 +49,17 @@ The script checks the executable architecture, creates the archive, generates
 English completions and the manual, and runs `--version` and `doctor` from the
 extracted package with isolated configuration on native hosts (skipping
 foreign-architecture execution when cross-compiling `x86_64-apple-darwin` on
-Apple Silicon). Each archive includes `BUILDINFO`, English completions and the
-manual. CI cross-compiles `x86_64-apple-darwin` on `macos-15` (Apple Silicon)
-and runs full clippy/tests on Linux and Apple Silicon macOS; it only assembles
-the `release-archives` artifact and combined `SHA256SUMS` after all test, MSRV,
-packaging and audit jobs pass; publishing a GitHub Release is a separate step.
+Apple Silicon; standalone cross-packaging builds a native `dev` host binary for
+completions/man unless `RADIO_HOST_BINARY` is set). Each archive includes
+`BUILDINFO`, English completions and the manual. On non-`docs/**` `main` pushes,
+manual dispatches, and pull requests touching packaging-sensitive paths, a
+single `macos-15` runner builds `aarch64-apple-darwin` first and reuses that
+release binary when cross-compiling `x86_64-apple-darwin`; CI only assembles the
+`release-archives` artifact and combined `SHA256SUMS` after all test, benchmark,
+MSRV, packaging and audit jobs pass. Ordinary code pull requests still run all
+tests, cross-architecture Clippy, musl `cargo check`, MSRV, benchmark and audit
+while skipping release tarball assembly; publishing a GitHub Release is a
+separate step.
 
 ## Publishing a release
 
@@ -116,9 +125,11 @@ the job. Trusted publishing uses OIDC without a `NODE_AUTH_TOKEN` secret.
 - Recording tests require FFmpeg. mpv IPC tests use a null audio output and are
   skipped when mpv is unavailable; point them at a binary with
   `RADIO_TEST_MPV=/absolute/path/to/mpv` to run them locally.
-- On macOS, the Vorbis fixture needs the encoder in Homebrew's `ffmpeg-full`:
-  run `brew install ffmpeg-full mpv` and
-  `export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"` before testing.
+- On macOS, standard `brew install ffmpeg mpv` provides the codecs and player
+  used by local tests (the Ogg Vorbis cases use checked-in fixtures under
+  `tests/fixtures/`). If a custom FFmpeg build omits `libmp3lame`, `libopus`,
+  `aac`, or the `vorbis` decoder, install `ffmpeg-full` and prepend
+  `"$(brew --prefix ffmpeg-full)/bin"` to `PATH`.
 - Run `uv run --no-project --python 3.12 python tests/speech_worker.py` for
   deterministic speech-buffer tests; no models or speech packages are needed.
 - Deterministic property-based tests (`bug_history_properties`, crate-internal
