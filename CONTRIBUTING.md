@@ -52,14 +52,15 @@ foreign-architecture execution when cross-compiling `x86_64-apple-darwin` on
 Apple Silicon; standalone cross-packaging builds a native `dev` host binary for
 completions/man unless `RADIO_HOST_BINARY` is set). Each archive includes
 `BUILDINFO`, English completions and the manual. On non-`docs/**` `main` pushes,
-manual dispatches, and pull requests touching packaging-sensitive paths, a
-single `macos-15` runner builds `aarch64-apple-darwin` first and reuses that
-release binary when cross-compiling `x86_64-apple-darwin`; CI only assembles the
-`release-archives` artifact and combined `SHA256SUMS` after all test, benchmark,
-MSRV, packaging and audit jobs pass. Ordinary code pull requests still run all
-tests, cross-architecture Clippy, musl `cargo check`, MSRV, benchmark and audit
-while skipping release tarball assembly; publishing a GitHub Release is a
-separate step.
+manual dispatches, and pull requests touching packaging-sensitive paths
+(`.github/workflows/`, `scripts/`, `npm/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`,
+`build.rs`, `rust-toolchain*`), a single `macos-15` runner builds
+`aarch64-apple-darwin` first and reuses that release binary when cross-compiling
+`x86_64-apple-darwin`; CI only assembles the `release-archives` artifact and
+combined `SHA256SUMS` after all test, benchmark, MSRV, packaging and audit jobs
+pass. Ordinary code pull requests still run all tests, cross-architecture
+Clippy, musl `cargo check`, MSRV, benchmark and audit while skipping release
+tarball assembly; publishing a GitHub Release is a separate step.
 
 ## Publishing a release
 
@@ -155,6 +156,11 @@ cargo test --release --test perf_benchmarks -- --ignored --nocapture --test-thre
 # Linux only: resource sampling uses /proc.
 uv run scripts/measure_resources.py --binary target/release/radio
 ```
+
+CI runs `catalog_benchmark` with `[profile.ci-bench]` (which inherits
+`[profile.release]` but sets `lto = false` and `codegen-units = 16` for faster
+builds while keeping the P95 < 100 ms gate); use `--release` locally when
+measuring full release-profile performance.
 
 The second command builds a deterministic 200,000-station fixture and compares
 legacy SQL against current queries, reporting P50/P95 for each search and

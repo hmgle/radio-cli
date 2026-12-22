@@ -13,9 +13,7 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
-      docs_only: ${{ steps.classify.outputs.docs_only }}
-      run_full: ${{ steps.classify.outputs.run_full }}
-      package_release: ${{ steps.classify.outputs.package_release }}
+      scope: ${{ steps.classify.outputs.scope }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,7 +55,7 @@ jobs:
 
   benchmark:
     needs: changes
-    if: ${{ needs.changes.outputs.run_full == 'true' }}
+    if: ${{ needs.changes.outputs.scope != 'docs' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,7 +69,7 @@ jobs:
   macos:
     name: macOS
     needs: changes
-    if: ${{ needs.changes.outputs.run_full == 'true' }}
+    if: ${{ needs.changes.outputs.scope != 'docs' }}
     runs-on: macos-15
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -110,14 +108,14 @@ jobs:
       - run: cargo test --all-targets --all-features --locked
       - run: cargo clippy --all-targets --all-features --locked --target x86_64-apple-darwin -- -D warnings
       - name: Package macOS release archives
-        if: ${{ needs.changes.outputs.package_release == 'true' }}
+        if: ${{ needs.changes.outputs.scope != 'check' }}
         run: |
           set -euo pipefail
           scripts/package-release.sh aarch64-apple-darwin
           RADIO_HOST_BINARY=target/aarch64-apple-darwin/release/radio \
             scripts/package-release.sh x86_64-apple-darwin
       - uses: actions/upload-artifact@v4
-        if: ${{ needs.changes.outputs.package_release == 'true' }}
+        if: ${{ needs.changes.outputs.scope != 'check' }}
         with:
           name: package-macos
           path: target/dist/radio-cli-*.tar.gz
@@ -128,7 +126,7 @@ jobs:
 
   msrv:
     needs: changes
-    if: ${{ needs.changes.outputs.run_full == 'true' }}
+    if: ${{ needs.changes.outputs.scope != 'docs' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -141,7 +139,7 @@ jobs:
 
   musl:
     needs: changes
-    if: ${{ needs.changes.outputs.run_full == 'true' }}
+    if: ${{ needs.changes.outputs.scope != 'docs' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -152,20 +150,20 @@ jobs:
         with:
           shared-key: linux-musl
           cache-bin: false
-      - if: ${{ needs.changes.outputs.package_release != 'true' }}
+      - if: ${{ needs.changes.outputs.scope == 'check' }}
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y musl-tools
           cargo check --all-targets --all-features --locked --target x86_64-unknown-linux-musl
-      - if: ${{ needs.changes.outputs.package_release == 'true' }}
+      - if: ${{ needs.changes.outputs.scope != 'check' }}
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y musl-tools ffmpeg mpv
           scripts/package-release.sh
       - uses: actions/upload-artifact@v4
-        if: ${{ needs.changes.outputs.package_release == 'true' }}
+        if: ${{ needs.changes.outputs.scope != 'check' }}
         with:
           name: package-x86_64-unknown-linux-musl
           path: target/dist/radio-cli-*.tar.gz
@@ -199,7 +197,7 @@ jobs:
   release-artifacts:
     name: Verified release archives
     needs: [changes, test, benchmark, macos, msrv, musl, audit]
-    if: ${{ needs.changes.outputs.package_release == 'true' }}
+    if: ${{ needs.changes.outputs.scope != 'docs' && needs.changes.outputs.scope != 'check' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

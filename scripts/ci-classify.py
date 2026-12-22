@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Classify GitHub Actions CI scope from repository git diffs.
 
-Fail-safe by design: any manual dispatch, unknown event, missing commit,
-truncated shallow history, or diff error falls back to full build + packaging.
+Outputs a single `scope` value:
+  - `docs`: pure `docs/**` change on push or pull_request
+  - `check`: ordinary pull_request (all tests/checks, no release tarballs)
+  - `package`: full build + 3-platform release archives (main non-docs,
+    packaging-sensitive PR, workflow_dispatch, or any fail-safe fallback)
 """
 
 from __future__ import annotations
@@ -12,8 +15,12 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 ZERO_SHA = "0" * 40
+SCOPE_DOCS = "docs"
+SCOPE_CHECK = "check"
+SCOPE_PACKAGE = "package"
 
 PACKAGING_PREFIXES = (
     ".github/workflows/",
@@ -31,6 +38,11 @@ PACKAGING_EXACT = frozenset(
         "rust-toolchain.toml",
     }
 )
+
+
+class Classification(NamedTuple):
+    scope: str
+    reason: str
 
 
 def is_docs_path(path: str) -> bool:
@@ -53,10 +65,7 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
 
 
 def _commit_exists(repo: Path, rev: str) -> bool:
-    if not rev or rev == ZERO_SHA:
-        return False
-    res = _git(repo, "cat-file", "-e", f"{rev}^{{commit}}")
-    return res.returncode == 0
+    return bool(rev) and rev != ZERO_SHA and _git(repo, "cat-file", "-e", f"{rev}^{{commit}}").returncode == 0
 
 
 def _is_shallow(repo: Path) -> bool:
@@ -64,66 +73,57 @@ def _is_shallow(repo: Path) -> bool:
     return res.returncode == 0 and res.stdout.strip() == b"true"
 
 
+def _resolve_base_rev(
+    repo: Path, event: str, before: str, base_sha: str, head_sha: str
+) -> tuple[str | None, str]:
+    if event == "workflow_dispatch":
+        return None, "workflow_dispatch: full build and packaging"
+    if event not in ("push", "pull_request"):
+        return None, "unsupported event: fallback to full packaging"
+    if not _commit_exists(repo, head_sha):
+        return None, f"{event}: head commit unavailable; fallback to full packaging"
+
+    if event == "push":
+        if not _commit_exists(repo, before):
+            return None, "push: before commit missing or zero; fallback to full packaging"
+        return before, ""
+
+    if not _commit_exists(repo, base_sha):
+        return None, "pull_request: base commit unavailable; fallback to full packaging"
+    if _is_shallow(repo):
+        return None, "pull_request: shallow repository; fallback to full packaging"
+    mb = _git(repo, "merge-base", base_sha, head_sha)
+    from_rev = mb.stdout.decode("utf-8", errors="replace").strip()
+    if mb.returncode != 0 or not from_rev:
+        return None, "pull_request: merge-base unavailable; fallback to full packaging"
+    return from_rev, ""
+
+
 def _diff_paths(repo: Path, from_rev: str, to_rev: str) -> list[str] | None:
-    # --no-renames ensures cross-directory renames emit both old (deleted) and
-    # new (added) paths so a move like src/a.rs -> docs/a.md is never treated
-    # as docs-only.
-    res = _git(
-        repo,
-        "diff",
-        "--no-renames",
-        "--name-only",
-        "-z",
-        from_rev,
-        to_rev,
-    )
+    # --no-renames emits both old and new paths for cross-directory moves.
+    res = _git(repo, "diff", "--no-renames", "--name-only", "-z", from_rev, to_rev)
     if res.returncode != 0:
         return None
-    raw = res.stdout
-    if not raw:
+    if not res.stdout:
         return []
-    return [part.decode("utf-8", errors="surrogateescape") for part in raw.split(b"\0") if part]
+    return [part.decode("utf-8", errors="surrogateescape") for part in res.stdout.split(b"\0") if part]
 
 
-def classify_paths(event: str, paths: list[str]) -> dict[str, object]:
-    if not paths:
-        return {
-            "docs_only": False,
-            "run_full": True,
-            "package_release": True,
-            "reason": f"{event}: empty diff; falling back to full build",
-        }
-
+def classify_paths(event: str, paths: list[str]) -> Classification:
+    count = len(paths)
+    if count == 0:
+        return Classification(SCOPE_PACKAGE, f"{event}: empty diff; fallback to full packaging")
     if all(is_docs_path(p) for p in paths):
-        return {
-            "docs_only": True,
-            "run_full": False,
-            "package_release": False,
-            "reason": f"{event}: docs-only change ({len(paths)} path(s))",
-        }
-
+        return Classification(SCOPE_DOCS, f"{event}: docs-only change ({count} path(s))")
     if event == "pull_request":
-        sensitive = [p for p in paths if is_packaging_sensitive(p)]
-        if sensitive:
-            return {
-                "docs_only": False,
-                "run_full": True,
-                "package_release": True,
-                "reason": f"pull_request: packaging-sensitive path(s) changed ({sensitive[0]})",
-            }
-        return {
-            "docs_only": False,
-            "run_full": True,
-            "package_release": False,
-            "reason": f"pull_request: code/non-packaging change ({len(paths)} path(s))",
-        }
-
-    return {
-        "docs_only": False,
-        "run_full": True,
-        "package_release": True,
-        "reason": f"{event}: non-docs change ({len(paths)} path(s))",
-    }
+        sensitive_count = sum(1 for p in paths if is_packaging_sensitive(p))
+        if sensitive_count:
+            return Classification(
+                SCOPE_PACKAGE,
+                f"pull_request: packaging-sensitive change ({sensitive_count}/{count} path(s))",
+            )
+        return Classification(SCOPE_CHECK, f"pull_request: non-packaging change ({count} path(s))")
+    return Classification(SCOPE_PACKAGE, f"{event}: non-docs change ({count} path(s))")
 
 
 def classify_repo(
@@ -132,86 +132,17 @@ def classify_repo(
     before: str = "",
     base_sha: str = "",
     head_sha: str = "",
-) -> dict[str, object]:
-    if event == "workflow_dispatch":
-        return {
-            "docs_only": False,
-            "run_full": True,
-            "package_release": True,
-            "reason": "workflow_dispatch: always run full build and packaging",
-        }
-
-    if event not in ("push", "pull_request"):
-        return {
-            "docs_only": False,
-            "run_full": True,
-            "package_release": True,
-            "reason": f"{event or 'unknown'}: unsupported event; falling back to full build",
-        }
-
-    if not _commit_exists(repo, head_sha):
-        return {
-            "docs_only": False,
-            "run_full": True,
-            "package_release": True,
-            "reason": f"{event}: head commit unavailable locally; falling back to full build",
-        }
-
-    if event == "push":
-        if not before or before == ZERO_SHA:
-            return {
-                "docs_only": False,
-                "run_full": True,
-                "package_release": True,
-                "reason": "push: missing or zero before SHA; falling back to full build",
-            }
-        if not _commit_exists(repo, before):
-            return {
-                "docs_only": False,
-                "run_full": True,
-                "package_release": True,
-                "reason": "push: before commit missing (shallow or rewritten history); falling back to full build",
-            }
-        from_rev = before
-    else:
-        if not _commit_exists(repo, base_sha):
-            return {
-                "docs_only": False,
-                "run_full": True,
-                "package_release": True,
-                "reason": "pull_request: base commit missing locally; falling back to full build",
-            }
-        if _is_shallow(repo):
-            return {
-                "docs_only": False,
-                "run_full": True,
-                "package_release": True,
-                "reason": "pull_request: shallow repository cannot guarantee merge-base; falling back to full build",
-            }
-        mb = _git(repo, "merge-base", base_sha, head_sha)
-        if mb.returncode != 0 or not mb.stdout.strip():
-            return {
-                "docs_only": False,
-                "run_full": True,
-                "package_release": True,
-                "reason": "pull_request: merge-base unavailable; falling back to full build",
-            }
-        from_rev = mb.stdout.decode("utf-8").strip()
-
-    paths = _diff_paths(repo, from_rev, head_sha)
-    if paths is None:
-        return {
-            "docs_only": False,
-            "run_full": True,
-            "package_release": True,
-            "reason": f"{event}: git diff failed; falling back to full build",
-        }
-
-    return classify_paths(event, paths)
-
-
-def _format_bool(value: object) -> str:
-    return "true" if value else "false"
+) -> Classification:
+    try:
+        from_rev, fallback_reason = _resolve_base_rev(repo, event, before, base_sha, head_sha)
+        if from_rev is None:
+            return Classification(SCOPE_PACKAGE, fallback_reason)
+        paths = _diff_paths(repo, from_rev, head_sha)
+        if paths is None:
+            return Classification(SCOPE_PACKAGE, f"{event}: git diff failed; fallback to full packaging")
+        return classify_paths(event, paths)
+    except Exception:
+        return Classification(SCOPE_PACKAGE, "unexpected error: fallback to full packaging")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -236,18 +167,13 @@ def main(argv: list[str] | None = None) -> int:
         head_sha=args.head_sha,
     )
 
-    lines = [
-        f"docs_only={_format_bool(result['docs_only'])}",
-        f"run_full={_format_bool(result['run_full'])}",
-        f"package_release={_format_bool(result['package_release'])}",
-    ]
+    line = f"scope={result.scope}"
     if args.github_output:
         with open(args.github_output, "a", encoding="utf-8") as fh:
-            fh.write("\n".join(lines) + "\n")
+            fh.write(line + "\n")
 
-    for line in lines:
-        print(line)
-    print(f"reason={result['reason']}", file=sys.stderr)
+    print(line)
+    print(f"reason={result.reason}", file=sys.stderr)
     return 0
 
 
