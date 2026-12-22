@@ -2254,13 +2254,18 @@ fn decoupled_offline_asr_guards_concurrency_remote_seeking_and_recording_lifecyc
     save_rec("rec-pending", "interrupted", &sample_mp3, mp3_size, true);
     save_rec("rec-failed", "failed", &sample_mp3, mp3_size, false);
 
-    // Valid stopped recording sees subtitle_busy when inference lock is held (and never media_busy).
+    // Valid stopped recording sees subtitle_busy when inference lock is held (and never media_busy),
+    // including for windowed --from/--to --transcribe requests.
     let busy_rec = radio(dir.path())
         .args([
             "--json-v2",
             "recordings",
             "transcript",
             "rec-complete",
+            "--from",
+            "00:00",
+            "--to",
+            "00:15",
             "--transcribe",
         ])
         .output()
@@ -2269,6 +2274,78 @@ fn decoupled_offline_asr_guards_concurrency_remote_seeking_and_recording_lifecyc
     let busy_rec_j: serde_json::Value = serde_json::from_slice(&busy_rec.stdout).unwrap();
     assert_eq!(busy_rec_j["error"]["code"], "subtitle_busy");
     drop(inference_lock);
+
+    // Pre-seeded partial recording transcript cache supports lock-free read-only queries
+    // and skips InferenceLock when --transcribe targets an already-covered range.
+    let partial_key = format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(b"rec-complete")
+    );
+    let partial_dir = dir.path().join("recordings/transcripts");
+    fs::create_dir_all(&partial_dir).unwrap();
+    let partial_file = partial_dir.join(format!("{partial_key}.partial.json"));
+    let source_key = format!(
+        "{}:{}:{}",
+        cfg.settings.subtitles.model,
+        cfg.settings.subtitles.language,
+        cfg.settings.subtitles.max_segment_secs
+    );
+    fs::write(
+        &partial_file,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "version": 2,
+                "path": sample_mp3,
+                "size_bytes": mp3_size,
+                "source": source_key,
+                "windows": [0],
+                "end_ms": null,
+                "segments": [{"epoch": 0, "start_ms": 100, "end_ms": 900, "text": "Partial window 0"}]
+            })
+        ),
+    )
+    .unwrap();
+    let _busy_inf2 = radio_cli::speech::acquire_inference(&cfg).unwrap();
+    let cached_hit = radio(dir.path())
+        .args([
+            "--json-v2",
+            "recordings",
+            "transcript",
+            "rec-complete",
+            "--from",
+            "00:00",
+            "--to",
+            "00:15",
+            "--transcribe",
+        ])
+        .output()
+        .unwrap();
+    assert!(cached_hit.status.success());
+    let hit_j: serde_json::Value = serde_json::from_slice(&cached_hit.stdout).unwrap();
+    assert_eq!(hit_j["data"]["coverage"], "partial");
+    assert_eq!(hit_j["data"]["status"], "ok");
+    assert_eq!(hit_j["data"]["items"][0]["text"], "Partial window 0");
+    // Uncovered window 1 still fails fast with subtitle_busy while InferenceLock is held.
+    let miss_busy = radio(dir.path())
+        .args([
+            "--json-v2",
+            "recordings",
+            "transcript",
+            "rec-complete",
+            "--from",
+            "00:15",
+            "--to",
+            "00:30",
+            "--transcribe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(miss_busy.status.code(), Some(1));
+    let miss_j: serde_json::Value = serde_json::from_slice(&miss_busy.stdout).unwrap();
+    assert_eq!(miss_j["error"]["code"], "subtitle_busy");
+    drop(_busy_inf2);
+    let _ = fs::remove_file(&partial_file);
 
     // Active and recovery_pending recordings are rejected with recording_in_use.
     for id in ["rec-active", "rec-pending"] {
@@ -2313,6 +2390,131 @@ fn decoupled_offline_asr_guards_concurrency_remote_seeking_and_recording_lifecyc
     assert_eq!(failed_rec.status.code(), Some(1));
     let failed_j: serde_json::Value = serde_json::from_slice(&failed_rec.stdout).unwrap();
     assert_eq!(failed_j["error"]["code"], "recording_not_transcribable");
+
+    // First-time past-EOF --transcribe on real 32s MP3, Ogg Vorbis, Opus, and ADTS AAC recordings
+    // (both far past-EOF [60,75) and intra-window past-EOF [33,38)) confirms EOF ->
+    // status=uncovered, coverage=none, zero fake partial cache, and no subtitle_runtime error.
+    for (id, file, codec, fmt, rec_codec, container) in [
+        (
+            "rec-eof-cli-mp3",
+            "eof32.mp3",
+            "libmp3lame",
+            None,
+            "mp3",
+            "mp3",
+        ),
+        (
+            "rec-eof-cli-ogg",
+            "eof32.ogg",
+            "libvorbis",
+            None,
+            "vorbis",
+            "ogg",
+        ),
+        (
+            "rec-eof-cli-opus",
+            "eof32.opus",
+            "libopus",
+            None,
+            "opus",
+            "opus",
+        ),
+        (
+            "rec-eof-cli-aac",
+            "eof32.aac",
+            "aac",
+            Some("adts"),
+            "aac",
+            "aac",
+        ),
+    ] {
+        let clip = dir.path().join(file);
+        let mut ff = std::process::Command::new("ffmpeg");
+        ff.args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=16000",
+            "-t",
+            "32",
+            "-c:a",
+            codec,
+        ]);
+        if let Some(f) = fmt {
+            ff.args(["-f", f]);
+        }
+        let status = ff.arg(&clip).status().unwrap();
+        assert!(status.success(), "ffmpeg {codec}");
+        let clip_size = fs::metadata(&clip).unwrap().len();
+        let rec: radio_cli::model::Recording = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "stationuuid": "st-1",
+            "station_name": "Radio",
+            "source_url_resolved": "https://example.test/live",
+            "started_at": "2026-12-18T09:00:00+00:00",
+            "stopped_at": "2026-12-18T09:05:00+00:00",
+            "media_duration_ms": 32000,
+            "codec": rec_codec,
+            "container": container,
+            "path": clip,
+            "size_bytes": clip_size,
+            "status": "complete",
+            "error": null,
+            "recovery_pending": false
+        }))
+        .unwrap();
+        store.save_recording(&rec).unwrap();
+
+        for (from, to) in [("60", "75"), ("33", "38")] {
+            let out = radio(dir.path())
+                .args([
+                    "--json-v2",
+                    "recordings",
+                    "transcript",
+                    id,
+                    "--from",
+                    from,
+                    "--to",
+                    to,
+                    "--transcribe",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{id} [{from},{to}) failed: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(j["ok"], true, "{id} [{from},{to})");
+            assert_eq!(j["data"]["coverage"], "none", "{id} [{from},{to})");
+            assert_eq!(j["data"]["status"], "uncovered", "{id} [{from},{to})");
+            assert_eq!(
+                j["data"]["covered_ranges_ms"],
+                serde_json::json!([]),
+                "{id} [{from},{to})"
+            );
+            assert_eq!(
+                j["data"]["items"],
+                serde_json::json!([]),
+                "{id} [{from},{to})"
+            );
+            let key = format!(
+                "{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(id.as_bytes())
+            );
+            assert!(
+                !dir.path()
+                    .join("recordings/transcripts")
+                    .join(format!("{key}.partial.json"))
+                    .exists(),
+                "{id} [{from},{to}) must not create a fake partial cache"
+            );
+        }
+    }
 }
 
 #[test]

@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.16.0 — 2026-12-22
+
+- Add windowed offline ASR and incremental `.partial.json` caching for stopped
+  recordings (`recordings transcript <ID> --transcribe`): align `[from, to)`
+  outward to 15-second windows with 1-second decode context, decode and
+  transcribe only uncovered windows, promote to the complete v1 cache once all
+  windows are covered, and clean up all derived cache/lock files on
+  `recordings remove`.
+- Harden recording windowed ASR semantics and locking: keep shared
+  `RecordingLock` coexistence with `recordings play`, acquire `InferenceLock`
+  only when uncovered windows need inference, avoid `media.lock`, detect
+  past-EOF requests (including Ogg Vorbis/Opus/MP3/ADTS intra-window EOF via
+  hybrid `-copyts -start_at_zero` seeking) as `coverage: "none"` /
+  `status: "uncovered"` without starting a speech worker, validate on-disk
+  audio file stamps across runs and during inference while keeping read-only
+  cached queries working if the audio file was moved, handle complete/partial
+  promotion races safely, and reject corrupt partial caches explicitly.
+- Add the official Agent Skills suite (`skills/radio-cli-recording`,
+  `skills/radio-cli-transcript`, `skills/radio-cli-library`, and
+  `skills/README.md`) plus bilingual guides (`docs/agent-skills.md`,
+  `docs/agent-skills.zh-CN.md`), bundled in release archives and verified by
+  offline CLI contract, scheduler-template, and link/anchor tests.
+- Update English and Chinese user guides (`README*.md`, `docs/recording*.md`,
+  `docs/podcasts*.md`, `docs/configuration*.md`, `docs/troubleshooting*.md`,
+  `docs/json-contract*.md`) for concurrent workflows and windowed recording
+  transcription, and fix requirements badge anchors in both READMEs.
+
+### Compatibility
+
+- The database schema remains v11 and source builds require Rust 1.89 or newer.
+- Existing complete v1 recording transcript caches remain directly readable
+  without migration.
+
 ## 0.15.0 — 2026-12-19
 
 - Add non-intrusive concurrent recording and per-recording locking: standalone

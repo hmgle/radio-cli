@@ -1,6 +1,6 @@
 # JSON 输出与进程退出码
 
-[English](json-contract.md) | **简体中文**
+[English](json-contract.md) | **简体中文** · [Agent Skills 使用指南](agent-skills.zh-CN.md)
 
 需要统一的机器可读响应时，使用全局 `--json-v2`。成功时 stdout 恰好包含一个 JSON 值：
 `{"ok":true,"data":...}`。没有结果的命令返回 `null`。失败时为
@@ -180,7 +180,11 @@ CLI 字幕命令接受单集 ID 或精确的 `节目标题::单集标题`。TUI 
 （校验 `206` 与有效 `Content-Range`），对 `.partial.json` 采用非阻塞写锁与无锁快照读，
 绝不覆盖已有完整或并发导入字幕，且远端不支持 Range 定位时返回 `remote_seek_unsupported` 而不会静默下载整集。录音转写仅接受已停止且可解码的录音
 （`complete` 或已恢复的 `interrupted`），对活跃或待恢复录音返回 `recording_in_use`，
-并将结果缓存在 `data_dir` 下。
+将 `[from, to)` 向外对齐到 15 秒窗口边界（附带前后 1 秒解码上下文；省略边界时分别
+默认为起点/结尾）并仅解码推理未覆盖区间，确认越界至 EOF 时返回 `status: "uncovered"`
+且不启动 ASR 或创建假局部缓存，在推理前后校验磁盘文件指纹，对 `.partial.json` 同样
+采用非阻塞写锁与无锁快照读（仅在实际需要推理时才获取推理并发锁），补齐后提升为
+`data_dir` 下的完整缓存，并在 `recordings remove` 时一并清理完整与局部缓存文件。
 
 `podcast library` 返回与 `episodes` 相同的分页结构；行额外包含 `author`、
 `feed_title`、`queued`、`saved` 和可选的 `download_state`。`queue list` 也包含

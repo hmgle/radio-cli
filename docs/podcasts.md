@@ -1,6 +1,6 @@
 # Podcasts
 
-**English** | [简体中文](podcasts.zh-CN.md)
+**English** | [简体中文](podcasts.zh-CN.md) · [Agent Skills guide](agent-skills.md)
 
 radio-cli plays public RSS 2.0 and Atom audio enclosures. Podcasts have their
 own subscriptions, history, progress and downloads, independent of the radio

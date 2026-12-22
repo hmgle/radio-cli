@@ -309,7 +309,7 @@ pub enum RecordingAction {
         id: String,
         #[command(flatten)]
         query: crate::transcript::TranscriptQuery,
-        /// Generate local offline captions for this stopped recording if missing.
+        /// Generate local offline captions for the requested window if missing.
         #[arg(long)]
         transcribe: bool,
     },
@@ -624,13 +624,21 @@ fn run_inner(mut cli: Cli) -> Result<()> {
                 },
         } => {
             query.validate()?;
-            let record = if transcribe {
-                crate::transcript::transcribe_recording(&config, &store, &id, &stop)?
+            let (record, confirmed_past_eof) = if transcribe {
+                crate::transcript::transcribe_recording_range(
+                    &config, &store, &id, query.from, query.to, &stop,
+                )?
             } else {
-                store.recording(&id)?
+                (store.recording(&id)?, false)
             };
-            let loaded = crate::transcript::load_recording_cache(&config, &record)?;
-            let page = crate::transcript::build_page(record.id, "recording", loaded, &query)?;
+            let loaded = crate::transcript::load_recording_transcript(&config, &record)?;
+            let page = crate::transcript::build_page_with_eof(
+                record.id,
+                "recording",
+                loaded,
+                &query,
+                confirmed_past_eof,
+            )?;
             if cli.json {
                 emit(&page)?;
             } else {

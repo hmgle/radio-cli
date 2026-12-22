@@ -80,16 +80,25 @@ radio devices
 
 ## 另一个媒体会话占用了数据目录
 
-同一数据目录同时只允许一个播放、录音或 TUI 媒体会话，避免多个进程争用运行时锁和录音状态。
-该故障以状态码 4 退出。
+同一数据目录同时只允许一个 TUI、前台播放或播客下载/标记会话持有 `media.lock`，
+冲突时返回 `media_busy` 并以状态码 4 退出。
 
-关闭另一个会话，或用不同数据目录隔离并发手动会话：
+关闭另一个会话，或用不同数据目录隔离并发手动 TUI 会话：
 
 ```sh
 radio --data-dir /tmp/radio-second tui
 ```
 
-媒体会话运行时，一次性目录查询和收藏操作仍可打开数据库。
+一次性目录查询、收藏、独立 `radio record`、
+`recordings list/info/recover/remove/transcript` 以及 `podcast transcript` 均不获取
+`media.lock`，可与打开的 TUI 并行运行。单资源冲突使用独立的退出码 1 错误码：
+
+- `recording_in_use`：目标录音正在录制、播放、转写或等待恢复（`recordings recover`）。
+- `subtitle_busy`：另一个 TUI 实时/渐进字幕任务或 CLI 离线 ASR 正在持有语音推理锁（并发度 1）。
+- `remote_seek_unsupported`：远端播客分段转写（`podcast transcript --transcribe`）
+  要求源站支持 HTTP `206` Range；请先下载该单集，或改用源字幕/导入字幕。
+
+完整并发锁模型见 [Agent Skills 使用指南](agent-skills.zh-CN.md)。
 
 ## 配置修改不生效
 

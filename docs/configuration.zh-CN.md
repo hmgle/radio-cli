@@ -17,7 +17,7 @@
 | 播客下载 | `<数据目录>/podcasts/` | `<数据目录>/podcasts/` |
 | 命令历史 | `<数据目录>/command-history.json` | `<数据目录>/command-history.json` |
 | artwork 缓存 | `<数据目录>/artwork/` | `<数据目录>/artwork/` |
-| 运行时锁 | `<数据目录>/run/media.lock` | `<数据目录>/run/media.lock` |
+| 运行时锁 | `<数据目录>/run/`（`media.lock`、`speech-inference.lock`、单录音/单集锁） | `<数据目录>/run/`（`media.lock`、`speech-inference.lock`、单录音/单集锁） |
 
 解析规则：
 
@@ -252,10 +252,16 @@ radio-cli 不会改写手写配置文件或 `config.example.toml`。可变状态
   历史保留最近 1,000 次成功播放。
 - `command-history.json` 保存最多 100 条 TUI 命令；包含 URL 凭据的命令不会保存。
 - `artwork/` 是可删除、大小有上限的图片缓存。
-- `run/media.lock` 串行化播放、录音和 TUI 媒体会话。
+- `run/media.lock` 串行化 TUI、前台播放以及播客下载/标记写操作。独立
+  `radio record`、`recordings info/recover/remove/transcript` 和
+  `podcast transcript` **不获取 `media.lock`**，而是分别通过单录音锁
+  （`run/recordings/*.lock`）、跨进程语音推理并发锁（`run/speech-inference.lock`，
+  并发度 1）与单集音频锁（`run/podcast-audio/*.lock`）协调，从而与打开的 TUI 并存。
 
-同一数据目录同时只允许一个媒体会话。其他一次性查询和收藏操作仍可打开数据库。
-并发运行多个手动会话时，请为每个会话使用不同的 `--data-dir`。
+同一数据目录同时只允许一个 TUI/播放会话（`media.lock`）；目录查询、收藏、多路独立
+录音和有界字幕读取/离线转写均可与之并行运行。并发运行多个手动 TUI 会话时，请为每个
+会话使用不同的 `--data-dir`。完整锁分层说明见
+[Agent Skills 使用指南](agent-skills.zh-CN.md)。
 
 ## 直播字幕
 

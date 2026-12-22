@@ -5,7 +5,7 @@
 [![Crates.io](https://img.shields.io/crates/v/radio-cli.svg?logo=rust)](https://crates.io/crates/radio-cli)
 [![npm](https://img.shields.io/npm/v/@hmgle/radio-cli.svg?logo=npm)](https://www.npmjs.com/package/@hmgle/radio-cli)
 [![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-dea584.svg?logo=rust)](https://github.com/hmgle/radio-cli/blob/main/Cargo.toml)
-[![Linux and macOS](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-blue.svg)](#requirements)
+[![Linux and macOS](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-blue.svg)](docs/installation.md#requirements)
 [![MIT license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
@@ -20,8 +20,10 @@ required.
   [podcast guide](docs/podcasts.md).
 - Browse a catalog from [Radio Browser](https://www.radio-browser.info/), search
   locally, filter by country, language, tag, and bitrate, and play a random match.
-- Use the keyboard-first TUI or script the CLI, with legacy `--json` and stable
-  `--json-v2` output.
+- Use the keyboard-first TUI or script the CLI, with legacy `--json`, stable
+  `--json-v2` output, concurrent standalone recording, bounded transcript
+  reading, offline ASR, and built-in [Agent Skills](docs/agent-skills.md)
+  (`skills/radio-cli-*`).
 - Keep favorites, history, custom stations, settings, and recordings on your
   machine.
 - Enable optional local live subtitles with SenseVoice or Qwen3;
@@ -249,12 +251,16 @@ Playback, recording, and diagnostics:
 | Command | Purpose |
 | --- | --- |
 | `radio play <UUID\|URL>` | Play a station, HTTP(S) stream, podcast feed, or Xiaoyuzhou episode |
-| `radio record <UUID> [--duration D] [--output-dir DIR]` | Record a saved station until stopped or the duration expires |
+| `radio record <UUID> [--duration D \| --until RFC3339] [--id UUID] [--output-dir DIR]` | Record a saved station concurrently without blocking the TUI |
 | `radio recordings list [PAGE]` | List recording records |
+| `radio recordings info <ID>` | Print one recording's full JSON metadata |
+| `radio recordings transcript <ID> [OPTIONS] [--transcribe]` | Read cached recording captions or run windowed offline ASR on a stopped recording |
 | `radio recordings recover` | Retry pending finalization of interrupted recordings |
 | `radio recordings play <ID>` | Play a recording |
-| `radio recordings remove <ID> [--index-only]` | Delete a recording and its files, or only its index entry |
+| `radio recordings remove <ID> [--index-only]` | Delete a recording and its files (or index only) plus derived transcript cache |
 | `radio recordings open` | Open the recording directory |
+| `radio podcast transcript <ID> [OPTIONS] [--transcribe]` | Read bounded podcast captions or run windowed offline ASR without blocking the TUI |
+| `radio subtitles setup\|doctor\|models ...` | Manage the optional local speech runtime and models |
 | `radio devices` | List mpv audio output devices |
 | `radio doctor` | Check media tools, recording path, and free space |
 
@@ -287,6 +293,10 @@ radio play 'https://www.xiaoyuzhoufm.com/episode/<episode-id>'
 radio station add "My Station" https://example.com/live \
   --backup-url https://example.com/backup
 radio record <UUID> --duration 30m --output-dir ./recordings
+REC_ID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen) && test -n "$REC_ID" && \
+  radio record <UUID> --until "$(date -Iseconds -d '+1 hour')" --id "$(printf '%s' "$REC_ID" | tr '[:upper:]' '[:lower:]')"
+radio --json-v2 recordings transcript <RECORDING_ID> --from 00:00 --to 05:00
+radio --json-v2 podcast transcript <EPISODE_ID> --from 00:00 --to 05:00
 radio --json-v2 search jazz
 radio completions zsh > _radio
 ```
@@ -380,8 +390,12 @@ Interrupted recordings retain their partial file and can be inspected with
 publication.
 
 Pausing playback does not pause recording. Switching stations ends the current
-recording. `--duration` accepts seconds, `s`, `m`, and `h`, from 1 second to 365
-days. For formats, space checks, reconnect behavior, and recovery steps, see the
+TUI recording. Standalone `radio record` does not acquire the playback
+`media.lock`, so multiple stations can record concurrently alongside an open TUI
+using `--duration` (1 second to 365 days) or `--until <RFC3339>` and optional
+`--id <UUID>`. Inspect metadata with `radio recordings info <ID>` and read or
+transcribe finished captures with `radio recordings transcript <ID>`. For
+formats, space checks, reconnect behavior, and recovery steps, see the
 [recording guide](docs/recording.md).
 
 ## Troubleshooting
@@ -391,7 +405,7 @@ days. For formats, space checks, reconnect behavior, and recovery steps, see the
 | Missing mpv, FFmpeg, or ffprobe | Install the tools, then run `radio doctor` |
 | Empty or stale catalog | Run `radio sync`; check network and proxy settings |
 | Stream fails or there is no sound | Try the URL in mpv, check volume/mute, then run `radio devices` |
-| Another session owns the data directory | Close the other TUI/playback/recording session or use another `--data-dir` |
+| Another session owns the data directory | Close the other TUI, playback, or podcast download/mark session, or use another `--data-dir` (standalone `record` and transcript reads coexist with TUI) |
 | Config changes are ignored | Check the config path, TOML syntax, and unknown keys; restart radio-cli |
 | Session preferences or history are not saved | Close other sessions on the data directory and restart the TUI; confirm the database is writable and has space |
 | Recording is incomplete or cannot be published | Keep the `.part` file, inspect `radio recordings list`, then run `radio recordings recover` |
@@ -421,7 +435,9 @@ and the deterministic catalog benchmark.
 | --- | --- |
 | [Installation](docs/installation.md) | Requirements, npm/crates/source installs, release verification |
 | [Configuration](docs/configuration.md) | Every setting, paths, language, resume, artwork, keybindings |
-| [Recording](docs/recording.md) | Formats, files, recovery, reconnects, disk checks |
+| [Podcasts](docs/podcasts.md) | Subscriptions, discovery, queue, downloads, bookmarks, synchronized subtitles |
+| [Recording](docs/recording.md) | Formats, files, concurrent recording, recovery, reconnects, disk checks |
+| [Agent Skills](docs/agent-skills.md) | Official [Agent Skills](skills/README.md), lock layering, external schedulers, AI workflows |
 | [Troubleshooting](docs/troubleshooting.md) | Common failures, proxies, devices, exit codes |
 | [JSON contract](docs/json-contract.md) | JSON shapes and process exit codes |
 | [Changelog](CHANGELOG.md) | Release notes and compatibility changes |

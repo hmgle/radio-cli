@@ -18,9 +18,10 @@ use std::{
     },
 };
 
-const WINDOW: u64 = 15_000;
-const CONTEXT: u64 = 1_000;
-const MAX_WINDOW_INDEX: u64 = (u64::MAX - WINDOW - CONTEXT) / WINDOW;
+use crate::transcript::{
+    CONTEXT, MAX_WINDOW_INDEX, WINDOW, asr_source_key, merge_segments as merge,
+    next_window_in_range, parse_asr_language, window_ranges_ms, windows_complete,
+};
 const CACHE_LIMIT: usize = 10 * 1024 * 1024;
 
 pub(crate) struct Captions {
@@ -124,31 +125,11 @@ impl Partial {
     }
 
     fn next_in_range(&self, start_win: u64, end_win: Option<u64>) -> Option<u64> {
-        let limit = self
-            .end_ms
-            .map(|end| end.div_ceil(WINDOW).min(MAX_WINDOW_INDEX + 1));
-        let effective_end = match (end_win, limit) {
-            (Some(e), Some(l)) => Some(e.min(l)),
-            (Some(e), None) => Some(e),
-            (None, Some(l)) => Some(l),
-            (None, None) => None,
-        };
-        let mut index = start_win.min(MAX_WINDOW_INDEX);
-        while index <= MAX_WINDOW_INDEX && effective_end.is_none_or(|end| index < end) {
-            if !self.windows.contains(&index) {
-                return Some(index);
-            }
-            index += 1;
-        }
-        None
+        next_window_in_range(&self.windows, self.end_ms, start_win, end_win)
     }
 
     fn is_complete(&self) -> bool {
-        let Some(end_ms) = self.end_ms else {
-            return false;
-        };
-        let total_windows = end_ms.div_ceil(WINDOW).min(MAX_WINDOW_INDEX + 1);
-        (0..total_windows).all(|i| self.windows.contains(&i))
+        windows_complete(&self.windows, self.end_ms)
     }
 }
 
@@ -187,8 +168,7 @@ fn path(config: &Config, episode: &Episode) -> PathBuf {
     transcript::path(config, episode).with_extension("partial.json")
 }
 fn source(config: &Config) -> String {
-    let s = &config.settings.subtitles;
-    format!("{}:{}:{}", s.model, s.language, s.max_segment_secs)
+    asr_source_key(config)
 }
 fn read(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
     // Lock-free atomic snapshot read: writers only replace via atomic rename or
@@ -239,33 +219,6 @@ fn read(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
 #[cfg(test)]
 pub(super) fn load_partial(config: &Config, episode: &Episode) -> Result<Option<Vec<Segment>>> {
     Ok(read(config, episode)?.map(|p| p.segments))
-}
-
-pub(crate) fn window_ranges_ms(windows: &BTreeSet<u64>, end_ms: Option<u64>) -> Vec<[u64; 2]> {
-    let mut ranges: Vec<[u64; 2]> = Vec::new();
-    for &index in windows {
-        let start = index.saturating_mul(WINDOW);
-        let mut end = index.saturating_add(1).saturating_mul(WINDOW);
-        if let Some(limit) = end_ms {
-            if start >= limit {
-                continue;
-            }
-            end = end.min(limit);
-        }
-        if let Some(last) = ranges.last_mut()
-            && last[1] >= start
-        {
-            last[1] = last[1].max(end);
-        } else {
-            ranges.push([start, end]);
-        }
-    }
-    ranges
-}
-
-pub(crate) fn parse_asr_language(source: &str) -> Option<String> {
-    let lang = source.split(':').nth(1)?.trim();
-    (!lang.is_empty() && !lang.eq_ignore_ascii_case("auto")).then(|| lang.to_owned())
 }
 
 pub(super) fn load_partial_detailed(
@@ -634,23 +587,6 @@ pub(crate) fn generate(
     )?;
     let _ = fs::remove_file(path(config, episode));
     Ok(serde_json::json!({"id":episode.id,"segments":saved.segments.len(),"title":episode.title}))
-}
-
-fn merge(history: &mut Vec<Segment>, mut received: Vec<Segment>) {
-    received.sort_by_key(|s| (s.start_ms, s.end_ms));
-    if received.first().is_none_or(|first| {
-        history
-            .last()
-            .is_none_or(|last| (last.start_ms, last.end_ms) <= (first.start_ms, first.end_ms))
-    }) {
-        history.extend(received);
-    } else {
-        for cue in received {
-            let at =
-                history.partition_point(|s| (s.start_ms, s.end_ms) <= (cue.start_ms, cue.end_ms));
-            history.insert(at, cue);
-        }
-    }
 }
 
 #[cfg(test)]
