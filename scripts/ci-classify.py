@@ -27,6 +27,7 @@ PACKAGING_PREFIXES = (
     ".cargo/",
     "scripts/",
     "npm/",
+    "skills/",
 )
 
 PACKAGING_EXACT = frozenset(

@@ -139,6 +139,7 @@ class CiClassifyTests(unittest.TestCase):
             "scripts/package-release.sh",
             ".github/workflows/ci.yml",
             "npm/radio-cli/package.json",
+            "skills/radio-cli-library/SKILL.md",
         ]
         for idx, rel in enumerate(sensitive_paths):
             git(self.repo, "checkout", "-b", f"pr-pkg-{idx}", self.initial)

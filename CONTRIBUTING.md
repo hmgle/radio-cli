@@ -28,12 +28,12 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-targets --all-features --locked
 ```
 
-Formatting is checked on Linux; full Clippy and tests run on Linux and Apple
-Silicon macOS, plus cross-architecture Clippy for `x86_64-apple-darwin` and
-`cargo check` for `x86_64-unknown-linux-musl` and the MSRV toolchain. Pure
+Formatting is checked on Linux. Full Clippy and tests run on Linux and Apple
+Silicon macOS. CI also runs cross-architecture Clippy for `x86_64-apple-darwin`
+and `cargo check` for `x86_64-unknown-linux-musl` and the MSRV toolchain. Pure
 `docs/**` changes skip macOS, musl, MSRV, benchmark, and release archive jobs
-while still running the full Linux test suite and `cargo-audit`.
-All required CI gates must pass before merge.
+while still running the full Linux test suite and `cargo-audit`. All required CI
+gates must pass before merge.
 
 ## Release archives
 
@@ -47,20 +47,22 @@ and `doctor` checks.
 
 The script checks the executable architecture, creates the archive, generates
 English completions and the manual, and runs `--version` and `doctor` from the
-extracted package with isolated configuration on native hosts (skipping
-foreign-architecture execution when cross-compiling `x86_64-apple-darwin` on
-Apple Silicon; standalone cross-packaging builds a native `dev` host binary for
-completions/man unless `RADIO_HOST_BINARY` is set). Each archive includes
-`BUILDINFO`, English completions and the manual. On non-`docs/**` `main` pushes,
-manual dispatches, and pull requests touching packaging-sensitive paths
-(`.github/workflows/`, `scripts/`, `npm/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`,
-`build.rs`, `rust-toolchain*`), a single `macos-15` runner builds
-`aarch64-apple-darwin` first and reuses that release binary when cross-compiling
-`x86_64-apple-darwin`; CI only assembles the `release-archives` artifact and
-combined `SHA256SUMS` after all test, benchmark, MSRV, packaging and audit jobs
-pass. Ordinary code pull requests still run all tests, cross-architecture
-Clippy, musl `cargo check`, MSRV, benchmark and audit while skipping release
-tarball assembly; publishing a GitHub Release is a separate step.
+extracted package with isolated configuration on native hosts. When
+cross-compiling `x86_64-apple-darwin` on Apple Silicon, it skips
+foreign-architecture execution and builds a native `dev` host binary for
+completions and the manual unless `RADIO_HOST_BINARY` is set. Each archive
+includes `BUILDINFO`, English completions, and the manual.
+
+Full packaging runs on non-`docs/**` `main` pushes, manual dispatches, and pull
+requests touching packaging-sensitive paths (`.github/workflows/`, `scripts/`,
+`npm/`, `skills/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`, `build.rs`, and
+`rust-toolchain*`). In those runs, a single `macos-15` runner builds
+`aarch64-apple-darwin` first and reuses that binary when cross-compiling
+`x86_64-apple-darwin`. CI assembles `release-archives` and combined `SHA256SUMS`
+only after all test, benchmark, MSRV, packaging, and audit jobs pass. Ordinary
+code pull requests still run all tests, cross-architecture Clippy, musl
+`cargo check`, MSRV, benchmark, and audit while skipping release tarball
+assembly. Publishing a GitHub Release is a separate step.
 
 ## Publishing a release
 
@@ -157,9 +159,9 @@ cargo test --release --test perf_benchmarks -- --ignored --nocapture --test-thre
 uv run scripts/measure_resources.py --binary target/release/radio
 ```
 
-CI runs `catalog_benchmark` with `[profile.ci-bench]` (which inherits
-`[profile.release]` but sets `lto = false` and `codegen-units = 16` for faster
-builds while keeping the P95 < 100 ms gate); use `--release` locally when
+CI runs `catalog_benchmark` with `[profile.ci-bench]`, which inherits
+`[profile.release]` with `lto = false` and `codegen-units = 16` to speed up
+builds while keeping the P95 < 100 ms gate. Use `--release` locally when
 measuring full release-profile performance.
 
 The second command builds a deterministic 200,000-station fixture and compares

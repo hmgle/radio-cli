@@ -271,42 +271,7 @@ fn parse_git_archive_paths(script: &str) -> BTreeSet<String> {
     paths
 }
 
-fn validate_archive_dir(root: &Path, dir: &Path, count: &mut usize) -> Result<(), String> {
-    let mut entries: Vec<_> = fs::read_dir(dir)
-        .map_err(|err| format!("failed to read archived directory {}: {err}", dir.display()))?
-        .map(|entry| {
-            entry
-                .map(|e| e.path())
-                .map_err(|err| format!("failed to read entry in {}: {err}", dir.display()))
-        })
-        .collect::<Result<_, _>>()?;
-    entries.sort();
-    for path in entries {
-        let meta = fs::metadata(&path)
-            .map_err(|err| format!("archived entry {} is unreadable: {err}", path.display()))?;
-        if meta.is_dir() {
-            validate_archive_dir(root, &path, count)?;
-        } else if meta.is_file() {
-            if meta.len() == 0 {
-                let rel = path.strip_prefix(root).unwrap_or(&path);
-                return Err(format!("archived file {:?} is empty", rel.display()));
-            }
-            *count += 1;
-        } else {
-            let rel = path.strip_prefix(root).unwrap_or(&path);
-            return Err(format!(
-                "archived entry {:?} is not a regular file or directory",
-                rel.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn validate_release_archive_paths(root: &Path, archived: &BTreeSet<String>) -> Result<(), String> {
-    if archived.is_empty() {
-        return Err("scripts/package-release.sh git archive path list is empty".to_owned());
-    }
     for required in [
         "docs/agent-skills.md",
         "docs/agent-skills.zh-CN.md",
@@ -320,23 +285,20 @@ fn validate_release_archive_paths(root: &Path, archived: &BTreeSet<String>) -> R
     }
     for rel in archived {
         let full = root.join(rel);
+        if rel == "skills" {
+            if !full.is_dir() {
+                return Err(format!("archived directory {rel:?} does not exist"));
+            }
+            continue;
+        }
         let meta = fs::metadata(&full).map_err(|err| {
             format!("archived path {rel:?} does not exist or is unreadable: {err}")
         })?;
-        if meta.is_file() {
-            if meta.len() == 0 {
-                return Err(format!("archived file {rel:?} is empty"));
-            }
-        } else if meta.is_dir() {
-            let mut file_count = 0usize;
-            validate_archive_dir(root, &full, &mut file_count)?;
-            if file_count == 0 {
-                return Err(format!("archived directory {rel:?} contains no files"));
-            }
-        } else {
-            return Err(format!(
-                "archived path {rel:?} is neither a regular file nor a directory"
-            ));
+        if !meta.is_file() {
+            return Err(format!("archived path {rel:?} is not a regular file"));
+        }
+        if meta.len() == 0 {
+            return Err(format!("archived file {rel:?} is empty"));
         }
     }
     Ok(())
@@ -653,17 +615,17 @@ git archive HEAD SECURITY.md \
     write("docs/agent-skills.md", b"# Skills\n");
     write("docs/agent-skills.zh-CN.md", b"# Skills ZH\n");
     write("locales/LICENSE.unicode", b"Unicode license\n");
-    write("skills/radio-cli-library/SKILL.md", b"# Skill\n");
+    fs::create_dir_all(root.join("skills")).unwrap();
 
+    // Untracked empty files inside skills/ must not fail the explicit-path check.
+    write("skills/untracked-empty.tmp", b"");
     assert!(validate_release_archive_paths(root, &archived).is_ok());
 
-    // Deleting a non-docs archive input must be caught.
     fs::remove_file(root.join("SECURITY.md")).unwrap();
     let err = validate_release_archive_paths(root, &archived).unwrap_err();
     assert!(err.contains("SECURITY.md"), "{err}");
     write("SECURITY.md", b"# Security\n");
 
-    // Emptying an archived regular file must be caught.
     write("locales/LICENSE.unicode", b"");
     let err = validate_release_archive_paths(root, &archived).unwrap_err();
     assert!(
@@ -672,15 +634,9 @@ git archive HEAD SECURITY.md \
     );
     write("locales/LICENSE.unicode", b"Unicode license\n");
 
-    // Emptying a file inside an archived directory must be caught.
-    write("skills/radio-cli-library/SKILL.md", b"");
+    fs::remove_dir_all(root.join("skills")).unwrap();
     let err = validate_release_archive_paths(root, &archived).unwrap_err();
-    assert!(err.contains("SKILL.md") && err.contains("empty"), "{err}");
-
-    // Removing all files from an archived directory must be caught.
-    fs::remove_file(root.join("skills/radio-cli-library/SKILL.md")).unwrap();
-    let err = validate_release_archive_paths(root, &archived).unwrap_err();
-    assert!(err.contains("skills") && err.contains("no files"), "{err}");
+    assert!(err.contains("skills"), "{err}");
 }
 
 #[test]
