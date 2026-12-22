@@ -2234,6 +2234,13 @@ for line in sys.stdin:
     }
 
     fn encode_sine(config: &Config, path: &Path, secs: u32, codec: &str, format: Option<&str>) {
+        if codec == "libvorbis"
+            && secs == 32
+            && format.is_none()
+            && crate::test_support::copy_vorbis_32s_fixture(path)
+        {
+            return;
+        }
         let mut cmd = std::process::Command::new(&config.settings.ffmpeg);
         cmd.args([
             "-v",

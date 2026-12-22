@@ -151,7 +151,24 @@ pub fn terminal_local_flags(termios: &libc::termios) -> libc::tcflag_t {
     termios.c_lflag & !state
 }
 
+pub fn copy_vorbis_32s_fixture(dest: &std::path::Path) -> bool {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vorbis-32s.ogg");
+    if !fixture.is_file() {
+        return false;
+    }
+    std::fs::copy(&fixture, dest).expect("copy 32s Vorbis test fixture");
+    true
+}
+
 pub fn fixture(codec: &str, format: &str) -> Vec<u8> {
+    if codec == "libvorbis" && format == "ogg" {
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vorbis-4s.ogg");
+        if fixture.is_file() {
+            return std::fs::read(&fixture).expect("read 4s Vorbis test fixture");
+        }
+    }
     let result = std::process::Command::new("ffmpeg")
         .args([
             "-hide_banner",

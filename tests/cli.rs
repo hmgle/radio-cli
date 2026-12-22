@@ -2429,25 +2429,27 @@ fn decoupled_offline_asr_guards_concurrency_remote_seeking_and_recording_lifecyc
         ),
     ] {
         let clip = dir.path().join(file);
-        let mut ff = std::process::Command::new("ffmpeg");
-        ff.args([
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=16000",
-            "-t",
-            "32",
-            "-c:a",
-            codec,
-        ]);
-        if let Some(f) = fmt {
-            ff.args(["-f", f]);
+        if !(codec == "libvorbis" && fmt.is_none() && support::copy_vorbis_32s_fixture(&clip)) {
+            let mut ff = std::process::Command::new("ffmpeg");
+            ff.args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=16000",
+                "-t",
+                "32",
+                "-c:a",
+                codec,
+            ]);
+            if let Some(f) = fmt {
+                ff.args(["-f", f]);
+            }
+            let status = ff.arg(&clip).status().unwrap();
+            assert!(status.success(), "ffmpeg {codec}");
         }
-        let status = ff.arg(&clip).status().unwrap();
-        assert!(status.success(), "ffmpeg {codec}");
         let clip_size = fs::metadata(&clip).unwrap().len();
         let rec: radio_cli::model::Recording = serde_json::from_value(serde_json::json!({
             "id": id,
