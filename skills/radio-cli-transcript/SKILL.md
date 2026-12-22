@@ -52,18 +52,26 @@ radio recordings, or run decoupled offline ASR without interrupting an open
      `podcast_failed`) — never report corruption as `missing`.
    - Never run `--transcribe`, `subtitles setup`, `subtitles models install`,
      or build an external ASR stack without explicit user authorization.
-2. **Version awareness for `recordings transcript --transcribe`.**
-   - **Builds newer than v0.15.0 (current tree):** `recordings transcript <ID> --transcribe`
-     matches `podcast transcript` windowed semantics — `--from`/`--to` bounds
-     the `[from, to)` media time actually decoded and transcribed in 15-second
-     windows (`--from` only runs to EOF; `--to` only starts at `0`; omitting
-     both transcribes the full recording), persists `.partial.json`
-     incrementally, acquires `InferenceLock` only when uncovered windows need
-     ASR, and promotes to complete cache once all windows up to EOF are covered.
-   - **Legacy v0.15.0:** `recordings transcript <ID> --transcribe` transcribes
-     the **entire** stopped recording before filtering `--from`/`--to`. Do not
-     promise windowed recording ASR to a user on v0.15.0; check `radio --version`
-     or explain the full-recording cost on v0.15.0.
+2. **Capability & window-alignment awareness for `--transcribe`.**
+   - **Window alignment & context:** Both `podcast transcript --transcribe` and
+     windowed `recordings transcript --transcribe` align `[from, to)` outward
+     to 15-second window boundaries (`[floor(from/15s)*15s, ceil(to/15s)*15s)`)
+     plus 1 second of leading/trailing decode context (`CONTEXT = 1s`). As a
+     result, decoded/cached `covered_ranges_ms` can extend beyond exact
+     `--from`/`--to` bounds to the enclosing 15-second boundaries while
+     returned `items` remain filtered to cues overlapping `[from, to)`.
+   - **Detecting windowed recording ASR:** Do **not** rely solely on
+     `radio --version` (pre-release builds after v0.15.0 may still report
+     `radio 0.15.0`). Inspect `radio --lang en recordings transcript --help`:
+     - Builds with windowed recording ASR report `"for the requested window"`
+       (decoding only uncovered 15-second windows, caching `.partial.json`
+       incrementally, acquiring `InferenceLock` only when inference is needed,
+       and confirming past-EOF as `coverage: "none"`, `status: "uncovered"`
+       without launching a worker).
+     - Legacy v0.15.0 reports `"for this stopped recording"` and transcribes
+       the **entire** recording before filtering `--from`/`--to` — treat
+       unverified `0.15.0` builds conservatively and do not promise windowed
+       recording ASR.
 3. **Coverage & status honesty (never hallucinate).** Always inspect `coverage`,
    `status`, `source`, `total`, `has_more`, and `covered_ranges_ms`:
    - `complete` + `uncovered`: `from >= end_ms` (past EOF) — do not suggest
@@ -79,6 +87,9 @@ radio recordings, or run decoupled offline ASR without interrupting an open
      against `covered_ranges_ms` and disclose gaps.
    - `partial` + `uncovered`: check `covered_ranges_ms` and duration to
      separate past-EOF from uncovered gaps.
+   - `none` + `uncovered`: `--transcribe` confirmed via decoding that the
+     requested range is past EOF with no prior cache — do not suggest
+     re-transcribing.
    - `none` + `missing`: no cached (or feed-supplied) captions exist.
 4. **Exporting `text`/`srt`/`vtt` is STILL paginated.**
    - `--format text|srt|vtt` applies `--offset` and `--limit` (default `100`,

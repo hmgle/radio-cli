@@ -48,10 +48,13 @@ radio --version
 radio --json-v2 doctor
 ```
 
-> **录音转写版本说明**：在 **v0.15.0** 中，`radio recordings transcript <ID> --transcribe`
-> 会先对整段已停止录音执行离线 ASR，再按 `--from`/`--to` 过滤返回。高于 v0.15.0 的
-> 新版本（当前分支）已支持与 `podcast transcript --transcribe` 一致的分段局部转写，
-> 仅解码并推理与 `[from, to)` 相交的未覆盖 15 秒窗口并增量复用 `.partial.json`。
+> **录音转写能力说明**：在 **v0.15.0** 中，`radio recordings transcript <ID> --transcribe`
+> 会先对整段已停止录音执行离线 ASR，再按 `--from`/`--to` 过滤返回。支持局部转写的
+> 构建会将 `[from, to)` 向外对齐到 15 秒窗口边界并附带前后 1 秒解码上下文（因此
+> `covered_ranges_ms` 可能略超出精确 `--from`/`--to`，而返回的 `items` 仍严格过滤在
+> `[from, to)` 内），并以 `.partial.json` 增量复用。由于未发版构建的 `radio --version`
+> 仍可能显示 `0.15.0`，请通过 `radio --lang en recordings transcript --help` 检查是否
+> 包含 `"for the requested window"`（而非仅看 `--version`），未确认时按整段转写保守处理。
 
 如需使用可选的本地离线 ASR（`--transcribe`），请先安装 `uv` 并显式准备语音运行时与
 模型（详见[字幕设置](configuration.zh-CN.md#直播字幕)）：

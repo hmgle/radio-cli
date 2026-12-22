@@ -53,12 +53,16 @@ radio --version
 radio --json-v2 doctor
 ```
 
-> **Version note on recording ASR:** On **v0.15.0**,
+> **Capability note on recording ASR:** On **v0.15.0**,
 > `radio recordings transcript <ID> --transcribe` transcribes the entire stopped
-> recording first before slicing `--from`/`--to`. Builds newer than v0.15.0
-> decode and transcribe only the uncovered 15-second windows intersecting
-> `[from, to)` (matching `podcast transcript --transcribe`) with incremental
-> `.partial.json` reuse.
+> recording first before slicing `--from`/`--to`. Builds with windowed recording
+> ASR align `[from, to)` outward to 15-second windows (with 1s decode context,
+> so `covered_ranges_ms` can extend to enclosing 15-second boundaries while
+> returned `items` stay filtered to `[from, to)`) and reuse incremental
+> `.partial.json` checkpoints. Because pre-release builds may still report
+> `radio 0.15.0` in `--version`, verify capability via
+> `radio --lang en recordings transcript --help` (`"for the requested window"`
+> vs `"for this stopped recording"`) rather than `--version` alone.
 
 For optional local offline ASR (`--transcribe`), install `uv` and explicitly
 prepare the isolated speech runtime and model (see

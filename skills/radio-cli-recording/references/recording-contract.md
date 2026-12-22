@@ -95,15 +95,17 @@ systemd-run --user --unit="radio-rec-${REC_ID}" \
   --output-dir "/path/to/recordings"
 ```
 
-### 2. Delayed one-shot capture (Linux `systemd-run --user --on-calendar`)
+### 2. Delayed one-shot or daily capture (Linux `systemd-run --user`)
 
-Starts **later** at the scheduled wall-clock time:
+Starts **later** at a scheduled time (use `--on-active=15m` for a relative
+delay, `--on-calendar="*-*-* 20:00:00"` for daily 20:00, or an explicit future
+`--on-calendar="<YYYY-MM-DD HH:MM:SS>"`):
 
 ```sh
 REC_ID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
 printf 'recording_id=%s\n' "$REC_ID"
 systemd-run --user --unit="radio-rec-${REC_ID}" \
-  --on-calendar="2026-12-23 20:00:00" \
+  --on-active=15m \
   /usr/local/bin/radio --json-v2 record "<STATION_UUID>" \
   --duration 1h \
   --id "$REC_ID"
@@ -111,8 +113,11 @@ systemd-run --user --unit="radio-rec-${REC_ID}" \
 
 ### 3. Recurring capture (`cron`)
 
+Avoid unescaped `%` in `crontab(5)` entries (`crontab` turns `%` into a newline
+and passes the rest on stdin); use `echo` or invoke a wrapper script:
+
 ```cron
-0 8 * * 1-5 mkdir -p "$HOME/.local/state/radio-cli" && REC_ID=$(uuidgen | tr '[:upper:]' '[:lower:]'); printf '%s\n' "$REC_ID" >> "$HOME/.local/state/radio-cli/cron-ids.log"; /usr/local/bin/radio --json-v2 record "<STATION_UUID>" --duration 1h --id "$REC_ID" >> "$HOME/.local/state/radio-cli/cron.jsonl" 2>> "$HOME/.local/state/radio-cli/cron.log"
+0 8 * * 1-5 mkdir -p "$HOME/.local/state/radio-cli" && REC_ID=$(uuidgen | tr '[:upper:]' '[:lower:]') && echo "$REC_ID" >> "$HOME/.local/state/radio-cli/cron-ids.log" && /usr/local/bin/radio --json-v2 record "<STATION_UUID>" --duration 1h --id "$REC_ID" >> "$HOME/.local/state/radio-cli/cron.jsonl" 2>> "$HOME/.local/state/radio-cli/cron.log"
 ```
 
 ### 4. Delayed one-shot capture (`at`)

@@ -293,7 +293,7 @@ radio play 'https://www.xiaoyuzhoufm.com/episode/<episode-id>'
 radio station add "My Station" https://example.com/live \
   --backup-url https://example.com/backup
 radio record <UUID> --duration 30m --output-dir ./recordings
-radio record <UUID> --until 2026-12-23T22:00:00+08:00 --id "$(uuidgen | tr '[:upper:]' '[:lower:]')"
+radio record <UUID> --until "$(date -Iseconds -d '+1 hour')" --id "$(uuidgen | tr '[:upper:]' '[:lower:]')"
 radio --json-v2 recordings transcript <RECORDING_ID> --from 00:00 --to 05:00
 radio --json-v2 podcast transcript <EPISODE_ID> --from 00:00 --to 05:00
 radio --json-v2 search jazz

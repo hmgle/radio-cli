@@ -214,13 +214,15 @@ existing complete or imported captions, and rejects non-seekable remote URLs
 with `remote_seek_unsupported` instead of downloading the whole episode. Recording
 transcription accepts only stopped, decodable recordings (`complete` or
 recovered `interrupted`), rejects active or recovery-pending rows with
-`recording_in_use`, decodes and transcribes only the uncovered 15-second
-windows intersecting `[from, to)` (defaulting to start/EOF when a bound is
-omitted), reuses incremental `.partial.json` checkpoints with nonblocking
-writer locks and lock-free snapshot reads (acquiring the inference lock only
-when new windows must be transcribed), promotes completed coverage to the
-full cache under `data_dir`, and cleans up all complete and partial cache files
-on `recordings remove`.
+`recording_in_use`, aligns `[from, to)` outward to uncovered 15-second windows
+(with 1-second decode context; defaulting to start/EOF when a bound is omitted),
+confirms past-EOF ranges as `status: "uncovered"` without starting ASR or
+writing fake partial coverage, validates on-disk audio file stamps before and
+during transcription, reuses incremental `.partial.json` checkpoints with
+nonblocking writer locks and lock-free snapshot reads (acquiring the inference
+lock only when new windows must be transcribed), promotes completed coverage to
+the full cache under `data_dir`, and cleans up all complete and partial cache
+files on `recordings remove`.
 
 `podcast library` returns the same page shape as `episodes`, with decorated
 rows containing `author`, `feed_title`, `queued`, `saved` and optional

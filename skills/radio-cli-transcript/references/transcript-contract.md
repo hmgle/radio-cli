@@ -9,7 +9,7 @@
 | `--offset <N>` | `0` | Zero-based pagination offset |
 | `--limit <N>` | `100` | `1..=1000` cues per page — applies to `--format text\|srt\|vtt` as well as JSON! |
 | `--format <FMT>` | `text` | `text`, `srt`, or `vtt` (ignored with `--json`/`--json-v2`). Each page restarts SRT numbering at `1` and emits a `WEBVTT` header |
-| `--transcribe` | `false` | Opt into decoupled offline ASR (never acquires `media.lock`). Windowed on `podcast transcript` (v0.15.0+) and on `recordings transcript` (builds newer than v0.15.0; v0.15.0 transcribes the full recording before slicing) |
+| `--transcribe` | `false` | Opt into decoupled offline ASR (never acquires `media.lock`). Aligns `[from, to)` outward to 15-second windows plus 1s leading/trailing decode context (so `covered_ranges_ms` can extend past exact `--from`/`--to` while `items` stay filtered to `[from, to)`). Check `radio --lang en recordings transcript --help` (`"for the requested window"` vs `"for this stopped recording"`) rather than `--version` alone to confirm windowed recording ASR |
 
 ## `TranscriptPage` Schema (`data` under `--json-v2`)
 
@@ -54,6 +54,7 @@ returned all `total` cues — always check `has_more`!
 | `partial` | `ok` (`total > 0`) | At least one cue matched, even if part of window is uncovered | Answer from cues and compare `[requested_from_ms, requested_to_ms]` against `covered_ranges_ms` to disclose gaps |
 | `partial` | `no_speech` | Requested window fully covered by partial `"local-asr"` with 0 cues | Report silence in that covered interval and note overall `coverage` is `partial` |
 | `partial` | `uncovered` | `total == 0` and past EOF or not fully covered by `covered_ranges_ms` | Separate past-EOF from uncovered gaps using `covered_ranges_ms` and duration |
+| `none` | `uncovered` | `--transcribe` confirmed requested range is past EOF with no prior cache | Report past-EOF; do not suggest re-transcribing |
 | `none` | `missing` | No cached (or feed-supplied) captions | Report missing captions; offer `--transcribe` or `--file` import when appropriate |
 
 ## Paginated Export Rules (`text` / `srt` / `vtt`)

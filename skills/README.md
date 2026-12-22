@@ -38,9 +38,11 @@ cp -r skills/radio-cli-* ~/.agents/skills/
 
 Requires `radio` v0.15.0+ with `mpv`, `ffmpeg`, and `ffprobe` on Linux or macOS
 (verify with `radio --json-v2 doctor`). Windowed partial ASR for
-`recordings transcript --transcribe` requires a build newer than v0.15.0
-(v0.15.0 transcribes the entire recording before slicing `--from`/`--to`).
-See the [installation guide](../docs/installation.md).
+`recordings transcript --transcribe` was added after v0.15.0 (while pre-release
+builds may still report `0.15.0` in `--version`): check
+`radio --lang en recordings transcript --help` for `"for the requested window"`
+instead of relying solely on `--version`, or treat v0.15.0 conservatively as
+whole-recording ASR. See the [installation guide](../docs/installation.md).
 
 Prefer cached and publisher VTT/SRT captions before running offline ASR. Do not
 run `radio subtitles setup`, install models, or build an external ASR stack

@@ -95,11 +95,14 @@ duration/deadline when set). `recordings transcript` reads cached captions
 (lock-free snapshots of complete or partial checkpoints) or, with
 `--transcribe`, runs windowed decoupled offline ASR on a stopped, decodable
 recording (`complete` or recovered `interrupted`) without blocking TUI
-playback. `--from`/`--to` bound the `[from, to)` media time window decoded and
-transcribed in 15-second windows (omitting `--to` runs to EOF, omitting
-`--from` starts at `0`, omitting both transcribes the full recording);
-completed windows are cached incrementally under `data_dir` and promoted to a
-complete cache once every window up to EOF is covered, while active or
+playback. `--from`/`--to` bound the `[from, to)` media time window aligned outward to
+15-second windows (with 1-second leading/trailing decode context; omitting
+`--to` runs to EOF, omitting `--from` starts at `0`, omitting both transcribes
+the full recording); completed windows are cached incrementally under `data_dir`
+(bound to the on-disk audio file stamp so replacing the file invalidates stale
+caches), confirmed past-EOF requests return `status: "uncovered"` without
+launching ASR or creating fake coverage, and complete coverage promotes to a
+full cache once every window up to EOF is covered, while active or
 recovery-pending recordings are rejected with `recording_in_use`.
 `recordings remove` deletes the indexed media file and sidecar unless
 `--index-only` is used, and clears any derived recording transcript cache

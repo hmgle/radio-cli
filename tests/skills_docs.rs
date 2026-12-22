@@ -385,14 +385,38 @@ fn skills_frontmatter_rules_contracts_and_error_coverage() {
         );
     }
     assert!(
-        rec_ref.contains("--on-calendar") && rec_ref.contains("mkdir -p"),
+        rec_ref.contains("--on-active") && rec_ref.contains("mkdir -p"),
         "recording scheduler templates must distinguish delayed start and create log dir"
     );
+    // Verify crontab(5) fenced blocks contain no unescaped `%`.
+    if let Some((_, after_cron)) = rec_ref.split_once("```cron\n")
+        && let Some((cron_block, _)) = after_cron.split_once("\n```")
+    {
+        let mut prev_backslash = false;
+        for ch in cron_block.chars() {
+            assert!(
+                ch != '%' || prev_backslash,
+                "crontab example contains unescaped '%': {cron_block}"
+            );
+            prev_backslash = ch == '\\' && !prev_backslash;
+        }
+    } else {
+        panic!("recording-contract.md missing ```cron example block");
+    }
 
     let tr_skill = read_text(&skills_dir.join("radio-cli-transcript/SKILL.md"));
     let tr_ref =
         read_text(&skills_dir.join("radio-cli-transcript/references/transcript-contract.md"));
-    for required in ["v0.15.0", "101", "has_more", "WEBVTT", "1..=N"] {
+    for required in [
+        "v0.15.0",
+        "recordings transcript --help",
+        "requested window",
+        "15-second",
+        "101",
+        "has_more",
+        "WEBVTT",
+        "1..=N",
+    ] {
         assert!(
             tr_skill.contains(required) || tr_ref.contains(required),
             "transcript skill/ref missing critical guidance {required:?}"
@@ -562,13 +586,17 @@ fn documented_cli_contracts_match_actual_offline_binary_behavior() {
     }
 
     // 2. Past --until -> until_expired (exit 1); >365d --until -> duration_range (exit 2).
+    //    Use relative timestamps so this test never expires.
+    let now = jiff::Timestamp::now();
+    let past_ts = (now - jiff::SignedDuration::from_hours(1)).to_string();
+    let far_ts = (now + jiff::SignedDuration::from_hours(366 * 24)).to_string();
     let past = radio_isolated(dir.path())
         .args([
             "--json-v2",
             "record",
             "00000000-0000-0000-0000-000000000000",
             "--until",
-            "2020-01-01T00:00:00Z",
+            &past_ts,
         ])
         .output()
         .unwrap();
@@ -582,13 +610,25 @@ fn documented_cli_contracts_match_actual_offline_binary_behavior() {
             "record",
             "00000000-0000-0000-0000-000000000000",
             "--until",
-            "2030-01-01T00:00:00Z",
+            &far_ts,
         ])
         .output()
         .unwrap();
     assert_eq!(far.status.code(), Some(2));
     let far_j: serde_json::Value = serde_json::from_slice(&far.stdout).unwrap();
     assert_eq!(far_j["error"]["code"], "duration_range");
+
+    // 2b. Verify --help capability hint matches what radio-cli-transcript documents.
+    let help = radio_isolated(dir.path())
+        .args(["recordings", "transcript", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_txt = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_txt.contains("for the requested window"),
+        "recordings transcript --help missing windowed capability hint: {help_txt}"
+    );
 
     // 3. Unknown station on record & info returns station_not_found (exit 1);
     //    search on an empty DB returns ok: true, data: [] (exit 0).
