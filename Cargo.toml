@@ -74,3 +74,9 @@ strip = true
 # Retain unwinding: panic = "abort" would skip the Drop hooks that restore the
 # terminal and stop mpv and recording.
 panic = "unwind"
+
+[profile.ci-bench]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false
