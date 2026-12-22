@@ -85,15 +85,15 @@ coordinate via per-recording `RecordingLock`.
 1. Verify station UUID (`radio --json-v2 info <UUID>`) and optionally check
    readiness (`radio --json-v2 doctor`).
 2. Generate and verify a non-empty lowercase ID (Linux kernel UUID, falling
-   back to `uuidgen` on macOS):
+   back to `uuidgen` on macOS) and run a single bounded capture (replace
+   `--duration 30m` with `--until "<FUTURE_RFC3339>"` for a wall-clock stop
+   deadline):
    ```sh
    REC_ID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen) \
      && test -n "$REC_ID" \
-     && REC_ID=$(printf '%s' "$REC_ID" | tr '[:upper:]' '[:lower:]')
-   printf '%s\n' "$REC_ID"
-   radio --json-v2 record "<STATION_UUID>" --duration 30m --id "$REC_ID"
-   # Or wall-clock stop deadline (must be in the future):
-   radio --json-v2 record "<STATION_UUID>" --until "<FUTURE_RFC3339>" --id "$REC_ID"
+     && REC_ID=$(printf '%s' "$REC_ID" | tr '[:upper:]' '[:lower:]') \
+     && printf '%s\n' "$REC_ID" \
+     && radio --json-v2 record "<STATION_UUID>" --duration 30m --id "$REC_ID"
    ```
 3. Report `data[0]` fields: `id`, `status`, `path`, `codec`,
    `media_duration_ms`, `size_bytes`, and `reconnects`. On error with
