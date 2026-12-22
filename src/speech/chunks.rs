@@ -179,6 +179,16 @@ pub(crate) struct DecodedChunk {
     pub start_ms: u64,
     pub duration_ms: u64,
 }
+#[cfg(test)]
+impl DecodedChunk {
+    pub(crate) fn for_test(path: PathBuf, start_ms: u64, duration_ms: u64) -> Self {
+        Self {
+            path,
+            start_ms,
+            duration_ms,
+        }
+    }
+}
 impl Drop for DecodedChunk {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
@@ -192,6 +202,19 @@ pub(crate) fn decode_chunk(
     duration_ms: u64,
     stop: &Arc<AtomicBool>,
 ) -> Result<DecodedChunk> {
+    decode_chunk_optional(config, input, start_ms, duration_ms, stop)?
+        .ok_or_else(|| anyhow::anyhow!("invalid decoded audio window"))
+}
+
+/// Decodes a bounded audio window, returning `Ok(None)` when a nonzero seek
+/// lands at or past EOF and FFmpeg cleanly outputs zero PCM bytes.
+pub(crate) fn decode_chunk_optional(
+    config: &Config,
+    input: &str,
+    start_ms: u64,
+    duration_ms: u64,
+    stop: &Arc<AtomicBool>,
+) -> Result<Option<DecodedChunk>> {
     ensure!(
         duration_ms > 0 && duration_ms <= 32_000,
         "invalid audio window"
@@ -258,12 +281,15 @@ pub(crate) fn decode_chunk(
     );
     decoded?;
     let size = fs::metadata(&audio.path)?.len();
+    if size == 0 && start_ms > 0 {
+        return Ok(None);
+    }
     ensure!(
         size > 0 && size % 4 == 0 && size <= duration_ms * 64 + 2048,
         "invalid decoded audio window"
     );
     audio.duration_ms = size / 64;
-    Ok(audio)
+    Ok(Some(audio))
 }
 
 #[cfg(test)]

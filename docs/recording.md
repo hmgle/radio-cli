@@ -91,15 +91,22 @@ radio recordings open
 
 `recordings info` prints the recording's full JSON metadata (`started_at`,
 `stopped_at`, `media_duration_ms`, `reconnects`, `status`, and requested
-duration/deadline when set). `recordings transcript` reads cached captions or,
-with `--transcribe`, runs decoupled offline ASR on a stopped, decodable
-recording (`complete` or recovered `interrupted`) without blocking TUI playback;
-active or recovery-pending recordings are rejected with `recording_in_use`.
+duration/deadline when set). `recordings transcript` reads cached captions
+(lock-free snapshots of complete or partial checkpoints) or, with
+`--transcribe`, runs windowed decoupled offline ASR on a stopped, decodable
+recording (`complete` or recovered `interrupted`) without blocking TUI
+playback. `--from`/`--to` bound the `[from, to)` media time window decoded and
+transcribed in 15-second windows (omitting `--to` runs to EOF, omitting
+`--from` starts at `0`, omitting both transcribes the full recording);
+completed windows are cached incrementally under `data_dir` and promoted to a
+complete cache once every window up to EOF is covered, while active or
+recovery-pending recordings are rejected with `recording_in_use`.
 `recordings remove` deletes the indexed media file and sidecar unless
-`--index-only` is used, and clears any derived recording transcript cache under
-`data_dir` in both modes (returning `recording_in_use` if the recording is
-active, playing, transcribing, or awaiting recovery). `recordings open` opens
-the configured recording directory in the platform file manager.
+`--index-only` is used, and clears any derived recording transcript cache
+(complete and partial files) under `data_dir` in both modes (returning
+`recording_in_use` if the recording is active, playing, transcribing, or
+awaiting recovery). `recordings open` opens the configured recording directory
+in the platform file manager.
 
 An interrupted or failed recording keeps its `.part` file and diagnostic state.
 `radio recordings recover` (and TUI startup recovery) skips recordings whose
