@@ -31,6 +31,8 @@ struct Cache {
     source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_ms: Option<u64>,
     segments: Vec<Segment>,
 }
 
@@ -112,8 +114,9 @@ fn cached_detailed(
     } else {
         ("local-asr", None)
     };
-    let end_ms = episode
-        .observed_duration_ms
+    let end_ms = c
+        .end_ms
+        .or(episode.observed_duration_ms)
         .or(episode.duration_ms)
         .or_else(|| c.segments.last().map(|s| s.end_ms));
     let covered_ranges_ms = end_ms.map(|end| vec![[0, end]]).unwrap_or_default();
@@ -159,6 +162,22 @@ pub(super) fn save_detailed(
     episode: &Episode,
     source: String,
     language: Option<String>,
+    segments: Vec<Segment>,
+    policy: OverwritePolicy,
+    stop: &AtomicBool,
+) -> Result<crate::transcript::TranscriptInput> {
+    save_detailed_with_end(
+        config, episode, source, language, None, segments, policy, stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn save_detailed_with_end(
+    config: &Config,
+    episode: &Episode,
+    source: String,
+    language: Option<String>,
+    confirmed_end_ms: Option<u64>,
     mut segments: Vec<Segment>,
     policy: OverwritePolicy,
     stop: &AtomicBool,
@@ -196,13 +215,14 @@ pub(super) fn save_detailed(
         media: episode.media(),
         source,
         language: normalized_lang.clone(),
+        end_ms: confirmed_end_ms,
         segments: segments.clone(),
     })?;
     ensure!(data.len() as u64 <= LIMIT, invalid());
     check(stop)?;
     crate::files::write_atomic(&p, &data, None)?;
-    let end_ms = episode
-        .observed_duration_ms
+    let end_ms = confirmed_end_ms
+        .or(episode.observed_duration_ms)
         .or(episode.duration_ms)
         .or_else(|| segments.last().map(|s| s.end_ms));
     let covered_ranges_ms = end_ms.map(|end| vec![[0, end]]).unwrap_or_default();
@@ -369,11 +389,13 @@ pub(crate) fn query_or_transcribe(
     query.validate()?;
     let resolved_id = store.podcast_episode_id(id)?;
     let episode = store.podcast_episode(&resolved_id)?;
-    if transcribe {
-        super::progressive::generate_range(config, store, &episode, query.from, query.to, stop)?;
-    }
+    let confirmed_past_eof = if transcribe {
+        super::progressive::generate_range(config, store, &episode, query.from, query.to, stop)?
+    } else {
+        false
+    };
     let loaded = load_detailed(config, &episode, stop)?;
-    crate::transcript::build_page(episode.id, "episode", loaded, query)
+    crate::transcript::build_page_with_eof(episode.id, "episode", loaded, query, confirmed_past_eof)
 }
 
 fn prepare_audio(

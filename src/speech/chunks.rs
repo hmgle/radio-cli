@@ -195,8 +195,10 @@ impl Drop for DecodedChunk {
     }
 }
 
-const DEFAULT_SEEK_PREROLL_MS: u64 = 2_000;
+pub(crate) const DEFAULT_SEEK_PREROLL_MS: u64 = 2_000;
+pub(crate) const RETRY_SEEK_PREROLL_MS: u64 = 10_000;
 
+#[cfg(test)]
 pub(crate) fn decode_chunk(
     config: &Config,
     input: &str,
@@ -210,6 +212,7 @@ pub(crate) fn decode_chunk(
 
 /// Decodes a bounded audio window, returning `Ok(None)` when a nonzero seek
 /// lands at or past EOF and FFmpeg cleanly outputs zero PCM bytes.
+#[cfg(test)]
 pub(crate) fn decode_chunk_optional(
     config: &Config,
     input: &str,
@@ -230,7 +233,7 @@ pub(crate) fn decode_chunk_optional(
 /// Decodes a bounded audio window using an input-seek preroll backoff so
 /// codecs with priming/SBR preroll (e.g. AAC/HE-AACv2 under FFmpeg 9) start
 /// cleanly at `start_ms` before output `-ss` trims to the exact boundary.
-fn decode_chunk_with_preroll(
+pub(crate) fn decode_chunk_with_preroll(
     config: &Config,
     input: &str,
     start_ms: u64,

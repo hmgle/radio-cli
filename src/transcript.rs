@@ -3,7 +3,10 @@ use crate::{
     config::Config,
     error::{DomainError, ErrorCode},
     model::Recording,
-    speech::{ChunkRecognizer, DecodedChunk, InferenceLock, Segment, decode_chunk_optional},
+    speech::{
+        ChunkRecognizer, DEFAULT_SEEK_PREROLL_MS, DecodedChunk, InferenceLock,
+        RETRY_SEEK_PREROLL_MS, Segment, decode_chunk_with_preroll,
+    },
 };
 use anyhow::{Result, bail};
 use fs2::FileExt;
@@ -21,10 +24,108 @@ const MAX_SEGMENTS: usize = 100_000;
 pub(crate) const WINDOW: u64 = 15_000;
 pub(crate) const CONTEXT: u64 = 1_000;
 pub(crate) const MAX_WINDOW_INDEX: u64 = (u64::MAX - WINDOW - CONTEXT) / WINDOW;
+pub(crate) const SHORT_READ_TOLERANCE_MS: u64 = 2;
+const EOF_PROBE_DURATION_MS: u64 = 1_000;
+const EOF_TAIL_TOLERANCE_MS: u64 = 64;
 
 pub(crate) fn asr_source_key(config: &Config) -> String {
     let s = &config.settings.subtitles;
-    format!("{}:{}:{}", s.model, s.language, s.max_segment_secs)
+    format!("{}:{}:{}:v2", s.model, s.language, s.max_segment_secs)
+}
+
+pub(crate) struct VerifiedWindow {
+    pub audio: DecodedChunk,
+    pub confirmed_end_ms: Option<u64>,
+}
+
+/// Decodes a window `[start, start + length)` and confirms whether any short
+/// read is a genuine EOF rather than a seek/priming truncation.
+///
+/// Full reads return immediately with zero extra probes. Short reads run a
+/// bounded probe at `start + audio.duration_ms`; if audio continues past that
+/// point, the original window is retried once with a wider seek preroll and
+/// errors out if the window still truncates before EOF so partial caches are
+/// preserved without writing a false `end_ms`.
+pub(crate) fn decode_verified_window(
+    start: u64,
+    length: u64,
+    mut decode: impl FnMut(u64, u64, u64) -> Result<Option<DecodedChunk>>,
+) -> Result<Option<VerifiedWindow>> {
+    let Some(audio) = decode(start, length, DEFAULT_SEEK_PREROLL_MS)? else {
+        return Ok(None);
+    };
+    if audio.duration_ms.saturating_add(SHORT_READ_TOLERANCE_MS) >= length {
+        return Ok(Some(VerifiedWindow {
+            audio,
+            confirmed_end_ms: None,
+        }));
+    }
+    let candidate_end = start.saturating_add(audio.duration_ms);
+    if let Some(confirmed) = confirm_eof_at(candidate_end, &mut decode)? {
+        return Ok(Some(VerifiedWindow {
+            audio,
+            confirmed_end_ms: Some(confirmed),
+        }));
+    }
+    // Bounded probe proved audio continues past `candidate_end`; retry the
+    // original window with a wider input-seek preroll when `start > 0`.
+    if start > 0
+        && let Some(retry) = decode(start, length, RETRY_SEEK_PREROLL_MS)?
+    {
+        if retry.duration_ms.saturating_add(SHORT_READ_TOLERANCE_MS) >= length {
+            return Ok(Some(VerifiedWindow {
+                audio: retry,
+                confirmed_end_ms: None,
+            }));
+        }
+        if retry.duration_ms > audio.duration_ms {
+            let retry_end = start.saturating_add(retry.duration_ms);
+            if let Some(confirmed) = confirm_eof_at(retry_end, &mut decode)? {
+                return Ok(Some(VerifiedWindow {
+                    audio: retry,
+                    confirmed_end_ms: Some(confirmed),
+                }));
+            }
+        }
+    }
+    bail!(
+        "decoded audio window truncated before end of media (start_ms={start}, expected_ms={length}, got_ms={})",
+        audio.duration_ms
+    )
+}
+
+fn confirm_eof_at(
+    candidate_end: u64,
+    decode: &mut impl FnMut(u64, u64, u64) -> Result<Option<DecodedChunk>>,
+) -> Result<Option<u64>> {
+    let probe_start = candidate_end.max(1);
+    let Some(tail) = decode(probe_start, EOF_PROBE_DURATION_MS, RETRY_SEEK_PREROLL_MS)? else {
+        return Ok(Some(candidate_end));
+    };
+    if tail.duration_ms <= EOF_TAIL_TOLERANCE_MS
+        && tail.duration_ms.saturating_add(SHORT_READ_TOLERANCE_MS) < EOF_PROBE_DURATION_MS
+    {
+        return Ok(Some(probe_start.saturating_add(tail.duration_ms)));
+    }
+    Ok(None)
+}
+
+/// Reconciles `end_ms` against a decoded window without ever shrinking a
+/// confirmed EOF via `min` or retaining a stale bound contradicted by a later
+/// full window.
+pub(crate) fn reconcile_end_ms(
+    end_ms: &mut Option<u64>,
+    chunk_end: u64,
+    confirmed_end_ms: Option<u64>,
+) -> bool {
+    let next = match (*end_ms, confirmed_end_ms) {
+        (prev, Some(confirmed)) => Some(prev.map_or(confirmed, |p| p.max(confirmed))),
+        (Some(prev), None) if chunk_end > prev.saturating_add(EOF_TAIL_TOLERANCE_MS) => None,
+        (prev, None) => prev,
+    };
+    let changed = *end_ms != next;
+    *end_ms = next;
+    changed
 }
 
 pub(crate) fn parse_asr_language(source: &str) -> Option<String> {
@@ -187,6 +288,7 @@ pub(crate) struct TranscriptInput {
     pub segments: Vec<Segment>,
 }
 
+#[cfg(test)]
 pub(crate) fn build_page(
     id: String,
     kind: &'static str,
@@ -694,7 +796,7 @@ fn read_recording_partial(config: &Config, record: &Recording) -> Result<Option<
             }
         }
         if let Some(end) = end {
-            partial.end_ms = Some(partial.end_ms.map_or(end, |prev| prev.min(end)));
+            partial.end_ms = Some(partial.end_ms.map_or(end, |prev| prev.max(end)));
         }
         partial.segments.extend(cues);
     }
@@ -858,7 +960,7 @@ pub(crate) fn transcribe_recording_range(
             }
             Ok(())
         },
-        decode_chunk_optional,
+        decode_chunk_with_preroll,
         ChunkRecognizer::start_with_inference,
         |recognizer, audio, s, emit| recognizer.recognize(audio, s, emit),
     )
@@ -876,6 +978,7 @@ fn transcribe_recording_range_with<R>(
     mut decode_window: impl FnMut(
         &Config,
         &str,
+        u64,
         u64,
         u64,
         &Arc<AtomicBool>,
@@ -974,6 +1077,7 @@ fn transcribe_recording_range_with<R>(
     let mut recognizer: Option<R> = None;
     let mut partial_initialized = false;
     let mut end_updated = false;
+    let mut force_compact = false;
     let mut confirmed_past_eof = false;
     let mut cursor = start_win;
 
@@ -990,24 +1094,29 @@ fn transcribe_recording_range_with<R>(
         let start = origin.saturating_sub(CONTEXT);
         let length = origin - start + WINDOW + CONTEXT;
 
-        let Some(audio) = decode_window(config, &record.path, start, length, stop)? else {
+        let Some(verified) = decode_verified_window(start, length, |s, len, preroll| {
+            decode_window(config, &record.path, s, len, preroll, stop)
+        })?
+        else {
             // Nonzero seek cleanly reached EOF with zero bytes; remaining windows are past EOF.
             if index == start_win {
                 confirmed_past_eof = true;
             }
             break;
         };
+        let audio = verified.audio;
         let chunk_end = start.saturating_add(audio.duration_ms);
-        let reached_eof = audio.duration_ms.saturating_add(2) < length;
-        if reached_eof {
-            let next_end = partial.end_ms.map_or(chunk_end, |prev| prev.min(chunk_end));
-            if partial.end_ms != Some(next_end) {
-                partial.end_ms = Some(next_end);
-                end_updated = true;
+        let prev_end = partial.end_ms;
+        if reconcile_end_ms(&mut partial.end_ms, chunk_end, verified.confirmed_end_ms) {
+            end_updated = true;
+            if prev_end.is_some() && partial.end_ms.is_none() {
+                force_compact = true;
             }
         }
         let req_from = from_ms.unwrap_or(0);
-        if chunk_end <= origin || (index == start_win && reached_eof && chunk_end <= req_from) {
+        if chunk_end <= origin
+            || (index == start_win && verified.confirmed_end_ms.is_some_and(|end| end <= req_from))
+        {
             // Audio ended before this window (or before the user's `--from`
             // within the first window); never start ASR for out-of-range audio.
             if index == start_win {
@@ -1044,11 +1153,15 @@ fn transcribe_recording_range_with<R>(
         }
 
         let mut received = Vec::new();
+        let confirmed_limit = partial.end_ms;
         let mut collect = |mut segment: Segment| -> Result<()> {
             let midpoint = segment.start_ms + (segment.end_ms - segment.start_ms) / 2;
             if (origin..origin + WINDOW).contains(&midpoint) {
                 segment.start_ms = segment.start_ms.max(origin);
                 segment.end_ms = segment.end_ms.min(origin + WINDOW).min(chunk_end);
+                if let Some(end) = confirmed_limit {
+                    segment.end_ms = segment.end_ms.min(end);
+                }
                 if segment.end_ms <= segment.start_ms {
                     return Ok(());
                 }
@@ -1065,7 +1178,14 @@ fn transcribe_recording_range_with<R>(
         recognize_window(recognizer.as_mut().unwrap(), &audio, stop, &mut collect)?;
         crate::error::check_cancelled(stop)?;
         ensure_audio_unchanged(audio_path, &initial_stamp)?;
-        save_recording_window(config, &record.id, &mut partial, index, received)?;
+        if force_compact {
+            merge_segments(&mut partial.segments, received);
+            partial.windows.insert(index);
+            save_recording_partial(config, &record.id, &partial)?;
+            force_compact = false;
+        } else {
+            save_recording_window(config, &record.id, &mut partial, index, received)?;
+        }
         end_updated = false;
         cursor = index.saturating_add(1);
     }
@@ -1456,7 +1576,7 @@ mod tests {
             Some(15 * 60 * 1_000),
             &stop,
             |_, _, _| Ok(()),
-            |_, _, s, len, _| simulate_decode(dir.path(), total_ms, &decoded, s, len),
+            |_, _, s, len, _, _| simulate_decode(dir.path(), total_ms, &decoded, s, len),
             |_, inf, _| {
                 starts.set(starts.get() + 1);
                 Ok(inf)
@@ -1498,7 +1618,7 @@ mod tests {
             Some(20 * 60 * 1_000),
             &stop,
             |_, _, _| Ok(()),
-            |_, _, s, len, _| simulate_decode(dir.path(), total_ms, &decoded, s, len),
+            |_, _, s, len, _, _| simulate_decode(dir.path(), total_ms, &decoded, s, len),
             |_, inf, _| {
                 starts.set(starts.get() + 1);
                 Ok(inf)
@@ -1531,7 +1651,7 @@ mod tests {
             Some(14 * 60 * 1_000),
             &stop,
             |_, _, _| panic!("probe must not run on cache hit"),
-            |_, _, _, _, _| panic!("decode must not run on cache hit"),
+            |_, _, _, _, _, _| panic!("decode must not run on cache hit"),
             |_, _, _| -> Result<InferenceLock> { panic!("recognizer must not start on cache hit") },
             |_, _, _, _| panic!("recognize must not run on cache hit"),
         )
@@ -1592,7 +1712,7 @@ mod tests {
             Some(15_000),
             &stop,
             |_, _, _| Ok(()),
-            |_, _, s, len, _| simulate_decode(dir.path(), total_ms, &seen, s, len),
+            |_, _, s, len, _, _| simulate_decode(dir.path(), total_ms, &seen, s, len),
             |_, inf, _| Ok(inf),
             |_, _, _, _| Ok(()), // silent window 0
         )
@@ -1638,7 +1758,7 @@ mod tests {
             None,
             &stop,
             |_, _, _| Ok(()),
-            |_, _, s, len, _| simulate_decode(dir.path(), total_ms, &seen, s, len),
+            |_, _, s, len, _, _| simulate_decode(dir.path(), total_ms, &seen, s, len),
             |_, inf, _| Ok(inf),
             |_, chunk, _, emit| {
                 let idx = (chunk.start_ms + CONTEXT) / WINDOW;
@@ -1650,7 +1770,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(seen.borrow().len(), 2, "windows 2 and 3 to EOF");
+        assert_eq!(
+            *seen.borrow(),
+            vec![(29_000, 17_000), (44_000, 17_000), (60_000, 1_000)],
+            "windows 2 and 3 plus one bounded EOF probe"
+        );
         let disjoint = build_page(
             rec.id.clone(),
             "recording",
@@ -1674,7 +1798,7 @@ mod tests {
             Some(105_000),
             &stop,
             |_, _, _| panic!("known EOF must skip probe"),
-            |_, _, _, _, _| panic!("known EOF must skip decode"),
+            |_, _, _, _, _, _| panic!("known EOF must skip decode"),
             |_, _, _| -> Result<InferenceLock> {
                 past_eof_starts.set(past_eof_starts.get() + 1);
                 panic!("known EOF must not start recognizer")
@@ -1707,7 +1831,7 @@ mod tests {
             None,
             &stop,
             |_, _, _| Ok(()),
-            |_, _, s, len, _| simulate_decode(dir.path(), total_ms, &seen, s, len),
+            |_, _, s, len, _, _| simulate_decode(dir.path(), total_ms, &seen, s, len),
             |_, inf, _| Ok(inf),
             |_, chunk, _, emit| {
                 let idx = (chunk.start_ms + CONTEXT) / WINDOW;
@@ -1761,7 +1885,7 @@ mod tests {
             None,
             &stop,
             |_, _, _| Ok(()),
-            |_, _, s, len, _| simulate_decode(dir.path(), total_ms, &decoded, s, len),
+            |_, _, s, len, _, _| simulate_decode(dir.path(), total_ms, &decoded, s, len),
             |_, inf, _| Ok(inf),
             |_, chunk, _, emit| {
                 let idx = if chunk.start_ms == 0 {
@@ -1804,7 +1928,7 @@ mod tests {
             None,
             &stop2,
             |_, _, _| panic!("must fail on partial lock before probe"),
-            |_, _, _, _, _| panic!("must fail on partial lock before decode"),
+            |_, _, _, _, _, _| panic!("must fail on partial lock before decode"),
             |_, _, _| -> Result<InferenceLock> { panic!("must fail before recognizer") },
             |_, _, _, _| panic!("must fail before recognize"),
         )
@@ -1830,7 +1954,7 @@ mod tests {
             Some(30_000),
             &stop2,
             |_, _, _| Ok(()),
-            |_, _, s, len, _| simulate_decode(dir.path(), total_ms, &decoded, s, len),
+            |_, _, s, len, _, _| simulate_decode(dir.path(), total_ms, &decoded, s, len),
             |_, inf, _| Ok(inf),
             |_, _, _, emit| emit(seg(16_000, 17_000, "ja-w1")),
         )
@@ -1857,7 +1981,7 @@ mod tests {
             Some(15_000),
             &stop2,
             |_, _, _| Ok(()),
-            |_, _, s, len, _| simulate_decode(dir.path(), total_ms, &decoded, s, len),
+            |_, _, s, len, _, _| simulate_decode(dir.path(), total_ms, &decoded, s, len),
             |_, inf, _| Ok(inf),
             |_, _, _, emit| emit(seg(1_000, 2_000, "ja-w0")),
         )
@@ -1940,9 +2064,9 @@ for line in sys.stdin:
                 assert!(probe["streams"][0]["codec_name"].as_str().is_some());
                 Ok(())
             },
-            |cfg, input, s, len, st| {
+            |cfg, input, s, len, preroll, st| {
                 decoded_starts.borrow_mut().push((s, len));
-                decode_chunk_optional(cfg, input, s, len, st)
+                decode_chunk_with_preroll(cfg, input, s, len, preroll, st)
             },
             |cfg, inf, s| {
                 let mut cmd = std::process::Command::new("python3");
@@ -1973,7 +2097,7 @@ for line in sys.stdin:
             Some(75_000),
             &stop,
             |_, _, _| Ok(()),
-            decode_chunk_optional,
+            decode_chunk_with_preroll,
             |_, _, _| -> Result<ChunkRecognizer> {
                 worker_starts.set(worker_starts.get() + 1);
                 panic!("past-EOF must not start worker")
@@ -2009,7 +2133,7 @@ for line in sys.stdin:
             Some(15_000),
             &stop,
             |_, _, _| panic!("legacy complete cache must skip probe"),
-            |_, _, _, _, _| panic!("legacy complete cache must skip decode"),
+            |_, _, _, _, _, _| panic!("legacy complete cache must skip decode"),
             |_, _, _| -> Result<ChunkRecognizer> { panic!("legacy complete cache must skip ASR") },
             |_, _, _, _| panic!("legacy complete cache must skip recognize"),
         )
@@ -2082,7 +2206,7 @@ for line in sys.stdin:
                         assert!(probe["streams"][0]["codec_name"].as_str().is_some());
                         Ok(())
                     },
-                    decode_chunk_optional,
+                    decode_chunk_with_preroll,
                     |_, _, _| -> Result<InferenceLock> {
                         panic!("{id} [{from_ms},{to_ms}): past-EOF must never start recognizer")
                     },
@@ -2131,7 +2255,7 @@ for line in sys.stdin:
             Some(38_000),
             &stop,
             |_, _, _| Ok(()),
-            decode_chunk_optional,
+            decode_chunk_with_preroll,
             |_, inf, _| Ok(inf),
             |_, _, _, emit| {
                 tail_calls.set(tail_calls.get() + 1);
@@ -2177,7 +2301,7 @@ for line in sys.stdin:
                 assert!(probe["streams"][0]["codec_name"].as_str().is_some());
                 Ok(())
             },
-            decode_chunk_optional,
+            decode_chunk_with_preroll,
             |_, inf, _| Ok(inf),
             |_, chunk, _, emit| {
                 recognized.set(recognized.get() + 1);
@@ -2216,7 +2340,7 @@ for line in sys.stdin:
             Some(30_000),
             &stop,
             |_, _, _| Ok(()),
-            decode_chunk_optional,
+            decode_chunk_with_preroll,
             |_, inf, _| Ok(inf),
             |_, _, _, _| Ok(()),
         )
@@ -2278,7 +2402,7 @@ for line in sys.stdin:
             Some(30_000),
             &stop,
             |_, _, _| Ok(()),
-            decode_chunk_optional,
+            decode_chunk_with_preroll,
             |_, inf, _| Ok(inf),
             |_, _, _, emit| emit(seg(16_000, 17_000, "Old 32s speech")),
         )
@@ -2308,7 +2432,7 @@ for line in sys.stdin:
             Some(15_000),
             &stop,
             |_, _, _| Ok(()),
-            decode_chunk_optional,
+            decode_chunk_with_preroll,
             |_, inf, _| Ok(inf),
             |_, _, _, emit| emit(seg(500, 1_500, "New 4s speech")),
         )
@@ -2349,7 +2473,7 @@ for line in sys.stdin:
             Some(30_000),
             &stop,
             |_, _, _| Ok(()),
-            decode_chunk_optional,
+            decode_chunk_with_preroll,
             |_, inf, _| Ok(inf),
             |_, chunk, _, emit| {
                 if !swapped.replace(true) {
@@ -2513,5 +2637,236 @@ for line in sys.stdin:
             masked_err.downcast_ref::<DomainError>().unwrap().code,
             ErrorCode::SubtitleFailed
         );
+    }
+
+    #[test]
+    fn decode_verified_window_confirms_eof_retries_short_reads_and_errors_on_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |start_ms, dur| {
+            Ok(Some(DecodedChunk::for_test(
+                dir.path().join(format!("v-{start_ms}-{dur}.pcm")),
+                start_ms,
+                dur,
+            )))
+        };
+
+        // 1) Full read triggers zero extra probes.
+        let mut calls = vec![];
+        let full = decode_verified_window(14_000, 17_000, |s, len, preroll| {
+            calls.push((s, len, preroll));
+            make(s, len)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(full.audio.duration_ms, 17_000);
+        assert!(full.confirmed_end_ms.is_none());
+        assert_eq!(calls, vec![(14_000, 17_000, DEFAULT_SEEK_PREROLL_MS)]);
+
+        // 2) False short read (16_882ms with 2s preroll on 60s media) probes, sees
+        //    continuing audio, retries with wider preroll, and recovers full 17s window.
+        calls.clear();
+        let recovered = decode_verified_window(14_000, 17_000, |s, len, preroll| {
+            calls.push((s, len, preroll));
+            if preroll < RETRY_SEEK_PREROLL_MS {
+                make(s, 16_882)
+            } else {
+                make(s, len)
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(recovered.audio.duration_ms, 17_000);
+        assert!(recovered.confirmed_end_ms.is_none());
+        assert_eq!(
+            calls,
+            vec![
+                (14_000, 17_000, DEFAULT_SEEK_PREROLL_MS),
+                (30_882, EOF_PROBE_DURATION_MS, RETRY_SEEK_PREROLL_MS),
+                (14_000, 17_000, RETRY_SEEK_PREROLL_MS),
+            ]
+        );
+
+        // 3) False short read near true EOF (30_920ms): retry recovers missing 118ms and
+        //    confirms exact EOF at 30_920ms via bounded second probe.
+        calls.clear();
+        let near_eof = decode_verified_window(14_000, 17_000, |s, len, preroll| {
+            calls.push((s, len, preroll));
+            let total = 30_920u64;
+            if s >= total {
+                return Ok(None);
+            }
+            if s == 14_000 && preroll < RETRY_SEEK_PREROLL_MS {
+                make(s, 16_802)
+            } else {
+                make(s, (total - s).min(len))
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(near_eof.audio.duration_ms, 16_920);
+        assert_eq!(near_eof.confirmed_end_ms, Some(30_920));
+
+        // 4) True EOF with tiny rounding tail (<= 64ms) even 1ms before window end (30_999ms).
+        let rounded = decode_verified_window(14_000, 17_000, |s, _len, _preroll| {
+            if s == 14_000 {
+                make(s, 16_996)
+            } else {
+                assert_eq!(s, 30_996);
+                make(s, 3)
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(rounded.confirmed_end_ms, Some(30_999));
+
+        // 5) Unrecoverable short read (even 10s preroll truncates while probe finds audio) errors.
+        let err = decode_verified_window(14_000, 17_000, |s, len, _preroll| {
+            if s == 14_000 {
+                make(s, 16_882)
+            } else {
+                make(s, len)
+            }
+        });
+        assert!(err.is_err());
+
+        // 6) Window 0 truncation while audio continues past candidate_end errors.
+        let err0 = decode_verified_window(0, 16_000, |s, len, _preroll| {
+            if s == 0 {
+                make(0, 10_000)
+            } else {
+                make(s, len)
+            }
+        });
+        assert!(err0.is_err());
+    }
+
+    #[test]
+    fn recording_unrecoverable_short_read_preserves_partial_and_journal_uses_max_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let store = crate::store::Store::open(&config.data_dir.join("radio.db")).unwrap();
+        let audio = dir.path().join("short-read.mp3");
+        fs::write(&audio, b"simulated-60s").unwrap();
+        let rec = make_recording("rec-short", &audio, 13, Some(60_000));
+        store.save_recording(&rec).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // Window 0 succeeds; Window 1 always truncates to 16_882ms even on retry while
+        // audio continues past 30_882ms -> errors WITHOUT writing fake end_ms or promoting.
+        let err = transcribe_recording_range_with(
+            &config,
+            &store,
+            &rec.id,
+            Some(0),
+            Some(60_000),
+            &stop,
+            |_, _, _| Ok(()),
+            |_, _, s, len, _, _| {
+                if s == 14_000 {
+                    Ok(Some(DecodedChunk::for_test(
+                        dir.path().join("w1.pcm"),
+                        s,
+                        16_882,
+                    )))
+                } else if s >= 60_000 {
+                    Ok(None)
+                } else {
+                    Ok(Some(DecodedChunk::for_test(
+                        dir.path().join(format!("w-{s}.pcm")),
+                        s,
+                        (60_000 - s).min(len),
+                    )))
+                }
+            },
+            |_, inf, _| Ok(inf),
+            |_, chunk, _, emit| {
+                if chunk.start_ms == 0 {
+                    emit(seg(500, 1_500, "Window 0 preserved"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(err.is_err());
+        assert!(!recording_cache_path(&config, &rec.id).exists());
+        let partial = load_recording_transcript(&config, &rec).unwrap().unwrap();
+        assert_eq!(partial.coverage, "partial");
+        assert!(partial.end_ms.is_none());
+        assert_eq!(partial.covered_ranges_ms, vec![[0, 15_000]]);
+        assert_eq!(partial.segments[0].text, "Window 0 preserved");
+
+        // Legacy pre-v2 partial (without `:v2` suffix and carrying a poisoned end_ms=30_882)
+        // remains readable for pure reads, but `--transcribe` discards it and starts fresh.
+        let stamp = stat_audio_file(&audio).unwrap();
+        let legacy_partial = RecordingPartial {
+            version: 2,
+            path: rec.path.clone(),
+            size_bytes: rec.size_bytes,
+            file_stamp: stamp,
+            source: format!(
+                "{}:{}:{}",
+                config.settings.subtitles.model,
+                config.settings.subtitles.language,
+                config.settings.subtitles.max_segment_secs
+            ),
+            windows: [0, 1, 2].into(),
+            end_ms: Some(30_882),
+            segments: vec![seg(500, 1_500, "Legacy partial cue")],
+        };
+        save_recording_partial(&config, &rec.id, &legacy_partial).unwrap();
+        assert_eq!(
+            load_recording_transcript(&config, &rec)
+                .unwrap()
+                .unwrap()
+                .segments[0]
+                .text,
+            "Legacy partial cue"
+        );
+        let decoded = std::cell::RefCell::new(Vec::new());
+        transcribe_recording_range_with(
+            &config,
+            &store,
+            &rec.id,
+            Some(45_000),
+            Some(60_000),
+            &stop,
+            |_, _, _| Ok(()),
+            |_, _, s, len, _, _| simulate_decode(dir.path(), 60_000, &decoded, s, len),
+            |_, inf, _| Ok(inf),
+            |_, _, _, emit| emit(seg(46_000, 47_000, "Fresh v2 tail")),
+        )
+        .unwrap();
+        let fresh = load_recording_transcript(&config, &rec).unwrap().unwrap();
+        assert_eq!(fresh.coverage, "partial");
+        assert_eq!(fresh.end_ms, Some(60_000));
+        assert_eq!(fresh.covered_ranges_ms, vec![[45_000, 60_000]]);
+        assert_eq!(fresh.segments[0].text, "Fresh v2 tail");
+
+        // Journal replay uses monotonic max(end_ms), never min(end_ms), so a later window
+        // slightly past an earlier rounded EOF does not corrupt the cache on reload.
+        let partial_path = recording_partial_path(&config, &rec.id);
+        let base_stamp = stat_audio_file(&audio).unwrap();
+        fs::write(
+            &partial_path,
+            format!(
+                "{}\n{}\n{}\n",
+                serde_json::json!({
+                    "version": 2,
+                    "path": rec.path,
+                    "size_bytes": rec.size_bytes,
+                    "file_stamp": base_stamp,
+                    "source": asr_source_key(&config),
+                    "windows": [],
+                    "end_ms": null,
+                    "segments": []
+                }),
+                serde_json::json!([1, 30_005, [{"epoch": 0, "start_ms": 29_000, "end_ms": 30_000, "text": "w1"}]]),
+                serde_json::json!([2, 30_020, [{"epoch": 0, "start_ms": 30_000, "end_ms": 30_020, "text": "w2"}]])
+            ),
+        )
+        .unwrap();
+        let replayed = load_recording_transcript(&config, &rec).unwrap().unwrap();
+        assert_eq!(replayed.end_ms, Some(30_020));
+        assert_eq!(replayed.segments.len(), 2);
     }
 }
