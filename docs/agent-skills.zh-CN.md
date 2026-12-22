@@ -48,13 +48,13 @@ radio --version
 radio --json-v2 doctor
 ```
 
-> **录音转写能力说明**：在 **v0.15.0** 中，`radio recordings transcript <ID> --transcribe`
-> 会先对整段已停止录音执行离线 ASR，再按 `--from`/`--to` 过滤返回。支持局部转写的
-> 构建会将 `[from, to)` 向外对齐到 15 秒窗口边界并附带前后 1 秒解码上下文（因此
+> **录音转写能力说明**：从 **v0.16.0** 起，`radio recordings transcript <ID> --transcribe`
+> 会将 `[from, to)` 向外对齐到 15 秒窗口边界并附带前后 1 秒解码上下文（因此
 > `covered_ranges_ms` 可能略超出精确 `--from`/`--to`，而返回的 `items` 仍严格过滤在
-> `[from, to)` 内），并以 `.partial.json` 增量复用。由于未发版构建的 `radio --version`
-> 仍可能显示 `0.15.0`，请通过 `radio --lang en recordings transcript --help` 检查是否
-> 包含 `"for the requested window"`（而非仅看 `--version`），未确认时按整段转写保守处理。
+> `[from, to)` 内），并以 `.partial.json` 增量复用；在旧版 **v0.15.0** 中则会先对整段
+> 已停止录音执行离线 ASR，再按 `--from`/`--to` 过滤返回。也可通过
+> `radio --lang en recordings transcript --help` 检查是否包含
+> `"for the requested window"` 直接确认当前二进制的能力。
 
 如需使用可选的本地离线 ASR（`--transcribe`），请先安装 `uv` 并显式准备语音运行时与
 模型（详见[字幕设置](configuration.zh-CN.md#直播字幕)）：
@@ -113,7 +113,7 @@ cp -r skills/radio-cli-* ~/.agents/skills/
   `status`、`recovery_pending: false` 和 `reconnects`（`> 0` 时提醒可能有直播缺口），
   先查已有缓存，再在授权后运行
   `radio --json-v2 recordings transcript <ID> --from 00:00 --to 15:00 --transcribe --limit 500`
-  （高于 v0.15.0 的构建仅解码推理 0–15 分钟窗口并增量缓存，v0.15.0 会先整段转写），
+  （v0.16.0+ 仅解码推理 0–15 分钟窗口并增量缓存，v0.15.0 会先整段转写），
   按 `has_more` 取全并输出 `notes/broadcast.md`。
 
 ### 3. 不下载整集的播客局部转写与要点提取

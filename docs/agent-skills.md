@@ -53,16 +53,15 @@ radio --version
 radio --json-v2 doctor
 ```
 
-> **Capability note on recording ASR:** On **v0.15.0**,
-> `radio recordings transcript <ID> --transcribe` transcribes the entire stopped
-> recording first before slicing `--from`/`--to`. Builds with windowed recording
-> ASR align `[from, to)` outward to 15-second windows (with 1s decode context,
-> so `covered_ranges_ms` can extend to enclosing 15-second boundaries while
-> returned `items` stay filtered to `[from, to)`) and reuse incremental
-> `.partial.json` checkpoints. Because pre-release builds may still report
-> `radio 0.15.0` in `--version`, verify capability via
+> **Capability note on recording ASR:** Starting in **v0.16.0**,
+> `radio recordings transcript <ID> --transcribe` aligns `[from, to)` outward
+> to 15-second windows (with 1s decode context, so `covered_ranges_ms` can
+> extend to enclosing 15-second boundaries while returned `items` stay filtered
+> to `[from, to)`) and reuses incremental `.partial.json` checkpoints. On
+> legacy **v0.15.0**, it transcribes the entire stopped recording first before
+> slicing `--from`/`--to`. You can also verify capability directly via
 > `radio --lang en recordings transcript --help` (`"for the requested window"`
-> vs `"for this stopped recording"`) rather than `--version` alone.
+> vs `"for this stopped recording"`).
 
 For optional local offline ASR (`--transcribe`), install `uv` and explicitly
 prepare the isolated speech runtime and model (see
@@ -123,8 +122,8 @@ Markdown notes or inspecting local code uses your host agent's file tools.
   to verify `status`, `recovery_pending: false`, and `reconnects` (warning if
   `reconnects > 0`), checks cached captions first, then runs
   `radio --json-v2 recordings transcript <ID> --from 00:00 --to 15:00 --transcribe --limit 500`
-  (noting that builds newer than v0.15.0 transcribe only the 0–15 min windows
-  incrementally, whereas v0.15.0 transcribes the full recording first),
+  (noting that v0.16.0+ transcribes only the 0–15 min windows incrementally,
+  whereas v0.15.0 transcribes the full recording first),
   paginates by `has_more`, and writes `notes/broadcast.md`.
 
 ### 3. Windowed Podcast Transcription Without Downloading the Whole Episode

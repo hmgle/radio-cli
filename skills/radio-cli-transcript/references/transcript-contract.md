@@ -79,7 +79,7 @@ returned all `total` cues — always check `has_more`!
 | Import VTT/SRT | `podcast subtitles <ID> --file <PATH>` | `{id, segments}` | Full cache `.lock` (`Replace`) |
 | Whole-episode podcast ASR | `podcast subtitles <ID> --transcribe` | `{id, segments}` | `InferenceLock` + shared `EpisodeAudioLock`; acquires `media.lock` **only** if missing audio must be downloaded |
 | Read recording transcript | `recordings transcript <ID> [QUERY]` | `TranscriptPage` | None (lock-free snapshot of complete or `.partial.json` cache) |
-| Offline recording ASR | `recordings transcript <ID> [QUERY] --transcribe` | `TranscriptPage` | Shared `RecordingLock` (coexists with `recordings play`) + nonblocking `.partial.lock` + `InferenceLock` (only when inference is needed). No `media.lock`. Windowed on builds > v0.15.0; whole-recording on v0.15.0. |
+| Offline recording ASR | `recordings transcript <ID> [QUERY] --transcribe` | `TranscriptPage` | Shared `RecordingLock` (coexists with `recordings play`) + nonblocking `.partial.lock` + `InferenceLock` (only when inference is needed). No `media.lock`. Windowed on v0.16.0+; whole-recording on v0.15.0. |
 | Speech doctor / setup / models | `subtitles doctor\|setup\|models list\|install\|verify\|remove` | JSON object/array | `resources.lock` (shared for read/verify, exclusive for setup/install/remove) |
 
 ## Speech Model Presets

@@ -10,9 +10,8 @@ description: >-
 license: MIT
 compatibility: >-
   Requires radio-cli v0.15.0+ on Linux or macOS with shell access to the radio
-  CLI (windowed recording ASR requires a build newer than v0.15.0; optional
-  local ASR requires uv, ffmpeg, and Linux glibc x86_64 or macOS
-  x86_64/arm64).
+  CLI (windowed recording ASR requires v0.16.0+; optional local ASR requires
+  uv, ffmpeg, and Linux glibc x86_64 or macOS x86_64/arm64).
 ---
 
 # radio-cli Transcript
@@ -60,18 +59,17 @@ radio recordings, or run decoupled offline ASR without interrupting an open
      result, decoded/cached `covered_ranges_ms` can extend beyond exact
      `--from`/`--to` bounds to the enclosing 15-second boundaries while
      returned `items` remain filtered to cues overlapping `[from, to)`.
-   - **Detecting windowed recording ASR:** Do **not** rely solely on
-     `radio --version` (pre-release builds after v0.15.0 may still report
-     `radio 0.15.0`). Inspect `radio --lang en recordings transcript --help`:
-     - Builds with windowed recording ASR report `"for the requested window"`
-       (decoding only uncovered 15-second windows, caching `.partial.json`
-       incrementally, acquiring `InferenceLock` only when inference is needed,
-       and confirming past-EOF as `coverage: "none"`, `status: "uncovered"`
-       without launching a worker).
+   - **Detecting windowed recording ASR:** Windowed recording ASR shipped in
+     **v0.16.0+**. Because custom or dev builds may not match a release tag,
+     inspect `radio --lang en recordings transcript --help` in addition to
+     `radio --version`:
+     - v0.16.0+ reports `"for the requested window"` (decoding only uncovered
+       15-second windows, caching `.partial.json` incrementally, acquiring
+       `InferenceLock` only when inference is needed, and confirming past-EOF
+       as `coverage: "none"`, `status: "uncovered"` without launching a worker).
      - Legacy v0.15.0 reports `"for this stopped recording"` and transcribes
        the **entire** recording before filtering `--from`/`--to` — treat
-       unverified `0.15.0` builds conservatively and do not promise windowed
-       recording ASR.
+       v0.15.0 builds conservatively and do not promise windowed recording ASR.
 3. **Coverage & status honesty (never hallucinate).** Always inspect `coverage`,
    `status`, `source`, `total`, `has_more`, and `covered_ranges_ms`:
    - `complete` + `uncovered`: `from >= end_ms` (past EOF) — do not suggest
@@ -151,8 +149,7 @@ radio recordings, or run decoupled offline ASR without interrupting an open
      note `podcast subtitles <ID> --transcribe` runs whole-episode ASR, returns
      only `{id, segments}`, and acquires `media.lock` only if downloading
      missing audio).
-   - Recording window (windowed on builds newer than v0.15.0; full-recording on
-     v0.15.0):
+   - Recording window (windowed on v0.16.0+; full-recording on v0.15.0):
      `radio --json-v2 recordings transcript "<RECORDING_ID>" --from 00:00 --to 15:00 --transcribe --limit 500`
 
 ### 3. Speech Runtime & Model Maintenance (Explicit Authorization Required)
