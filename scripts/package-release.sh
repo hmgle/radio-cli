@@ -74,9 +74,18 @@ git archive HEAD README.md README.zh-CN.md LICENSE CHANGELOG.md CONTRIBUTING.md 
     skills \
     locales/LICENSE.unicode | tar -x -C "$release_dir"
 if (( release_cross )); then
-    release_host_binary=${RADIO_HOST_BINARY:-"target/$release_native/release/radio"}
-    if [[ ! -x "$release_host_binary" ]]; then
-        cargo build --release --locked --target "$release_native"
+    if [[ -n "${RADIO_HOST_BINARY:-}" ]]; then
+        release_host_binary=$RADIO_HOST_BINARY
+        test -x "$release_host_binary" || {
+            printf 'RADIO_HOST_BINARY is not executable: %s\n' "$release_host_binary" >&2
+            exit 1
+        }
+    else
+        # Build the native host binary from this clean HEAD checkout using the
+        # fast dev profile so completions and man match the exact source
+        # without incurring a redundant release LTO build.
+        cargo build --locked --bin radio
+        release_host_binary="target/debug/radio"
     fi
     test "$("$release_host_binary" --version)" = "radio $release_version"
     for release_shell in bash zsh fish; do
