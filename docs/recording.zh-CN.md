@@ -75,11 +75,14 @@ radio recordings open
 
 `recordings info` 输出单条录音的完整 JSON 元数据（含 `started_at`、`stopped_at`、
 `media_duration_ms`、`reconnects`、`status` 及请求时长/截止时间）。`recordings transcript`
-读取已缓存字幕；显式传入 `--transcribe` 时可对已停止且可解码的录音（`complete` 或
-已恢复的 `interrupted`）执行离线 ASR，且不阻塞 TUI 播放；活跃或待恢复录音会返回
-`recording_in_use`。`recordings remove` 默认删除索引对应的媒体文件与 sidecar，`--index-only`
-保留媒体文件与 sidecar 仅删索引；两种模式均会清理 `data_dir` 下的派生录音字幕缓存
-（录音处于录制、播放、转写或待恢复状态时返回 `recording_in_use`）。
+无锁快照读取已缓存的完整或局部字幕；显式传入 `--transcribe` 时，对已停止且可解码的录音
+（`complete` 或已恢复的 `interrupted`）按 15 秒窗口执行分段离线 ASR，不阻塞 TUI 播放。
+`--from`/`--to` 限定实际解码与转写的 `[from, to)` 媒体时间区间（省略 `--to` 转写到结尾，
+省略 `--from` 从头开始，均省略则完整转写）；已完成窗口会以增量缓存保存在 `data_dir` 下，
+补齐至结尾后自动提升为完整缓存；活跃或待恢复录音会返回 `recording_in_use`。
+`recordings remove` 默认删除索引对应的媒体文件与 sidecar，`--index-only`
+保留媒体文件与 sidecar 仅删索引；两种模式均会清理 `data_dir` 下的全部派生录音字幕缓存
+（含完整与局部文件；录音处于录制、播放、转写或待恢复状态时返回 `recording_in_use`）。
 `recordings open` 使用平台文件管理器打开配置的录音目录。
 
 中断或失败的录音会保留 `.part` 文件和诊断状态。`radio recordings recover`（以及 TUI

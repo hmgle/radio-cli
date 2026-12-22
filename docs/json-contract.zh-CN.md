@@ -180,7 +180,9 @@ CLI 字幕命令接受单集 ID 或精确的 `节目标题::单集标题`。TUI 
 （校验 `206` 与有效 `Content-Range`），对 `.partial.json` 采用非阻塞写锁与无锁快照读，
 绝不覆盖已有完整或并发导入字幕，且远端不支持 Range 定位时返回 `remote_seek_unsupported` 而不会静默下载整集。录音转写仅接受已停止且可解码的录音
 （`complete` 或已恢复的 `interrupted`），对活跃或待恢复录音返回 `recording_in_use`，
-并将结果缓存在 `data_dir` 下。
+仅按 15 秒窗口解码并转写与 `[from, to)` 相交的未覆盖区间（省略边界时分别默认为起点/结尾），
+对 `.partial.json` 同样采用非阻塞写锁与无锁快照读（仅在实际需要推理时才获取推理并发锁），
+补齐后提升为 `data_dir` 下的完整缓存，并在 `recordings remove` 时一并清理完整与局部缓存文件。
 
 `podcast library` 返回与 `episodes` 相同的分页结构；行额外包含 `author`、
 `feed_title`、`queued`、`saved` 和可选的 `download_state`。`queue list` 也包含
