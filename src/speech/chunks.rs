@@ -250,12 +250,24 @@ pub(crate) fn decode_chunk_optional(
         ]);
     }
     if start_ms > 0 {
-        command.args(["-ss", &format!("{:.3}", start_ms as f64 / 1000.)]);
+        let seek = format!("{:.3}", start_ms as f64 / 1000.);
+        // Hybrid input+output seek with preserved timestamps: fast seek for
+        // large files while preventing Ogg/Vorbis input-seek clamping past EOF.
+        command.args([
+            "-ss",
+            &seek,
+            "-i",
+            input,
+            "-copyts",
+            "-start_at_zero",
+            "-ss",
+            &seek,
+        ]);
+    } else {
+        command.args(["-i", input]);
     }
     command
         .args([
-            "-i",
-            input,
             "-t",
             &format!("{:.3}", duration_ms as f64 / 1000.),
             "-map",

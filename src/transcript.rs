@@ -193,6 +193,16 @@ pub(crate) fn build_page(
     input: Option<TranscriptInput>,
     query: &TranscriptQuery,
 ) -> Result<TranscriptPage> {
+    build_page_with_eof(id, kind, input, query, false)
+}
+
+pub(crate) fn build_page_with_eof(
+    id: String,
+    kind: &'static str,
+    input: Option<TranscriptInput>,
+    query: &TranscriptQuery,
+    confirmed_past_eof: bool,
+) -> Result<TranscriptPage> {
     query.validate()?;
     let Some(input) = input else {
         return Ok(TranscriptPage {
@@ -201,7 +211,11 @@ pub(crate) fn build_page(
             source: None,
             language: None,
             coverage: "none",
-            status: "missing",
+            status: if confirmed_past_eof {
+                "uncovered"
+            } else {
+                "missing"
+            },
             requested_from_ms: query.from,
             requested_to_ms: query.to,
             covered_ranges_ms: vec![],
@@ -361,11 +375,80 @@ fn format_timestamp(ms: u64, decimal: char) -> String {
     format!("{}{decimal}{millis:03}", format_clock(ms))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AudioFileStamp {
+    size_bytes: u64,
+    mtime_ns: i128,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn stat_audio_file(path: &Path) -> Result<Option<AudioFileStamp>> {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as i128);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(Some(AudioFileStamp {
+            size_bytes: meta.len(),
+            mtime_ns,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Some(AudioFileStamp {
+            size_bytes: meta.len(),
+            mtime_ns,
+        }))
+    }
+}
+
+fn cache_matches_disk(
+    record: &Recording,
+    cached_size: u64,
+    cached_stamp: Option<&AudioFileStamp>,
+) -> Result<bool> {
+    match stat_audio_file(Path::new(&record.path))? {
+        Some(disk) => match cached_stamp {
+            Some(stamp) => Ok(*stamp == disk),
+            None => Ok(cached_size == disk.size_bytes),
+        },
+        // Preserve pure-read cache contract when the audio file is absent on disk.
+        None => Ok(true),
+    }
+}
+
+fn ensure_audio_unchanged(path: &Path, expected: &AudioFileStamp) -> Result<()> {
+    match stat_audio_file(path)? {
+        Some(current) if current == *expected => Ok(()),
+        _ => Err(corrupt_recording_cache(
+            "recording audio file changed during transcription",
+        )),
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct RecordingTranscriptCache {
     version: u8,
     path: String,
     size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_stamp: Option<AudioFileStamp>,
     source: String,
     #[serde(default)]
     language: Option<String>,
@@ -379,6 +462,8 @@ struct RecordingPartial {
     version: u8,
     path: String,
     size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_stamp: Option<AudioFileStamp>,
     source: String,
     windows: BTreeSet<u64>,
     end_ms: Option<u64>,
@@ -466,15 +551,31 @@ fn validate_recording_segments(segments: &mut [Segment]) -> Result<()> {
     Ok(())
 }
 
-fn read_bounded(path: &Path) -> Result<Vec<u8>> {
+fn validate_partial_segment_windows(windows: &BTreeSet<u64>, segments: &[Segment]) -> Result<()> {
+    for s in segments {
+        let win = s.start_ms / WINDOW;
+        let win_end = win.saturating_add(1).saturating_mul(WINDOW);
+        if !windows.contains(&win) || s.end_ms > win_end {
+            return Err(corrupt_recording_cache(
+                "recording partial segment lies outside covered windows",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_bounded_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
     let mut data = Vec::new();
-    fs::File::open(path)?
-        .take(CACHE_LIMIT + 1)
-        .read_to_end(&mut data)?;
+    file.take(CACHE_LIMIT + 1).read_to_end(&mut data)?;
     if data.len() as u64 > CACHE_LIMIT {
         return Err(corrupt_recording_cache("transcript cache too large"));
     }
-    Ok(data)
+    Ok(Some(data))
 }
 
 pub(crate) fn load_recording_cache(
@@ -482,20 +583,22 @@ pub(crate) fn load_recording_cache(
     record: &Recording,
 ) -> Result<Option<TranscriptInput>> {
     let path = recording_cache_path(config, &record.id);
-    if !path.exists() {
+    let Some(data) = read_bounded_optional(&path)? else {
         return Ok(None);
-    }
-    let mut cache: RecordingTranscriptCache = serde_json::from_slice(&read_bounded(&path)?)
-        .map_err(|err| {
-            corrupt_recording_cache(format!("corrupt recording transcript cache: {err}"))
-        })?;
+    };
+    let mut cache: RecordingTranscriptCache = serde_json::from_slice(&data).map_err(|err| {
+        corrupt_recording_cache(format!("corrupt recording transcript cache: {err}"))
+    })?;
     if cache.version != 1 {
         return Err(corrupt_recording_cache(format!(
             "unsupported recording transcript cache version {}",
             cache.version
         )));
     }
-    if cache.path != record.path || cache.size_bytes != record.size_bytes {
+    if cache.path != record.path
+        || cache.size_bytes != record.size_bytes
+        || !cache_matches_disk(record, cache.size_bytes, cache.file_stamp.as_ref())?
+    {
         return Ok(None);
     }
     validate_recording_segments(&mut cache.segments)?;
@@ -526,10 +629,9 @@ fn read_recording_partial(config: &Config, record: &Recording) -> Result<Option<
     // Lock-free atomic snapshot read: writers only replace via atomic rename or
     // append newline-terminated records, and torn trailing lines are ignored.
     let path = recording_partial_path(config, &record.id);
-    if !path.exists() {
+    let Some(data) = read_bounded_optional(&path)? else {
         return Ok(None);
-    }
-    let data = read_bounded(&path)?;
+    };
     let mut values = serde_json::Deserializer::from_slice(&data).into_iter::<RecordingPartial>();
     let mut partial = values
         .next()
@@ -542,7 +644,10 @@ fn read_recording_partial(config: &Config, record: &Recording) -> Result<Option<
             partial.version
         )));
     }
-    if partial.path != record.path || partial.size_bytes != record.size_bytes {
+    if partial.path != record.path
+        || partial.size_bytes != record.size_bytes
+        || !cache_matches_disk(record, partial.size_bytes, partial.file_stamp.as_ref())?
+    {
         return Ok(None);
     }
     let tail = &data[values.byte_offset()..];
@@ -559,6 +664,15 @@ fn read_recording_partial(config: &Config, record: &Recording) -> Result<Option<
                 "duplicate window index in recording partial journal",
             ));
         }
+        let win_start = index.saturating_mul(WINDOW);
+        let win_end = index.saturating_add(1).saturating_mul(WINDOW);
+        for cue in &cues {
+            if cue.start_ms < win_start || cue.end_ms > win_end {
+                return Err(corrupt_recording_cache(
+                    "recording partial journal segment outside its window",
+                ));
+            }
+        }
         if let Some(end) = end {
             partial.end_ms = Some(partial.end_ms.map_or(end, |prev| prev.min(end)));
         }
@@ -571,6 +685,7 @@ fn read_recording_partial(config: &Config, record: &Recording) -> Result<Option<
         ));
     }
     validate_recording_segments(&mut partial.segments)?;
+    validate_partial_segment_windows(&partial.windows, &partial.segments)?;
     Ok(Some(partial))
 }
 
@@ -594,10 +709,28 @@ pub(crate) fn load_recording_transcript(
     config: &Config,
     record: &Recording,
 ) -> Result<Option<TranscriptInput>> {
-    if let Some(complete) = load_recording_cache(config, record)? {
+    load_recording_transcript_with(
+        || load_recording_cache(config, record),
+        || load_recording_partial(config, record),
+    )
+}
+
+/// Bounded lock-free read across promotion: writers always atomically publish
+/// the complete cache BEFORE deleting `.partial.json`, so checking
+/// `complete -> partial -> complete` never returns a false `missing` when a
+/// concurrent promotion completes between the first two steps, while never
+/// masking corrupt-cache or I/O errors.
+fn load_recording_transcript_with(
+    mut read_complete: impl FnMut() -> Result<Option<TranscriptInput>>,
+    mut read_partial: impl FnMut() -> Result<Option<TranscriptInput>>,
+) -> Result<Option<TranscriptInput>> {
+    if let Some(complete) = read_complete()? {
         return Ok(Some(complete));
     }
-    load_recording_partial(config, record)
+    if let Some(partial) = read_partial()? {
+        return Ok(Some(partial));
+    }
+    read_complete()
 }
 
 fn save_recording_partial(config: &Config, id: &str, partial: &RecordingPartial) -> Result<()> {
@@ -640,7 +773,8 @@ pub(crate) fn save_recording_cache(
     language: Option<String>,
     segments: Vec<Segment>,
 ) -> Result<()> {
-    save_recording_cache_with_end(config, record, source, language, None, segments)
+    let file_stamp = stat_audio_file(Path::new(&record.path))?;
+    save_recording_cache_with_end(config, record, source, language, None, file_stamp, segments)
 }
 
 fn save_recording_cache_with_end(
@@ -649,6 +783,7 @@ fn save_recording_cache_with_end(
     source: &str,
     language: Option<String>,
     end_ms: Option<u64>,
+    file_stamp: Option<AudioFileStamp>,
     mut segments: Vec<Segment>,
 ) -> Result<()> {
     validate_recording_segments(&mut segments)?;
@@ -665,6 +800,7 @@ fn save_recording_cache_with_end(
         version: 1,
         path: record.path.clone(),
         size_bytes: record.size_bytes,
+        file_stamp,
         source: source.into(),
         language: language.filter(|l| !l.trim().is_empty() && !l.eq_ignore_ascii_case("auto")),
         end_ms: end_ms.or(record.media_duration_ms),
@@ -683,7 +819,7 @@ pub(crate) fn transcribe_recording_range(
     from_ms: Option<u64>,
     to_ms: Option<u64>,
     stop: &Arc<AtomicBool>,
-) -> Result<Recording> {
+) -> Result<(Recording, bool)> {
     transcribe_recording_range_with(
         config,
         store,
@@ -727,7 +863,7 @@ fn transcribe_recording_range_with<R>(
         &AtomicBool,
         &mut dyn FnMut(Segment) -> Result<()>,
     ) -> Result<()>,
-) -> Result<Recording> {
+) -> Result<(Recording, bool)> {
     crate::error::check_cancelled(stop)?;
     if let (Some(from), Some(to)) = (from_ms, to_ms)
         && from >= to
@@ -748,7 +884,14 @@ fn transcribe_recording_range_with<R>(
         );
     }
     let audio_path = Path::new(&record.path);
-    if !audio_path.is_file() || record.size_bytes == 0 {
+    let Some(initial_stamp) = stat_audio_file(audio_path)?.filter(|s| s.size_bytes > 0) else {
+        bail!(
+            DomainError::new(ErrorCode::RecordingNotTranscribable)
+                .with("id", &record.id)
+                .with("status", "missing_audio")
+        );
+    };
+    if record.size_bytes == 0 {
         bail!(
             DomainError::new(ErrorCode::RecordingNotTranscribable)
                 .with("id", &record.id)
@@ -756,13 +899,13 @@ fn transcribe_recording_range_with<R>(
         );
     }
     if load_recording_cache(config, &record)?.is_some() {
-        return Ok(record);
+        return Ok((record, false));
     }
 
     let _partial_lock = try_lock_recording_partial(config, &record.id)?;
     // Re-check complete cache under the writer lock in case another job just promoted it.
     if load_recording_cache(config, &record)?.is_some() {
-        return Ok(record);
+        return Ok((record, false));
     }
 
     let source_key = asr_source_key(config);
@@ -772,6 +915,7 @@ fn transcribe_recording_range_with<R>(
             version: 2,
             path: record.path.clone(),
             size_bytes: record.size_bytes,
+            file_stamp: Some(initial_stamp.clone()),
             source: source_key.clone(),
             ..Default::default()
         });
@@ -779,32 +923,40 @@ fn transcribe_recording_range_with<R>(
     let start_win = (from_ms.unwrap_or(0) / WINDOW).min(MAX_WINDOW_INDEX);
     let end_win = to_ms.map(|t| t.div_ceil(WINDOW).min(MAX_WINDOW_INDEX + 1));
     if next_window_in_range(&partial.windows, partial.end_ms, start_win, end_win).is_none() {
+        let past_eof = partial
+            .end_ms
+            .is_some_and(|end| from_ms.unwrap_or(0) >= end);
         if windows_complete(&partial.windows, partial.end_ms) {
+            ensure_audio_unchanged(audio_path, &initial_stamp)?;
             save_recording_cache_with_end(
                 config,
                 &record,
                 "local-asr",
                 Some(config.settings.subtitles.language.clone()),
                 partial.end_ms,
+                Some(initial_stamp),
                 partial.segments.clone(),
             )?;
             let _ = fs::remove_file(recording_partial_path(config, &record.id));
         }
-        return Ok(record);
+        return Ok((record, past_eof));
     }
 
     // Acquire global inference concurrency lock ONLY when real decoding/ASR work is needed.
     let mut inference = Some(crate::speech::acquire_inference(config)?);
     probe_audio(config, &record.path, stop)?;
+    ensure_audio_unchanged(audio_path, &initial_stamp)?;
 
     let mut recognizer: Option<R> = None;
     let mut partial_initialized = false;
     let mut end_updated = false;
+    let mut confirmed_past_eof = false;
+    let mut cursor = start_win;
 
-    while let Some(index) =
-        next_window_in_range(&partial.windows, partial.end_ms, start_win, end_win)
+    while let Some(index) = next_window_in_range(&partial.windows, partial.end_ms, cursor, end_win)
     {
         crate::error::check_cancelled(stop)?;
+        ensure_audio_unchanged(audio_path, &initial_stamp)?;
         if partial.windows.len() >= MAX_SEGMENTS {
             return Err(corrupt_recording_cache(
                 "recording exceeds maximum partial window count",
@@ -816,6 +968,9 @@ fn transcribe_recording_range_with<R>(
 
         let Some(audio) = decode_window(config, &record.path, start, length, stop)? else {
             // Nonzero seek cleanly reached EOF with zero bytes; remaining windows are past EOF.
+            if index == start_win {
+                confirmed_past_eof = true;
+            }
             break;
         };
         let chunk_end = start.saturating_add(audio.duration_ms);
@@ -828,6 +983,9 @@ fn transcribe_recording_range_with<R>(
         }
         if chunk_end <= origin {
             // Audio ended inside the pre-window context; this window is strictly past EOF.
+            if index == start_win {
+                confirmed_past_eof = true;
+            }
             break;
         }
 
@@ -839,6 +997,21 @@ fn transcribe_recording_range_with<R>(
         }
         if !partial_initialized {
             partial.version = 2;
+            partial.file_stamp = Some(initial_stamp.clone());
+            // Remove any stale complete cache for an earlier on-disk version under its lock.
+            let stale_complete = recording_cache_path(config, &record.id);
+            if stale_complete.exists()
+                && let Ok(lock) = fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .read(true)
+                    .write(true)
+                    .open(stale_complete.with_extension("lock"))
+                && lock.lock_exclusive().is_ok()
+                && load_recording_cache(config, &record)?.is_none()
+            {
+                let _ = fs::remove_file(&stale_complete);
+            }
             save_recording_partial(config, &record.id, &partial)?;
             partial_initialized = true;
         }
@@ -861,25 +1034,30 @@ fn transcribe_recording_range_with<R>(
         };
         recognize_window(recognizer.as_mut().unwrap(), &audio, stop, &mut collect)?;
         crate::error::check_cancelled(stop)?;
+        ensure_audio_unchanged(audio_path, &initial_stamp)?;
         save_recording_window(config, &record.id, &mut partial, index, received)?;
         end_updated = false;
+        cursor = index.saturating_add(1);
     }
 
     if windows_complete(&partial.windows, partial.end_ms) {
+        ensure_audio_unchanged(audio_path, &initial_stamp)?;
         save_recording_cache_with_end(
             config,
             &record,
             "local-asr",
             Some(config.settings.subtitles.language.clone()),
             partial.end_ms,
+            Some(initial_stamp),
             partial.segments.clone(),
         )?;
         let _ = fs::remove_file(recording_partial_path(config, &record.id));
     } else if end_updated && !partial.windows.is_empty() {
+        ensure_audio_unchanged(audio_path, &initial_stamp)?;
         save_recording_partial(config, &record.id, &partial)?;
     }
 
-    Ok(record)
+    Ok((record, confirmed_past_eof))
 }
 
 #[cfg(test)]
@@ -1811,5 +1989,339 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(loaded_legacy.coverage, "complete");
         assert_eq!(loaded_legacy.segments[0].text, "Legacy v1");
+    }
+
+    fn encode_sine(config: &Config, path: &Path, secs: u32, codec: &str, format: Option<&str>) {
+        let mut cmd = std::process::Command::new(&config.settings.ffmpeg);
+        cmd.args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=16000",
+            "-t",
+            &secs.to_string(),
+            "-c:a",
+            codec,
+        ]);
+        if let Some(fmt) = format {
+            cmd.args(["-f", fmt]);
+        }
+        cmd.arg(path);
+        crate::process::output(
+            &mut cmd,
+            std::time::Duration::from_secs(15),
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn past_eof_real_mp3_ogg_adts_confirm_uncovered_without_hard_truncating_estimates() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let store = crate::store::Store::open(&config.data_dir.join("radio.db")).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        for (id, file, codec, fmt) in [
+            ("rec-eof-mp3", "clip.mp3", "libmp3lame", None),
+            ("rec-eof-ogg", "clip.ogg", "libvorbis", None),
+            ("rec-eof-aac", "clip.aac", "aac", Some("adts")),
+        ] {
+            let path = dir.path().join(file);
+            encode_sine(&config, &path, 32, codec, fmt);
+            let size = fs::metadata(&path).unwrap().len();
+            let rec = make_recording(id, &path, size, Some(32_000));
+            store.save_recording(&rec).unwrap();
+
+            let (returned, confirmed_past_eof) = transcribe_recording_range_with(
+                &config,
+                &store,
+                id,
+                Some(60_000),
+                Some(75_000),
+                &stop,
+                |cfg, p, s| {
+                    let probe = crate::recorder::probe(cfg, p, s)?;
+                    assert!(probe["streams"][0]["codec_name"].as_str().is_some());
+                    Ok(())
+                },
+                decode_chunk_optional,
+                |_, _, _| -> Result<InferenceLock> {
+                    panic!("{id}: past-EOF must never start speech recognizer")
+                },
+                |_, _, _, _| panic!("{id}: past-EOF must never recognize"),
+            )
+            .unwrap();
+            assert!(confirmed_past_eof, "{id} must confirm past EOF");
+            assert!(!recording_partial_path(&config, id).exists(), "{id}");
+            let loaded = load_recording_transcript(&config, &returned).unwrap();
+            assert!(loaded.is_none(), "{id}");
+            let page = build_page_with_eof(
+                returned.id,
+                "recording",
+                loaded,
+                &TranscriptQuery {
+                    from: Some(60_000),
+                    to: Some(75_000),
+                    ..Default::default()
+                },
+                confirmed_past_eof,
+            )
+            .unwrap();
+            assert_eq!(page.coverage, "none", "{id}");
+            assert_eq!(page.status, "uncovered", "{id}");
+            assert!(page.covered_ranges_ms.is_empty(), "{id}");
+        }
+
+        // Low/estimated DB duration on ADTS (e.g., 10s recorded for a 32s ADTS stream)
+        // must NOT hard-truncate legitimate [15s, 30s) transcription.
+        let adts_path = dir.path().join("clip.aac");
+        let adts_size = fs::metadata(&adts_path).unwrap().len();
+        let underestimated = make_recording("rec-adts-est", &adts_path, adts_size, Some(10_000));
+        store.save_recording(&underestimated).unwrap();
+        let recognized = std::cell::Cell::new(0usize);
+        let (_, past_eof) = transcribe_recording_range_with(
+            &config,
+            &store,
+            &underestimated.id,
+            Some(15_000),
+            Some(30_000),
+            &stop,
+            |cfg, p, s| {
+                let probe = crate::recorder::probe(cfg, p, s)?;
+                assert!(probe["streams"][0]["codec_name"].as_str().is_some());
+                Ok(())
+            },
+            decode_chunk_optional,
+            |_, inf, _| Ok(inf),
+            |_, chunk, _, emit| {
+                recognized.set(recognized.get() + 1);
+                assert!(chunk.duration_ms >= 15_000);
+                emit(seg(16_000, 17_500, "ADTS past estimate"))
+            },
+        )
+        .unwrap();
+        assert!(!past_eof);
+        assert_eq!(recognized.get(), 1);
+        let loaded = load_recording_transcript(&config, &underestimated)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.coverage, "partial");
+        assert_eq!(loaded.segments[0].text, "ADTS past estimate");
+    }
+
+    #[test]
+    fn disk_file_replacement_before_and_during_inference_invalidates_stale_cache_and_guards_pure_read()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let store = crate::store::Store::open(&config.data_dir.join("radio.db")).unwrap();
+        let audio = dir.path().join("replaceable.mp3");
+        encode_sine(&config, &audio, 32, "libmp3lame", None);
+        let size32 = fs::metadata(&audio).unwrap().len();
+        let rec = make_recording("rec-swap", &audio, size32, Some(32_000));
+        store.save_recording(&rec).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // 1) Transcribe [15s, 30s) of the 32s MP3.
+        transcribe_recording_range_with(
+            &config,
+            &store,
+            &rec.id,
+            Some(15_000),
+            Some(30_000),
+            &stop,
+            |_, _, _| Ok(()),
+            decode_chunk_optional,
+            |_, inf, _| Ok(inf),
+            |_, _, _, emit| emit(seg(16_000, 17_000, "Old 32s speech")),
+        )
+        .unwrap();
+        assert_eq!(
+            load_recording_transcript(&config, &rec)
+                .unwrap()
+                .unwrap()
+                .segments[0]
+                .text,
+            "Old 32s speech"
+        );
+
+        // 2) Replace the exact same file on disk with a 4s MP3 (DB row unchanged!).
+        encode_sine(&config, &audio, 4, "libmp3lame", None);
+        assert!(
+            load_recording_transcript(&config, &rec).unwrap().is_none(),
+            "stale 32s partial cache must be invalidated when disk file changes"
+        );
+
+        // Transcribing [0, 15s) on the replaced 4s file produces fresh complete cache with NO old cues.
+        transcribe_recording_range_with(
+            &config,
+            &store,
+            &rec.id,
+            Some(0),
+            Some(15_000),
+            &stop,
+            |_, _, _| Ok(()),
+            decode_chunk_optional,
+            |_, inf, _| Ok(inf),
+            |_, _, _, emit| emit(seg(500, 1_500, "New 4s speech")),
+        )
+        .unwrap();
+        let fresh = load_recording_transcript(&config, &rec).unwrap().unwrap();
+        assert_eq!(fresh.coverage, "complete");
+        assert_eq!(fresh.segments.len(), 1);
+        assert_eq!(fresh.segments[0].text, "New 4s speech");
+
+        // 3) Pure-read cache contract preserved when audio file is absent on disk.
+        let archived = dir.path().join("archived.mp3");
+        let rec_arch = make_recording("rec-arch", &archived, 42, Some(10_000));
+        save_recording_cache(
+            &config,
+            &rec_arch,
+            "local-asr",
+            Some("en".into()),
+            vec![seg(1_000, 2_000, "Archived caption")],
+        )
+        .unwrap();
+        let arch_loaded = load_recording_transcript(&config, &rec_arch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(arch_loaded.segments[0].text, "Archived caption");
+
+        // 4) Replacing audio file MID-INFERENCE aborts without mixing old and new windows.
+        let mid_audio = dir.path().join("mid-swap.mp3");
+        encode_sine(&config, &mid_audio, 32, "libmp3lame", None);
+        let mid_size = fs::metadata(&mid_audio).unwrap().len();
+        let rec_mid = make_recording("rec-mid-swap", &mid_audio, mid_size, Some(32_000));
+        store.save_recording(&rec_mid).unwrap();
+        let swapped = std::cell::Cell::new(false);
+        let mid_err = transcribe_recording_range_with(
+            &config,
+            &store,
+            &rec_mid.id,
+            Some(0),
+            Some(30_000),
+            &stop,
+            |_, _, _| Ok(()),
+            decode_chunk_optional,
+            |_, inf, _| Ok(inf),
+            |_, chunk, _, emit| {
+                if !swapped.replace(true) {
+                    emit(seg(500, 1_500, "Window 0 before swap"))?;
+                    // Swap the file on disk before window 1 runs.
+                    encode_sine(&config, &mid_audio, 4, "libmp3lame", None);
+                    Ok(())
+                } else {
+                    panic!(
+                        "must abort before recognizing window {} after file swap",
+                        chunk.start_ms
+                    );
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            mid_err.downcast_ref::<DomainError>().unwrap().code,
+            ErrorCode::SubtitleFailed
+        );
+    }
+
+    #[test]
+    fn corrupt_partial_segment_outside_windows_and_promotion_race_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let audio = dir.path().join("clip.mp3");
+        fs::write(&audio, b"1234567890").unwrap();
+        let rec = make_recording("rec-bad-partial", &audio, 10, Some(30_000));
+
+        // 1) Base partial has windows=[0] ([0, 15s)) but a cue at 16–17s -> SubtitleFailed!
+        let partial_path = recording_partial_path(&config, &rec.id);
+        fs::create_dir_all(partial_path.parent().unwrap()).unwrap();
+        fs::write(
+            &partial_path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "version": 2,
+                    "path": rec.path,
+                    "size_bytes": rec.size_bytes,
+                    "source": asr_source_key(&config),
+                    "windows": [0],
+                    "end_ms": null,
+                    "segments": [{"epoch": 0, "start_ms": 16000, "end_ms": 17000, "text": "Out of window"}]
+                })
+            ),
+        )
+        .unwrap();
+        let err = load_recording_transcript(&config, &rec).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<DomainError>().unwrap().code,
+            ErrorCode::SubtitleFailed
+        );
+
+        // 2) Journal append for window 0 containing a 16–17s cue -> SubtitleFailed!
+        fs::write(
+            &partial_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "version": 2,
+                    "path": rec.path,
+                    "size_bytes": rec.size_bytes,
+                    "source": asr_source_key(&config),
+                    "windows": [],
+                    "end_ms": null,
+                    "segments": []
+                }),
+                serde_json::json!([0, null, [{"epoch": 0, "start_ms": 16000, "end_ms": 17000, "text": "Bad journal cue"}]])
+            ),
+        )
+        .unwrap();
+        let err2 = load_recording_transcript(&config, &rec).unwrap_err();
+        assert_eq!(
+            err2.downcast_ref::<DomainError>().unwrap().code,
+            ErrorCode::SubtitleFailed
+        );
+
+        // 3) Bounded re-read across promotion: step 1 sees no complete, writer promotes & removes
+        //    partial before step 2, step 3 observes the promoted complete cache instead of missing!
+        let mut complete_reads = 0usize;
+        let raced = load_recording_transcript_with(
+            || {
+                complete_reads += 1;
+                if complete_reads == 1 {
+                    Ok(None)
+                } else {
+                    Ok(Some(TranscriptInput {
+                        source: "local-asr",
+                        language: None,
+                        coverage: "complete",
+                        covered_ranges_ms: vec![[0, 30_000]],
+                        end_ms: Some(30_000),
+                        segments: vec![seg(1_000, 2_000, "Promoted")],
+                    }))
+                }
+            },
+            || Ok(None),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(complete_reads, 2);
+        assert_eq!(raced.coverage, "complete");
+        assert_eq!(raced.segments[0].text, "Promoted");
+
+        // 4) Corrupt-cache or IO errors are NEVER masked by the bounded re-read.
+        let masked_err = load_recording_transcript_with(
+            || Ok(None),
+            || Err(corrupt_recording_cache("corrupt partial")),
+        )
+        .unwrap_err();
+        assert_eq!(
+            masked_err.downcast_ref::<DomainError>().unwrap().code,
+            ErrorCode::SubtitleFailed
+        );
     }
 }

@@ -2390,6 +2390,94 @@ fn decoupled_offline_asr_guards_concurrency_remote_seeking_and_recording_lifecyc
     assert_eq!(failed_rec.status.code(), Some(1));
     let failed_j: serde_json::Value = serde_json::from_slice(&failed_rec.stdout).unwrap();
     assert_eq!(failed_j["error"]["code"], "recording_not_transcribable");
+
+    // First-time past-EOF --transcribe on real 32s MP3 and Ogg Vorbis recordings
+    // confirms EOF -> status=uncovered, coverage=none, zero fake partial cache,
+    // and never starts the speech runtime/model (no subtitle_runtime error).
+    for (id, file, codec) in [
+        ("rec-eof-cli-mp3", "eof32.mp3", "libmp3lame"),
+        ("rec-eof-cli-ogg", "eof32.ogg", "libvorbis"),
+    ] {
+        let clip = dir.path().join(file);
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=16000",
+                "-t",
+                "32",
+                "-c:a",
+                codec,
+            ])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg {codec}");
+        let clip_size = fs::metadata(&clip).unwrap().len();
+        let rec: radio_cli::model::Recording = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "stationuuid": "st-1",
+            "station_name": "Radio",
+            "source_url_resolved": "https://example.test/live",
+            "started_at": "2026-12-18T09:00:00+00:00",
+            "stopped_at": "2026-12-18T09:05:00+00:00",
+            "media_duration_ms": 32000,
+            "codec": if codec == "libmp3lame" { "mp3" } else { "vorbis" },
+            "container": if codec == "libmp3lame" { "mp3" } else { "ogg" },
+            "path": clip,
+            "size_bytes": clip_size,
+            "status": "complete",
+            "error": null,
+            "recovery_pending": false
+        }))
+        .unwrap();
+        store.save_recording(&rec).unwrap();
+
+        let out = radio(dir.path())
+            .args([
+                "--json-v2",
+                "recordings",
+                "transcript",
+                id,
+                "--from",
+                "60",
+                "--to",
+                "75",
+                "--transcribe",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{id} failed: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["ok"], true, "{id}");
+        assert_eq!(j["data"]["coverage"], "none", "{id}");
+        assert_eq!(j["data"]["status"], "uncovered", "{id}");
+        assert_eq!(
+            j["data"]["covered_ranges_ms"],
+            serde_json::json!([]),
+            "{id}"
+        );
+        assert_eq!(j["data"]["items"], serde_json::json!([]), "{id}");
+        let key = format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(id.as_bytes())
+        );
+        assert!(
+            !dir.path()
+                .join("recordings/transcripts")
+                .join(format!("{key}.partial.json"))
+                .exists(),
+            "{id} must not create a fake partial cache"
+        );
+    }
 }
 
 #[test]
