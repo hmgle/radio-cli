@@ -793,9 +793,10 @@ impl WorkerClient {
                         let expected: std::collections::HashSet<&str> =
                             items.iter().map(|i| i.key.as_str()).collect();
                         let mut seen = std::collections::HashSet::with_capacity(out.len());
-                        if out.iter().all(|it| {
+                        let all_valid = out.iter().all(|it| {
                             expected.contains(it.key.as_str()) && seen.insert(it.key.as_str())
-                        }) {
+                        });
+                        if all_valid && seen.len() == expected.len() {
                             Some(out.clone())
                         } else {
                             None
@@ -996,7 +997,8 @@ mod tests {
             ErrorCode::TranslateFailed
         );
 
-        // 2. Bad pack_id on load, bad req_id on translate, unknown key on translate.
+        // 2. Bad pack_id on load, bad req_id on translate, unknown key on translate,
+        //    empty items [] (missing requested key), and missing second key.
         for (load_resp, tr_resp) in [
             (
                 r#"{"ok":true,"version":"1","pack_id":"zh-en"}"#,
@@ -1009,6 +1011,10 @@ mod tests {
             (
                 r#"{"ok":true,"version":"1","pack_id":"en-zh"}"#,
                 r#"{"ok":true,"version":"1","pack_id":"en-zh","req_id":"t-1","items":[{"key":"foreign","text":"坏数据"}]}"#,
+            ),
+            (
+                r#"{"ok":true,"version":"1","pack_id":"en-zh"}"#,
+                r#"{"ok":true,"version":"1","pack_id":"en-zh","req_id":"t-1","items":[]}"#,
             ),
         ] {
             let load_s = load_resp.to_owned();

@@ -145,6 +145,7 @@ struct ActiveJob {
     cues: Vec<PreparedCue>,
     known_keys: HashSet<String>,
     translated_keys: HashSet<String>,
+    pending_cache_keys: Vec<String>,
     attempts: HashMap<String, u8>,
     failed_keys: HashSet<String>,
     translatable_total: usize,
@@ -157,12 +158,19 @@ struct ActiveJob {
 }
 
 impl ActiveJob {
-    fn merge_cues(&mut self, history: &VecDeque<Segment>, existing: &SharedTranslations) -> bool {
+    /// Merges newly arrived or backfilled cues into `self`, returning
+    /// `(changed, newly_added_uncached_translatable_keys)`.
+    fn merge_cues(
+        &mut self,
+        history: &VecDeque<Segment>,
+        existing: &SharedTranslations,
+    ) -> (bool, Vec<String>) {
         if history.is_empty() {
-            return false;
+            return (false, Vec::new());
         }
         // Fast path: check if only tail cues were appended (common progressive ASR case).
         let mut added_any = false;
+        let mut added_keys = Vec::new();
         let existing_guard = existing.read();
         let all_append =
             self.cues.len() <= history.len()
@@ -178,6 +186,8 @@ impl ActiveJob {
                         self.translatable_total += 1;
                         if existing_guard.contains_key(&key) {
                             self.translated_keys.insert(key.clone());
+                        } else {
+                            added_keys.push(key.clone());
                         }
                     }
                     self.cues.push(PreparedCue {
@@ -190,7 +200,7 @@ impl ActiveJob {
                     added_any = true;
                 }
             }
-            return added_any;
+            return (added_any, added_keys);
         }
 
         // General path: out-of-order backfill merge (rebuild cue vector reusing known keys).
@@ -208,6 +218,8 @@ impl ActiveJob {
                 next_total += 1;
                 if existing_guard.contains_key(&key) || self.translated_keys.contains(&key) {
                     next_translated.insert(key.clone());
+                } else if !self.known_keys.contains(&key) {
+                    added_keys.push(key.clone());
                 }
             }
             next_cues.push(PreparedCue {
@@ -228,7 +240,7 @@ impl ActiveJob {
             self.last_anchor = None;
             added_any = true;
         }
-        added_any
+        (added_any, added_keys)
     }
 
     fn next_batch(&mut self, position_ms: u64, max_items: usize) -> Vec<BatchItem> {
@@ -584,7 +596,7 @@ fn prepare_job_off_thread(
 
     // Pure-read SQLite cache off the Engine thread for live history keys only.
     let key_refs: Vec<&str> = query_keys.iter().map(String::as_str).collect();
-    let cached = match cache::load_entries_for_keys(
+    let (cached, pending_cache_keys) = match cache::load_entries_for_keys(
         &start.config,
         "episode",
         &start.episode.id,
@@ -593,7 +605,7 @@ fn prepare_job_off_thread(
         pack,
         &key_refs,
     ) {
-        Ok(map) => map,
+        Ok(map) => (map, Vec::new()),
         Err(err) => {
             if !is_current_gen(state, job_gen, &cancel) {
                 return PrepareOutcome::Preempted;
@@ -601,12 +613,15 @@ fn prepare_job_off_thread(
             if is_sqlite_busy(&err) {
                 publish_if_current(state, job_gen, &cancel, |out| {
                     out.pack = Some(pack);
+                    out.total_count = translatable_total;
                     out.status = TranslationStatus::Busy;
                 });
                 if !wait_or_preempt(state, cond, job_gen, &cancel, Duration::from_millis(300)) {
                     return PrepareOutcome::Preempted;
                 }
-                HashMap::new()
+                // Preserve all query_keys so the worker retries the SQLite read before
+                // demanding a model or running inference.
+                (HashMap::new(), query_keys)
             } else {
                 publish_if_current(state, job_gen, &cancel, |out| {
                     out.pack = Some(pack);
@@ -635,7 +650,7 @@ fn prepare_job_off_thread(
     }
 
     let done_count = translated_keys.len();
-    let all_cached = done_count >= translatable_total;
+    let all_cached = pending_cache_keys.is_empty() && done_count >= translatable_total;
     if all_cached && !start.asr_active {
         publish_if_current(state, job_gen, &cancel, |out| {
             out.pack = Some(pack);
@@ -657,6 +672,7 @@ fn prepare_job_off_thread(
             cues,
             known_keys,
             translated_keys,
+            pending_cache_keys,
             attempts: HashMap::new(),
             failed_keys: HashSet::new(),
             translatable_total,
@@ -669,12 +685,14 @@ fn prepare_job_off_thread(
         }));
     }
 
-    publish_if_current(state, job_gen, &cancel, |out| {
-        out.pack = Some(pack);
-        out.translated_count = done_count;
-        out.total_count = translatable_total;
-        out.status = TranslationStatus::Loading;
-    });
+    if pending_cache_keys.is_empty() {
+        publish_if_current(state, job_gen, &cancel, |out| {
+            out.pack = Some(pack);
+            out.translated_count = done_count;
+            out.total_count = translatable_total;
+            out.status = TranslationStatus::Loading;
+        });
+    }
 
     PrepareOutcome::Ready(Box::new(ActiveJob {
         job_gen,
@@ -690,6 +708,7 @@ fn prepare_job_off_thread(
         cues,
         known_keys,
         translated_keys,
+        pending_cache_keys,
         attempts: HashMap::new(),
         failed_keys: HashSet::new(),
         translatable_total,
@@ -916,7 +935,11 @@ fn run_worker_loop(
                 if let Some(job) = active_job.as_mut() {
                     job.asr_active = asr_active;
                     let entries = job.entries.clone();
-                    if job.merge_cues(&hist, &entries) {
+                    let (changed, added_keys) = job.merge_cues(&hist, &entries);
+                    if !added_keys.is_empty() {
+                        job.pending_cache_keys.extend(added_keys);
+                    }
+                    if changed {
                         let done = job.translated_keys.len();
                         let total = job.translatable_total;
                         let job_gen = job.job_gen;
@@ -946,19 +969,99 @@ fn run_worker_loop(
             continue;
         }
 
+        // Resolve any pending pure-read SQLite lookups (from initial BUSY or progressive appends/backfills)
+        // BEFORE checking model availability or acquiring any inference lock.
+        if !job.pending_cache_keys.is_empty() {
+            let key_refs: Vec<&str> = job.pending_cache_keys.iter().map(String::as_str).collect();
+            match cache::load_entries_for_keys(
+                &job.config,
+                "episode",
+                &job.episode.id,
+                &job.media_fp,
+                Some(&job.source_version),
+                job.pack,
+                &key_refs,
+            ) {
+                Ok(hits) => {
+                    job.pending_cache_keys.clear();
+                    let pairs: Vec<(String, String)> = hits
+                        .into_iter()
+                        .filter(|(k, _)| job.known_keys.contains(k))
+                        .collect();
+                    if !pairs.is_empty() {
+                        entry_rev = entry_rev.wrapping_add(1);
+                        job.entries.insert_batch(entry_rev, &pairs);
+                        for (k, _) in &pairs {
+                            job.translated_keys.insert(k.clone());
+                        }
+                        publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                            out.pack = Some(job.pack);
+                            out.translated_count = job.translated_keys.len();
+                            out.total_count = job.translatable_total;
+                            if matches!(out.status, TranslationStatus::Busy) {
+                                out.status = TranslationStatus::Loading;
+                            }
+                        });
+                    }
+                }
+                Err(err) if is_sqlite_busy(&err) => {
+                    publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                        out.pack = Some(job.pack);
+                        out.translated_count = job.translated_keys.len();
+                        out.total_count = job.translatable_total;
+                        out.status = TranslationStatus::Busy;
+                    });
+                    if !wait_or_preempt(
+                        &state,
+                        &cond,
+                        job.job_gen,
+                        &job.cancel,
+                        Duration::from_millis(300),
+                    ) {
+                        active_job = None;
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    job.pending_cache_keys.clear();
+                    publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                        out.pack = Some(job.pack);
+                        out.status =
+                            TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}")));
+                    });
+                    job.terminal = true;
+                    continue;
+                }
+            }
+            if !is_current_gen(&state, job.job_gen, &job.cancel) {
+                active_job = None;
+                continue;
+            }
+        }
+
         let pos_ms = position_ms.load(Ordering::Relaxed);
         let batch = job.next_batch(pos_ms, BATCH_SIZE);
         if batch.is_empty() {
             if !job.asr_active {
+                let done = job.translated_keys.len();
+                let total = job.translatable_total;
+                let failed = job.failed_keys.len();
                 publish_if_current(&state, job.job_gen, &job.cancel, |out| {
                     out.pack = Some(job.pack);
-                    out.translated_count = job.translated_keys.len();
-                    out.total_count = job.translatable_total;
+                    out.translated_count = done;
+                    out.total_count = total;
                     if !matches!(
                         out.status,
                         TranslationStatus::Done | TranslationStatus::Failed(_)
                     ) {
-                        out.status = TranslationStatus::Done;
+                        if failed == 0 && done >= total {
+                            out.status = TranslationStatus::Done;
+                        } else {
+                            let missing = total.saturating_sub(done).max(failed);
+                            out.status = TranslationStatus::Failed(format!(
+                                "translation failed for {missing}/{total} cues"
+                            ));
+                        }
                     }
                 });
                 job.terminal = true;
@@ -1664,6 +1767,7 @@ mod tests {
             cues,
             known_keys,
             translated_keys: HashSet::new(),
+            pending_cache_keys: Vec::new(),
             attempts: HashMap::new(),
             failed_keys: HashSet::new(),
             translatable_total: 30,
@@ -2204,5 +2308,287 @@ for line in sys.stdin:
         .unwrap();
         assert_eq!(still_b.get(&k_b1).map(String::as_str), Some("译B1"));
         assert_eq!(still_b.get(&k_b2).map(String::as_str), Some("译B2"));
+    }
+
+    #[test]
+    fn p2_1_progressive_append_and_backfill_hit_sqlite_without_model_or_inference_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.translation.mode = SubtitleTranslationMode::Bilingual;
+        // Intentionally DO NOT install any translation model, and hold InferenceLock!
+        let _held_inf = models::acquire_inference(&config).unwrap();
+
+        let ep = crate::podcast::Episode {
+            id: "ep-prog-sqlite".into(),
+            url: "https://example.test/prog.mp3".into(),
+            ..Default::default()
+        };
+        let fp = cache::episode_media_fingerprint(&ep);
+        let sv = cache::source_version_tag("local-asr", Some("en"), "local-asr");
+        let epoch = cache::prepare_item(&config, "episode", &ep.id, &fp, &sv).unwrap();
+
+        let s0 = seg(1_000, 3_000, "Backfilled zero English cue.");
+        let s1 = seg(15_000, 18_000, "First progressive English cue.");
+        let s2 = seg(19_000, 22_000, "Second progressive English cue.");
+        let k0 = cue_key(s0.start_ms, s0.end_ms, &s0.text);
+        let k1 = cue_key(s1.start_ms, s1.end_ms, &s1.text);
+        let k2 = cue_key(s2.start_ms, s2.end_ms, &s2.text);
+        assert!(
+            cache::upsert_entries(
+                &config,
+                "episode",
+                &ep.id,
+                &fp,
+                &sv,
+                epoch,
+                PackId::EnZh,
+                &[
+                    (k0.clone(), "译0".into()),
+                    (k1.clone(), "译1".into()),
+                    (k2.clone(), "译2".into()),
+                ],
+            )
+            .unwrap()
+        );
+
+        let mut ctrl = Controller::default();
+        // Step 1: asr_active=true with only s1.
+        let h1 = Arc::new(VecDeque::from([s1.clone()]));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            ctrl.update_episode(
+                &config,
+                1,
+                &ep,
+                true,
+                &h1,
+                Some("local-asr"),
+                Some("en"),
+                None,
+                true,
+            );
+            if ctrl.snapshot.translated_count == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(ctrl.snapshot.translated_count, 1);
+        assert_eq!(ctrl.snapshot.total_count, 1);
+        assert!(!matches!(
+            ctrl.snapshot.status,
+            TranslationStatus::ModelMissing(_)
+        ));
+        assert_eq!(
+            ctrl.snapshot.entries.get(&k1).map(|(_, t)| t),
+            Some("译1".into())
+        );
+
+        // Step 2: append s2 while asr_active=true -> must hit SQLite without needing model!
+        let h2 = Arc::new(VecDeque::from([s1.clone(), s2.clone()]));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            ctrl.update_episode(
+                &config,
+                1,
+                &ep,
+                true,
+                &h2,
+                Some("local-asr"),
+                Some("en"),
+                None,
+                true,
+            );
+            if ctrl.snapshot.translated_count == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(ctrl.snapshot.translated_count, 2);
+        assert_eq!(ctrl.snapshot.total_count, 2);
+        assert!(!matches!(
+            ctrl.snapshot.status,
+            TranslationStatus::ModelMissing(_)
+        ));
+        assert_eq!(
+            ctrl.snapshot.entries.get(&k2).map(|(_, t)| t),
+            Some("译2".into())
+        );
+
+        // Step 3: backfill s0 in front AND finish ASR (asr_active=false) -> Done 3/3!
+        let h3 = Arc::new(VecDeque::from([s0, s1, s2]));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            ctrl.update_episode(
+                &config,
+                1,
+                &ep,
+                true,
+                &h3,
+                Some("local-asr"),
+                Some("en"),
+                None,
+                false,
+            );
+            if ctrl.snapshot.status == TranslationStatus::Done {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(ctrl.snapshot.status, TranslationStatus::Done);
+        assert_eq!(ctrl.snapshot.translated_count, 3);
+        assert_eq!(ctrl.snapshot.total_count, 3);
+        assert_eq!(
+            ctrl.snapshot.entries.get(&k0).map(|(_, t)| t),
+            Some("译0".into())
+        );
+    }
+
+    #[test]
+    fn p2_2_empty_protocol_items_and_blank_translations_fail_without_false_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.translation.mode = SubtitleTranslationMode::Bilingual;
+        seed_sparse_pack(&config, PackId::EnZh);
+
+        let ep = crate::podcast::Episode {
+            id: "ep-empty-worker".into(),
+            url: "https://example.test/empty.mp3".into(),
+            ..Default::default()
+        };
+
+        // Case A: Worker returns valid version/pack_id/req_id with items=[] (protocol violation).
+        let h_single = Arc::new(VecDeque::from([seg(
+            1_000,
+            3_000,
+            "Hello world single cue.",
+        )]));
+        let mut ctrl_empty_items = Controller::with_worker_factory_for_test(|| {
+            WorkerClient::with_command_factory(|_| {
+                let mut cmd = std::process::Command::new("python3");
+                cmd.args([
+                    "-u",
+                    "-c",
+                    r#"
+import json, sys
+loaded = None
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "load":
+        loaded = req.get("pack_id")
+        print(json.dumps({"ok": True, "version": "1", "pack_id": loaded}), flush=True)
+    elif op == "translate":
+        print(json.dumps({"ok": True, "version": "1", "pack_id": loaded, "req_id": req.get("req_id"), "items": []}), flush=True)
+    elif op == "shutdown":
+        print(json.dumps({"ok": True, "version": "1"}), flush=True)
+        break
+"#,
+                ]);
+                cmd
+            })
+        });
+        assert!(poll_until(
+            &mut ctrl_empty_items,
+            &config,
+            1,
+            &ep,
+            &h_single,
+            Some("local-asr"),
+            Some("en"),
+            Duration::from_secs(3),
+            |s| matches!(s.status, TranslationStatus::Failed(_))
+        ));
+        assert_eq!(ctrl_empty_items.snapshot.translated_count, 0);
+
+        // Case B: Worker returns 1:1 keys with blank text for 1 cue -> MUST fail (NEVER Done 0/1).
+        let mut ctrl_blank_all = Controller::with_worker_factory_for_test(|| {
+            WorkerClient::with_command_factory(|_| {
+                let mut cmd = std::process::Command::new("python3");
+                cmd.args([
+                    "-u",
+                    "-c",
+                    r#"
+import json, sys
+loaded = None
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "load":
+        loaded = req.get("pack_id")
+        print(json.dumps({"ok": True, "version": "1", "pack_id": loaded}), flush=True)
+    elif op == "translate":
+        out = [{"key": it["key"], "text": "   "} for it in req.get("items", [])]
+        print(json.dumps({"ok": True, "version": "1", "pack_id": loaded, "req_id": req.get("req_id"), "items": out}), flush=True)
+    elif op == "shutdown":
+        print(json.dumps({"ok": True, "version": "1"}), flush=True)
+        break
+"#,
+                ]);
+                cmd
+            })
+        });
+        assert!(poll_until(
+            &mut ctrl_blank_all,
+            &config,
+            2,
+            &ep,
+            &h_single,
+            Some("local-asr"),
+            Some("en"),
+            Duration::from_secs(3),
+            |s| matches!(s.status, TranslationStatus::Failed(_))
+        ));
+        assert_eq!(ctrl_blank_all.snapshot.translated_count, 0);
+        assert_eq!(ctrl_blank_all.snapshot.total_count, 1);
+
+        // Case C: Partial failure (cue 1 succeeds, cue 2 returns blank) -> preserves cue 1 AND reports Failed (not Done).
+        let h_two = Arc::new(VecDeque::from([
+            seg(1_000, 3_000, "Good first sentence."),
+            seg(4_000, 6_000, "Blank second sentence."),
+        ]));
+        let k_good = cue_key(1_000, 3_000, "Good first sentence.");
+        let mut ctrl_partial = Controller::with_worker_factory_for_test(|| {
+            WorkerClient::with_command_factory(|_| {
+                let mut cmd = std::process::Command::new("python3");
+                cmd.args([
+                    "-u",
+                    "-c",
+                    r#"
+import json, sys
+loaded = None
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "load":
+        loaded = req.get("pack_id")
+        print(json.dumps({"ok": True, "version": "1", "pack_id": loaded}), flush=True)
+    elif op == "translate":
+        out = [{"key": it["key"], "text": ("译:" + it["text"]) if "Good" in it["text"] else ""} for it in req.get("items", [])]
+        print(json.dumps({"ok": True, "version": "1", "pack_id": loaded, "req_id": req.get("req_id"), "items": out}), flush=True)
+    elif op == "shutdown":
+        print(json.dumps({"ok": True, "version": "1"}), flush=True)
+        break
+"#,
+                ]);
+                cmd
+            })
+        });
+        assert!(poll_until(
+            &mut ctrl_partial,
+            &config,
+            3,
+            &ep,
+            &h_two,
+            Some("local-asr"),
+            Some("en"),
+            Duration::from_secs(3),
+            |s| matches!(s.status, TranslationStatus::Failed(_))
+        ));
+        assert_eq!(ctrl_partial.snapshot.translated_count, 1);
+        assert_eq!(ctrl_partial.snapshot.total_count, 2);
+        assert_eq!(
+            ctrl_partial.snapshot.entries.get(&k_good).map(|(_, t)| t),
+            Some("译:Good first sentence.".into())
+        );
     }
 }
