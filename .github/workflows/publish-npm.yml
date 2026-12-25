@@ -4,6 +4,10 @@ on:
     types: [published]
   workflow_dispatch:
     inputs:
+      release_archives:
+        description: Also assemble GitHub release archives from these builds
+        type: boolean
+        default: false
       tag:
         description: Existing release tag (vX.Y.Z) to publish; defaults to selected tag ref
         required: false
@@ -14,7 +18,42 @@ concurrency:
   group: publish-npm
   cancel-in-progress: false
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - name: Check for an already published release
+        id: plan
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          ARCHIVES: ${{ inputs.release_archives }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # A release published after a manual archive build already has all
+          # four npm packages. Avoid scheduling another pair of native builds.
+          if [[ "$ARCHIVES" != true ]]; then
+            for suffix in "" -linux-x64 -darwin-arm64 -darwin-x64; do
+              name="@hmgle/radio-cli$suffix"
+              status=$(curl -sS --retry 3 -o package.json -w '%{http_code}' \
+                "https://registry.npmjs.org/@hmgle%2fradio-cli$suffix/${TAG_NAME#v}")
+              if [[ "$status" == 404 ]]; then
+                echo "build=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              test "$status" = 200
+              jq -e --arg name "$name" --arg v "${TAG_NAME#v}" \
+                '.name == $name and .version == $v' package.json
+            done
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   package:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     name: Package and publish ${{ matrix.platform }}
     strategy:
       fail-fast: false
@@ -23,15 +62,9 @@ jobs:
           - runner: ubuntu-latest
             target: x86_64-unknown-linux-musl
             platform: linux-x64
-            cross: false
           - runner: macos-15
             target: aarch64-apple-darwin
             platform: darwin-arm64
-            cross: false
-          - runner: macos-15
-            target: x86_64-apple-darwin
-            platform: darwin-x64
-            cross: true
     runs-on: ${{ matrix.runner }}
     # The environment name has to match the trusted publisher configuration on
     # npmjs.com. GitHub creates the environment on the first run if it does not
@@ -47,7 +80,7 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.cross && format('aarch64-apple-darwin,{0}', matrix.target) || matrix.target }}
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
       - name: Check that the release tag matches the crate version
         env:
           TAG_NAME: ${{ inputs.tag || github.ref_name }}
@@ -74,7 +107,8 @@ jobs:
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
-      - run: node --test scripts/tests/publish-npm.test.cjs
+      - if: ${{ !inputs.release_archives }}
+        run: node --test scripts/tests/publish-npm.test.cjs
       - name: Install build dependencies
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -82,44 +116,72 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then
             sudo apt-get update
             sudo apt-get install -y musl-tools ffmpeg mpv
-          elif [ "${{ matrix.cross }}" = "true" ]; then
-            brew install gnu-tar
           else
-            brew install ffmpeg-full mpv gnu-tar
-            echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
+            brew install ffmpeg mpv gnu-tar
           fi
-      - run: scripts/package-release.sh "${{ matrix.target }}"
-      - run: scripts/package-npm.sh "${{ matrix.target }}"
+      - name: Build release binaries and pack npm packages
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          scripts/package-release.sh "$TARGET"
+          scripts/package-npm.sh "$TARGET"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            RADIO_HOST_BINARY="target/$TARGET/release/radio" \
+              scripts/package-release.sh x86_64-apple-darwin
+            scripts/package-npm.sh x86_64-apple-darwin
+          fi
+      - name: Verify archive identity
+        if: inputs.release_archives
+        run: |
+          set -euo pipefail
+          for archive in target/dist/radio-cli-*.tar.gz; do
+            stem=$(basename "$archive" .tar.gz)
+            tar -xOf "$archive" "$stem/BUILDINFO" > "$RUNNER_TEMP/info"
+            test "$(sed -n '1p' "$RUNNER_TEMP/info")" = "$(git rev-parse HEAD)"
+            test "$(sed -n '2p' "$RUNNER_TEMP/info")" = "$(git rev-parse 'HEAD^{tree}')"
+            grep -Fx "$(shasum -a 256 Cargo.lock)" "$RUNNER_TEMP/info"
+            tar -xOf "$archive" "$stem/radio" | cmp - "target/dist/$stem/radio"
+          done
+      - uses: actions/upload-artifact@v4
+        if: inputs.release_archives
+        with:
+          name: package-${{ runner.os }}
+          path: target/dist/radio-cli-*.tar.gz
+          if-no-files-found: error
+          overwrite: true
       - name: Verify an isolated install of the packed packages
+        if: ${{ !inputs.release_archives }}
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
           work=$(mktemp -d)
           version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)
-          npm pack "npm/dist/@hmgle/radio-cli-${{ matrix.platform }}" --pack-destination "$work" >/dev/null
+          npm pack "npm/dist/@hmgle/radio-cli-$PLATFORM" --pack-destination "$work" >/dev/null
           npm pack npm/dist/@hmgle/radio-cli --pack-destination "$work" >/dev/null
           prefix="$work/prefix"
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            npm install --prefix "$prefix" --no-audit --no-fund --force \
-              "$work/hmgle-radio-cli-${{ matrix.platform }}-$version.tgz" \
-              "$work/hmgle-radio-cli-$version.tgz"
-            test -x "$prefix/node_modules/.bin/radio"
-            test -x "$prefix/node_modules/@hmgle/radio-cli-${{ matrix.platform }}/bin/radio"
-            echo "Skipping foreign-architecture execution check on cross-compile runner."
-          else
-            # The platform tarball satisfies the wrapper's optional dependency at
-            # the exact version, so the install never reaches the registry.
-            npm install --prefix "$prefix" --no-audit --no-fund \
-              "$work/hmgle-radio-cli-${{ matrix.platform }}-$version.tgz"
-            npm install --prefix "$prefix" --no-audit --no-fund \
-              "$work/hmgle-radio-cli-$version.tgz"
-            "$prefix/node_modules/.bin/radio" --version
-            : >"$work/radio.toml"
-            "$prefix/node_modules/.bin/radio" --data-dir "$work/data" --config "$work/radio.toml" doctor
+          npm install --prefix "$prefix" --no-audit --no-fund \
+            "$work/hmgle-radio-cli-$PLATFORM-$version.tgz" "$work/hmgle-radio-cli-$version.tgz"
+          "$prefix/node_modules/.bin/radio" --version
+          : >"$work/radio.toml"
+          "$prefix/node_modules/.bin/radio" --data-dir "$work/data" --config "$work/radio.toml" doctor
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            npm pack npm/dist/@hmgle/radio-cli-darwin-x64 --pack-destination "$work" >/dev/null
+            npm install --prefix "$work/cross" --no-audit --no-fund --force \
+              "$work/hmgle-radio-cli-darwin-x64-$version.tgz" "$work/hmgle-radio-cli-$version.tgz"
+            test -x "$work/cross/node_modules/.bin/radio"
+            test -x "$work/cross/node_modules/@hmgle/radio-cli-darwin-x64/bin/radio"
           fi
-      # Publishing from the runner that built the binary keeps the provenance
-      # attestation tied to the real build.
-      - name: Publish the platform package to npm
-        run: scripts/publish-npm.sh "npm/dist/@hmgle/radio-cli-${{ matrix.platform }}"
+      # Keep npm provenance tied to the runner that built each binary.
+      - name: Publish the platform packages to npm
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          scripts/publish-npm.sh "npm/dist/@hmgle/radio-cli-$PLATFORM"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            scripts/publish-npm.sh npm/dist/@hmgle/radio-cli-darwin-x64
+          fi
 
   wrapper:
     name: Publish the wrapper package
@@ -137,5 +199,27 @@ jobs:
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
+      - uses: actions/download-artifact@v4
+        if: inputs.release_archives
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: target/dist
+      - name: Create combined checksums
+        if: inputs.release_archives
+        working-directory: target/dist
+        run: |
+          set -euo pipefail
+          set -- radio-cli-*.tar.gz
+          test "$#" -eq 3
+          sha256sum "$@" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: inputs.release_archives
+        with:
+          name: release-archives
+          path: target/dist/*
+          if-no-files-found: error
+          overwrite: true
       - run: scripts/package-npm.sh --wrapper
       - run: scripts/publish-npm.sh npm/dist/@hmgle/radio-cli

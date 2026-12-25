@@ -100,11 +100,23 @@ stamps the versions from `Cargo.toml` and assembles `npm/dist/` from the binary
 that `scripts/package-release.sh` produced; `scripts/package-npm.sh --wrapper`
 assembles only the launcher package.
 
-Publishing the release also runs `.github/workflows/publish-npm.yml`. Each
-platform job builds and smoke-tests its binary, packs the npm packages, verifies
-an isolated install with `radio --version` and `radio doctor`, and publishes the
-platform package with `npm publish --provenance`; the wrapper package is
-published last, after every platform package succeeded. npm trusted publishing
+Publishing the release also runs `.github/workflows/publish-npm.yml`. It checks
+the four exact npm versions first and skips the builds if all are published.
+Linux builds the musl package. The Apple Silicon runner builds both macOS
+packages and uses its native executable to generate the Intel documentation.
+Each runner publishes its own binaries with `npm publish --provenance`. The
+wrapper package publishes last.
+
+For a release already checked locally, the npm workflow can also produce the
+three GitHub archives in a single build per target. Dispatch it **on the
+version tag** with `release_archives=true`. This publishes to npm immediately.
+The workflow checks archive identity, assembles `release-archives` with
+`SHA256SUMS`, and leaves the npm script tests and isolated install checks to
+the local release process. Verify the archives and npm install before
+publishing the GitHub Release. The release event still triggers crates.io
+publication.
+
+npm trusted publishing
 needs npm 11.5.1 or newer (the workflow pins Node 24) and one trusted publisher
 per package on npmjs.com. A package has to exist before a trusted publisher can
 be configured, so a brand-new package needs one manual publish; these four
