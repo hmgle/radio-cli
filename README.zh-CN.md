@@ -20,7 +20,7 @@ mpv 负责播放，FFmpeg 以流拷贝方式录音。无需账号或 API Key。
   `--json-v2` 输出、并发独立录音、有界字幕读取、本地离线 ASR，以及内置的
   [Agent Skills](docs/agent-skills.zh-CN.md)（`skills/radio-cli-*`）。
 - 收藏、历史、自定义电台、设置和录音都保存在本机。
-- 可选本地直播字幕，支持 SenseVoice 或 Qwen3；见[字幕安装](docs/configuration.zh-CN.md#直播字幕)。
+- 可选本地直播字幕，支持 SenseVoice 或 Qwen3，并支持可选的延迟语音对齐同步与有界暂停时移；见[字幕安装](docs/configuration.zh-CN.md#直播字幕)。
 - 可播放任意 HTTP(S) 流地址，或保存带备用地址的自定义电台。
 - 以流拷贝方式录制 MP3、AAC、Vorbis 和 Opus，并生成元数据。
 
@@ -126,7 +126,9 @@ tmux 会把 `Ctrl-b` 当作前缀键截获，翻页请改用 `PgUp` / `PgDn`。
 | `:set language en\|zh-CN` / `:set mouse true\|false` | 修改当前会话设置 |
 | `:doctor` / `:focus sources\|list\|details\|player\|activity` | 运行诊断 / 移动焦点 |
 | `:subtitles on\|off\|toggle\|history\|clear\|retry\|panel\|follow` | 控制字幕 / 切换详情视图 / 跟随字幕 |
+| `:subtitles sync [delayed\|off\|toggle]` | 切换电台直播延迟同步字幕模式 |
 | `:set subtitles.model ID` | 切换当前会话字幕模型 |
+| `:set subtitles.sync off\|delayed` / `:set subtitles.sync_delay_secs 4-20` | 修改当前会话的延迟同步模式或缓冲秒数 |
 | `p` / `P`、`:podcast` | 打开当前播放 / 选中单集的操作菜单，见[播客指南](docs/podcasts.zh-CN.md) |
 | `:subtitles transcribe` / `:subtitles import 文件` | 为当前单集生成或导入字幕 |
 | `:quit` / `:q` | 收尾录音并退出 |

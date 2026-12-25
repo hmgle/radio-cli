@@ -26,7 +26,8 @@ required.
   (`skills/radio-cli-*`).
 - Keep favorites, history, custom stations, settings, and recordings on your
   machine.
-- Enable optional local live subtitles with SenseVoice or Qwen3;
+- Enable optional local live subtitles with SenseVoice or Qwen3, including
+  optional delayed speech-aligned sync with bounded pause timeshift;
   see [subtitle setup](docs/configuration.md#live-subtitles).
 - Play any HTTP(S) stream URL, or save custom stations with backup URLs.
 - Record MP3, AAC, Vorbis, and Opus streams as stream copies with metadata.
@@ -143,7 +144,9 @@ truncated and reported.
 | `:set language en\|zh-CN` / `:set mouse true\|false` | Change session settings |
 | `:doctor` / `:focus sources\|list\|details\|player\|activity` | Run diagnostics / move focus |
 | `:subtitles on\|off\|toggle\|history\|clear\|retry\|panel\|follow` | Control subtitles / switch Details view / follow captions |
+| `:subtitles sync [delayed\|off\|toggle]` | Toggle delayed speech-aligned live radio subtitles |
 | `:set subtitles.model ID` | Change the subtitle model for this session |
+| `:set subtitles.sync off\|delayed` / `:set subtitles.sync_delay_secs 4-20` | Change live subtitle sync mode or delay for this session |
 | `p` / `P`, `:podcast` | Open actions for the playing / selected episode; see the [podcast guide](docs/podcasts.md) |
 | `:subtitles transcribe` / `:subtitles import FILE` | Generate or import captions for the current episode |
 | `:quit` / `:q` | Finalize recordings and quit |
