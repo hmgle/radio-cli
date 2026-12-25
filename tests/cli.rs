@@ -3846,6 +3846,7 @@ for line in sys.stdin:
         let worker = write_replacing_worker("worker-partial.sh", &ep, &next);
         let result = radio(dir.path())
             .env("RADIO_TRANSLATE_WORKER", worker)
+            .args(["--lang", if drift { "zh-CN" } else { "en" }])
             .args([
                 "--json-v2",
                 "podcast",
@@ -3863,6 +3864,15 @@ for line in sys.stdin:
             assert_eq!(as_json["data"]["translation_status"], "complete");
         } else {
             assert_eq!(as_json["error"]["code"], "podcast_failed");
+            let detail = as_json["error"]["params"]["detail"].as_str().unwrap();
+            assert!(
+                detail.contains(if drift {
+                    "重新加载字幕"
+                } else {
+                    "Reload the subtitles"
+                }),
+                "{detail}"
+            );
             let db =
                 rusqlite::Connection::open(dir.path().join("translation/cache.sqlite3")).unwrap();
             let written: i64 = db

@@ -1118,7 +1118,7 @@ fn run_worker_loop(
                             publish_if_current(&state, job.job_gen, &job.cancel, |out| {
                                 out.pack = Some(job.pack);
                                 out.status = TranslationStatus::Failed(
-                                    "transcript changed during translation".into(),
+                                    crate::t!("translate_source_changed").into(),
                                 );
                             });
                             job.terminal = true;
@@ -1624,7 +1624,7 @@ pub fn translate_page_cues(
             if !written {
                 anyhow::bail!(
                     DomainError::new(ErrorCode::TranslateFailed)
-                        .with("detail", "transcript changed during translation")
+                        .with("detail", crate::t!("translate_source_changed"))
                 );
             }
         }

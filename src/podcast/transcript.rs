@@ -425,12 +425,12 @@ fn current_episode(store: &Store, episode: &Episode) -> Result<Episode> {
         if Store::is_busy(&err) {
             err
         } else {
-            error(crate::t!("podcast_subtitle_changed"))
+            error(crate::t!("translate_source_changed"))
         }
     })?;
     ensure!(
         fresh.media() == episode.media(),
-        error(crate::t!("podcast_subtitle_changed"))
+        error(crate::t!("translate_source_changed"))
     );
     Ok(fresh)
 }
@@ -443,7 +443,7 @@ fn translation_input(
     version: &str,
     allow_unflushed_asr: bool,
 ) -> Result<Option<crate::transcript::TranscriptInput>> {
-    let changed = || error(crate::t!("podcast_subtitle_changed"));
+    let changed = || error(crate::t!("translate_source_changed"));
     let input = match inspect_cached_detailed(config, episode)? {
         DiskCacheState::Matched(input) => input,
         state => {
@@ -548,7 +548,7 @@ impl CaptionFiles {
             }
             ensure!(
                 missing.is_empty(),
-                error(crate::t!("podcast_subtitle_changed"))
+                error(crate::t!("translate_source_changed"))
             );
         }
         *self = files;
