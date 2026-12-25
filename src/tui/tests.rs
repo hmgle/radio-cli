@@ -1318,7 +1318,7 @@ fn bilingual_translation_updates_rewrap_only_changed_cues_and_keep_manual_anchor
     assert!(!after_translated.contains("Original line 20"));
     assert!(after_translated.contains("Original line 21"));
 
-    // Subtitle history popup also renders bilingual/translated cues cleanly.
+    // Subtitle history popup also renders bilingual/translated cues and keeps manual reading anchor.
     app.help = true;
     app.subtitle_history = true;
     app.subtitle_follow = true;
@@ -1328,6 +1328,35 @@ fn bilingual_translation_updates_rewrap_only_changed_cues_and_keep_manual_anchor
     let history_screen = text(&terminal);
     assert!(history_screen.contains("Original line 20"));
     assert!(history_screen.contains("译文二十"));
+
+    // Manually scroll history popup to cue 12 (within scrollable range, follow off)
+    // and translate cues 0 & 1 above it.
+    app.subtitle_follow = false;
+    app.help_scroll = 14; // 12 cues above + 2 translated lines (cues 2 & 3)
+    terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
+    let scroll_before = app.help_scroll;
+    assert_eq!(scroll_before, 14);
+    let k0 = crate::translate::cue_key(0, 800, "Original line 0");
+    let k1 = crate::translate::cue_key(1000, 1800, "Original line 1");
+    data.subtitles
+        .translation
+        .entries
+        .insert_for_test(5, k0, "译文零".into());
+    data.subtitles
+        .translation
+        .entries
+        .insert_for_test(5, k1, "译文一".into());
+    data.subtitles.translation.revision = 5;
+    data.subtitles.revision += 1;
+    terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
+    assert_eq!(
+        app.help_scroll,
+        scroll_before + 2,
+        "history popup manual reading anchor must shift by +2 lines added above cue 12"
+    );
+    let anchored_history = text(&terminal);
+    assert!(anchored_history.contains("Original line 12"));
+    assert!(anchored_history.contains("译文二十"));
 }
 
 #[test]
