@@ -83,6 +83,7 @@ and manage them:
 radio recordings list
 radio recordings info <ID>
 radio recordings transcript <ID> --from 00:00 --to 05:00 --transcribe
+radio recordings transcript <ID> --translation bilingual --translate --format srt
 radio recordings play <ID>
 radio recordings remove <ID>
 radio recordings remove <ID> --index-only
@@ -104,11 +105,17 @@ caches), confirmed past-EOF requests return `status: "uncovered"` without
 launching ASR or creating fake coverage, and complete coverage promotes to a
 full cache once every window up to EOF is covered, while active or
 recovery-pending recordings are rejected with `recording_in_use`.
+Pass `--translation off|bilingual|translated` and optional
+`--translation-direction auto|en-zh|zh-en` to read cached translations (default
+`off`); add `--translate` to translate missing cues on the requested page only
+(taking a shared `RecordingLock`, validating the on-disk audio stamp, and
+rejecting active, `finalizing`, or `recovery_pending` recordings with
+`recording_in_use`).
 `recordings remove` deletes the indexed media file and sidecar unless
 `--index-only` is used, and clears any derived recording transcript cache
-(complete and partial files) under `data_dir` in both modes (returning
-`recording_in_use` if the recording is active, playing, transcribing, or
-awaiting recovery). `recordings open` opens the configured recording directory
+(complete, partial, and cached translation rows in `translation/cache.sqlite3`)
+under `data_dir` in both modes (returning `recording_in_use` if the recording
+is active, playing, transcribing, translating, or awaiting recovery). `recordings open` opens the configured recording directory
 in the platform file manager.
 
 An interrupted or failed recording keeps its `.part` file and diagnostic state.

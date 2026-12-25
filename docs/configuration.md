@@ -483,6 +483,54 @@ Subtitle failure does not stop playback or recording. Recording adds its usual
 connection; some stations restrict listener connections. Track artwork probing
 yields while subtitles are enabled, including loading, retry waits and failures.
 
-Live recognition provides session-only transcription, without translation,
-recording transcription, export, or cloud recognition. ASR text can be wrong,
-especially over music or noise; model benchmarks are not guarantees for radio.
+Live recognition provides session-only transcription, without live radio
+translation, recording playback subtitles, export, or cloud recognition. ASR
+text can be wrong, especially over music or noise; model benchmarks are not
+guarantees for radio.
+
+## Offline subtitle translation
+
+Optional offline English↔Chinese bilingual subtitle translation is available for
+podcast TUI playback (RSS, imported, and complete/progressive ASR captions) and
+for `podcast transcript` / `recordings transcript` CLI queries and exports.
+Translation runs inside an isolated internal subprocess (`current_exe()`) using
+the pure-Rust [fxtranslate](https://crates.io/crates/fxtranslate) 0.5.0 engine
+(`portable` scalar backend with mmap model loading; no Python runtime required).
+Model installation is strictly explicit and never downloads automatically:
+
+```sh
+radio subtitles translate doctor
+radio subtitles translate models list
+radio subtitles translate models install en-zh
+radio subtitles translate models verify en-zh
+```
+
+Downloaded Mozilla Firefox Translations packs (`en-zh` and `zh-en`) are stored
+under `<data-dir>/translation/models/<pack>/` after dual SHA-256 verification
+(compressed `.zst` and bounded decompressed payload) and are shared by both TUI
+and CLI. Cached translations live in `<data-dir>/translation/cache.sqlite3`
+(WAL mode, keyed by hashed item identity, media fingerprint, pack, model
+version, vocabulary mode, and cue key) and are invalidated on subtitle
+re-import or recording removal. Pure read-only queries never create
+`translation/` or `cache.sqlite3`.
+
+```toml
+[subtitles.translation]
+mode = "off" # off | bilingual | translated
+direction = "auto" # auto | en-zh | zh-en
+# model_mirror = "https://mirror.example.com/radio-translate-models/"
+```
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `mode` | `"off"` | TUI podcast display mode (`"off"`, `"bilingual"`, or `"translated"`). CLI transcript commands still default to `"off"` unless `--translation` or `--translate` is passed. |
+| `direction` | `"auto"` | `"auto"` resolves from trusted transcript language metadata or conservative multi-cue sampling (rejecting Japanese, Korean, other non-English Latin scripts, and low-confidence text to fall back to the original); `"en-zh"` or `"zh-en"` forces a pack. |
+| `model_mirror` | unset | Optional HTTP(S) mirror base URL (no credentials, query, or fragment) for translation model packs, with official Hugging Face fallback and fixed SHA-256 verification. |
+
+In the TUI, use `:subtitles translate [off|bilingual|translated|toggle|direction auto|en-zh|zh-en]`,
+`:set subtitles.translation.mode ...`, or `:set subtitles.translation.direction ...`
+to adjust the active session without rewriting your config. Live radio
+translation and local recording TUI subtitle playback are not included in this
+version. Source for the embedded MPL-2.0 `fxtranslate 0.5.0` crate is available
+on crates.io and upstream; model licenses are listed by
+`radio subtitles translate models list`.

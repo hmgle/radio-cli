@@ -395,5 +395,45 @@ FFmpeg 连接的元数据日志提取曲名、沿用既有清洗与 AsiaFM 处�
 字幕故障不停止播放或录音。录音仍使用其原有连接；部分电台会限制连接数量。
 字幕启用期间（包括加载、等待重试和失败状态），曲目封面探测会让出辅助连接。
 
-直播识别只提供会话内转写，不含翻译、录音转写、导出或云端识别。音乐和噪声可能导致
-识别错误，模型公开评测分数不代表实际广播准确率。
+直播识别只提供会话内转写，暂不含直播翻译、本地录音 TUI 字幕、导出或云端识别。
+音乐和噪声可能导致识别错误，模型公开评测分数不代表实际广播准确率。
+
+## 离线字幕翻译
+
+支持面向播客 TUI 播放（RSS、导入以及完整/渐进 ASR 字幕）和 `podcast transcript` /
+`recordings transcript` CLI 查询导出的离线英↔中双语字幕翻译。翻译在隔离的内部子进程
+（`current_exe()`）中按需运行，内置纯 Rust 的
+[fxtranslate](https://crates.io/crates/fxtranslate) 0.5.0 引擎（`portable` 标量后端与
+mmap 加载，无需 Python 运行时）。模型必须显式安装，绝不自动下载：
+
+```sh
+radio subtitles translate doctor
+radio subtitles translate models list
+radio subtitles translate models install en-zh
+radio subtitles translate models verify en-zh
+```
+
+下载的 Mozilla Firefox Translations 模型包（`en-zh` 与 `zh-en`）在完成压缩 `.zst` 与
+限长解压后的双重 SHA-256 校验后存放于 `<data-dir>/translation/models/<pack>/`，由 TUI
+与 CLI 共用。译文缓存保存在 `<data-dir>/translation/cache.sqlite3`（WAL 模式，按哈希
+条目身份、媒体指纹、模型包、模型版本、词表模式与句段键做增量事务写入），并在重新导入
+字幕或删除录音时自动失效；纯只读查询不会创建 `translation/` 目录或数据库文件。
+
+```toml
+[subtitles.translation]
+mode = "off" # off | bilingual | translated
+direction = "auto" # auto | en-zh | zh-en
+# model_mirror = "https://mirror.example.com/radio-translate-models/"
+```
+
+| 配置项 | 默认值 | 行为 |
+| --- | --- | --- |
+| `mode` | `"off"` | TUI 播客显示模式（`"off"`、`"bilingual"` 或 `"translated"`）。CLI 字幕查询命令未传 `--translation` / `--translate` 时仍默认为 `"off"`。 |
+| `direction` | `"auto"` | `"auto"` 优先参考可信字幕语言元数据，再通过保守的多句抽样判定（过滤日语假名+汉字、韩语、其他非英语拉丁语种及低置信度片段并回退原文）；`"en-zh"` 或 `"zh-en"` 强制指定方向。 |
+| `model_mirror` | 未设置 | 可选 HTTP(S) 镜像基础 URL（不含凭据、查询参数和片段），失败后回退官方 Hugging Face 源，仍执行固定 SHA-256 校验。 |
+
+在 TUI 中可用 `:subtitles translate [off|bilingual|translated|toggle|direction auto|en-zh|zh-en]`、
+`:set subtitles.translation.mode ...` 或 `:set subtitles.translation.direction ...`
+调整当前会话设置，不会改写配置文件。直播电台实时翻译与本地录音 TUI 字幕回放不在本版本范围内。
+内嵌的 MPL-2.0 `fxtranslate 0.5.0` 对应版本源码可从 crates.io 及上游仓库获取；各模型包许可见
+`radio subtitles translate models list`。

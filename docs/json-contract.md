@@ -131,6 +131,20 @@ TUI speech uses a dedicated concurrency lock (concurrency 1) independent of the
 model `resources.lock` and playback `media.lock`; competing inference returns
 `subtitle_busy`. There is no CLI transcription stream in this version.
 
+Subtitle translation management (`subtitles translate doctor|models list|install|verify|remove`)
+also emits JSON. `subtitles translate doctor` probes the isolated internal
+translation worker (`current_exe()`) without creating `translation/` and returns
+`{version,backend,simd_compiled,vocab_mode,ready}` (with `vocab_mode: "full"`
+and `backend: "scalar"` for the built-in portable engine).
+`subtitles translate models list` returns an array of
+`{id,name,version,bytes,license,license_url,present}` (`en-zh` and `zh-en`)
+without creating directories; `install`/`verify`/`remove` return `{id,removed}`.
+Translation error codes are `translate_settings`, `translate_model` (`id`),
+`translate_integrity` (`id`, `path`), `translate_space` (`available`,
+`required`), `translate_busy`, and `translate_failed` (`detail`), all exiting 1.
+Translation inference uses its own concurrency lock (`run/translate-inference.lock`),
+independent of speech inference, `resources.lock`, and `media.lock`.
+
 Station objects include nullable `geo_lat` and `geo_long` coordinates. Older records default to `null`; run `sync` to populate coordinates provided by the directory. The map uses complete, valid coordinate pairs without inferring locations.
 
 
@@ -198,15 +212,32 @@ reading bounded audio windows; CLI output remains a single final result.
 CLI caption commands take an episode ID or the exact `Show::Episode` title.
 TUI commands with an omitted target inherit the playing episode.
 
-`podcast transcript ID [--from TIME] [--to TIME] [--offset N] [--limit N] [--format text|srt|vtt] [--transcribe]`
+`podcast transcript ID [--from TIME] [--to TIME] [--offset N] [--limit N] [--format text|srt|vtt] [--transcribe] [--translation off|bilingual|translated] [--translation-direction auto|en-zh|zh-en] [--translate]`
 and `recordings transcript ID [...]` read bounded caption slices without
 modifying playback progress (`position_ms` or `completed`) or acquiring
-`media.lock`. Pure reads never download audio or start ASR; missing transcripts
+`media.lock`. Pure reads never download episode audio or start ASR (`podcast transcript`
+still fetches declared RSS VTT/SRT captions when uncached locally); missing transcripts
 return `coverage: "none"` and `status: "missing"`, while corrupt cached files
 return explicit errors. Covered ASR windows with no detected speech return
 `status: "no_speech"`, uncovered partial or past-EOF windows return
 `status: "uncovered"`, and gaps in feed or imported captions return
-`status: "ok"` with empty `items` without claiming silence. With `--transcribe`,
+`status: "ok"` with empty `items` without claiming silence.
+When `--translation` is omitted and `--translate` is not set, translation mode
+is `"off"` and `TranscriptPage` omits all optional translation fields
+(`translation_mode`, `translation_pack`, `translation_status`, and per-cue
+`translation`) to keep the legacy JSON contract unchanged. When translation is
+enabled (`--translation bilingual|translated` or bare `--translate`, which uses
+the configured non-off mode or defaults to `"bilingual"`), `TranscriptPage` adds
+optional `translation_mode` (`"bilingual"|"translated"`), nullable/optional
+`translation_pack` (`"en-zh"|"zh-en"`), optional `translation_status`
+(`"complete"|"partial"|"untranslated"|"unsupported"`), and optional per-cue
+`translation` strings (omitted on untranslated cues, which fall back to original
+text in formatted output). Passing `--translation off --translate` fails with
+`usage_error` (exit 2). Translation operates strictly on `items` (the requested
+page only); cache hits read `<data-dir>/translation/cache.sqlite3` without
+requiring an installed model or inference lock, pure reads never create
+`translation/cache.sqlite3`, and `--translate` on recordings holds a shared
+`RecordingLock` and validates the on-disk audio stamp. With `--transcribe`,
 podcast windowed ASR acquires the inference lock before probing remote range
 support (`206` with valid `Content-Range`), reuses progressive checkpoints with
 nonblocking writer locks (allowing lock-free snapshot reads), never overwrites

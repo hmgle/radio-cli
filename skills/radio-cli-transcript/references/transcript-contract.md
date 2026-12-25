@@ -10,6 +10,9 @@
 | `--limit <N>` | `100` | `1..=1000` cues per page — applies to `--format text\|srt\|vtt` as well as JSON! |
 | `--format <FMT>` | `text` | `text`, `srt`, or `vtt` (ignored with `--json`/`--json-v2`). Each page restarts SRT numbering at `1` and emits a `WEBVTT` header |
 | `--transcribe` | `false` | Opt into decoupled offline ASR (never acquires `media.lock`). Aligns `[from, to)` outward to 15-second windows plus 1s leading/trailing decode context (so `covered_ranges_ms` can extend past exact `--from`/`--to` while `items` stay filtered to `[from, to)`). Check `radio --lang en recordings transcript --help` (`"for the requested window"` vs `"for this stopped recording"`) rather than `--version` alone to confirm windowed recording ASR |
+| `--translation <MODE>` | `off` (omitted) | `off`, `bilingual`, or `translated`. Omitting both `--translation` and `--translate` keeps `off` and omits all optional translation JSON fields. Without `--translate`, reads `<data-dir>/translation/cache.sqlite3` read-only (never creating it) and falls back to original text on misses |
+| `--translation-direction <DIR>` | config (`auto`) | `auto`, `en-zh`, or `zh-en` |
+| `--translate` | `false` | Opt into offline page-only translation for missing cues on `items`. Bare `--translate` uses the configured non-off mode or defaults to `bilingual`; `--translation off --translate` fails with `usage_error` (exit `2`). Cache hits skip the model and `translate-inference.lock` |
 
 ## `TranscriptPage` Schema (`data` under `--json-v2`)
 
@@ -37,6 +40,7 @@
 - `kind`: `"episode"` (`podcast transcript`) or `"recording"` (`recordings transcript`).
 - `source`: `"feed" | "import" | "local-asr" | null` (`"local-asr"` for partial checkpoints; `null` when `coverage == "none"`).
 - `language`: normalized nullable string (`""` and `"auto"` normalize to `null`).
+- Optional translation fields (present only when translation mode is not `"off"`): `translation_mode` (`"bilingual" | "translated"`), optional `translation_pack` (`"en-zh" | "zh-en"`), optional `translation_status` (`"complete" | "partial" | "untranslated" | "unsupported"`), and optional per-cue `items[].translation`.
 
 ## `coverage` × `status` Decision Matrix
 
@@ -81,6 +85,7 @@ returned all `total` cues — always check `has_more`!
 | Read recording transcript | `recordings transcript <ID> [QUERY]` | `TranscriptPage` | None (lock-free snapshot of complete or `.partial.json` cache) |
 | Offline recording ASR | `recordings transcript <ID> [QUERY] --transcribe` | `TranscriptPage` | Shared `RecordingLock` (coexists with `recordings play`) + nonblocking `.partial.lock` + `InferenceLock` (only when inference is needed). No `media.lock`. Windowed on v0.16.0+; whole-recording on v0.15.0. |
 | Speech doctor / setup / models | `subtitles doctor\|setup\|models list\|install\|verify\|remove` | JSON object/array | `resources.lock` (shared for read/verify, exclusive for setup/install/remove) |
+| Translation doctor / models | `subtitles translate doctor\|models list\|install\|verify\|remove` | JSON object/array | `translation/resources.lock` (pure-read `doctor`/`models list` never create `translation/`) |
 
 ## Speech Model Presets
 
@@ -102,6 +107,8 @@ Supported local ASR platforms: Linux glibc `x86_64`, macOS `x86_64`, macOS `arm6
 | `recording_in_use` | `1` | — | Recording is active, `finalizing`, `recovery_pending`, or holds exclusive `RecordingLock` |
 | `recording_not_transcribable` | `1` | `id`, `status` | Recording not `complete`/`interrupted` or audio file missing/empty |
 | `subtitle_runtime` / `subtitle_model` / `subtitle_integrity` / `subtitle_platform` / `subtitle_space` / `subtitle_settings` | `1` | `id`/`path`/`platform`/`available`/`required` | Speech setup, model, SHA-256, platform, disk space, or `[subtitles]` config failure |
+| `translate_settings` / `translate_model` / `translate_integrity` / `translate_space` / `translate_busy` / `translate_failed` | `1` | `id`/`path`/`available`/`required`/`detail` | Offline translation settings, missing/corrupt pack, disk space, inference contention, or worker failure |
+| `usage_error` | `2` | `detail` | Conflicting flags such as `--translation off --translate` |
 | `subtitle_failed` | `1` | `detail` | Corrupt complete/partial cache or worker error (never treat as `missing`) |
 | `podcast_failed` | `1` | `detail` | Missing episode, ambiguous title, invalid VTT/SRT, changed enclosure, or download busy |
 | `media_busy` | `4` | — | Only possible on `podcast subtitles --transcribe` when missing audio must be downloaded while TUI holds `media.lock` |

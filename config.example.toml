@@ -74,6 +74,14 @@ uv = "uv"
 # Optional mirror: <base>/<model-id>/<file-path>; official source is fallback.
 # model_mirror = "https://mirror.example.com/radio-models/"
 
+# Optional offline bilingual subtitle translation (models installed explicitly via
+# `radio subtitles translate models install <en-zh|zh-en>`).
+[subtitles.translation]
+mode = "off" # off | bilingual | translated
+direction = "auto" # auto | en-zh | zh-en
+# Optional HTTP(S) mirror base URL; official Hugging Face source is fallback.
+# model_mirror = "https://mirror.example.com/radio-translate-models/"
+
 # Public podcast downloads and TUI refresh interval (0 disables refresh).
 [podcasts]
 # directory = "/path/to/podcasts"

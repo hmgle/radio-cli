@@ -115,6 +115,17 @@ CLI 离线 ASR 与 TUI 语音识别共用独立的跨进程推理并发锁（并
 `resources.lock` 和播放锁 `media.lock` 解耦；冲突时返回 `subtitle_busy`。
 此版本不提供 CLI 转写数据流。
 
+字幕翻译管理命令（`subtitles translate doctor|models list|install|verify|remove`）
+同样输出 JSON。`subtitles translate doctor` 探测隔离的内部翻译子进程（`current_exe()`），
+不创建 `translation/` 目录，返回 `{version,backend,simd_compiled,vocab_mode,ready}`
+（内置 portable 引擎为 `backend: "scalar"`、`vocab_mode: "full"`）。
+`subtitles translate models list` 返回 `{id,name,version,bytes,license,license_url,present}`
+数组（`en-zh`、`zh-en`），同样不创建目录；`install`/`verify`/`remove` 返回 `{id,removed}`。
+翻译错误码为 `translate_settings`、`translate_model`（`id`）、`translate_integrity`
+（`id`、`path`）、`translate_space`（`available`、`required`）、`translate_busy` 与
+`translate_failed`（`detail`），退出码均为 1。翻译推理使用独立并发锁
+（`run/translate-inference.lock`），与语音推理锁、`resources.lock` 和 `media.lock` 解耦。
+
 Station 对象新增可空的 `geo_lat`、`geo_long` 经纬度字段。旧数据缺失时为 `null`；运行 `sync` 可补齐上游提供的坐标。地图仅使用完整、有效的坐标对，不推测位置。
 
 
@@ -170,12 +181,22 @@ CLI 仍只输出一次最终结果。
 CLI 字幕命令接受单集 ID 或精确的 `节目标题::单集标题`。TUI 命令省略目标时，
 使用正在播放的单集。
 
-`podcast transcript ID [--from TIME] [--to TIME] [--offset N] [--limit N] [--format text|srt|vtt] [--transcribe]`
+`podcast transcript ID [--from TIME] [--to TIME] [--offset N] [--limit N] [--format text|srt|vtt] [--transcribe] [--translation off|bilingual|translated] [--translation-direction auto|en-zh|zh-en] [--translate]`
 与 `recordings transcript ID [...]` 用于按时间窗和分页读取有界字幕切片，不修改播放进度
-（`position_ms` 或 `completed`），也不占用 `media.lock`。纯读取不会触发音频下载或本地 ASR；
+（`position_ms` 或 `completed`），也不占用 `media.lock`。纯读取不会触发音频下载或本地 ASR
+（`podcast transcript` 本地无缓存时仍会抓取 RSS 声明的 VTT/SRT 字幕）；
 无字幕时返回 `coverage: "none"` 与 `status: "missing"`，损坏的缓存文件会显式报错而不伪装为缺失；
 已覆盖的 ASR 静音区间返回 `status: "no_speech"`；未覆盖的局部区间或超过音频结尾（EOF）的区间返回
 `status: "uncovered"`；源字幕或导入字幕中的空白区间返回 `status: "ok"` 与空 `items`，不会误判为静音。
+省略 `--translation` 且未传 `--translate` 时翻译模式为 `"off"`，`TranscriptPage` 不输出任何可选
+翻译字段（`translation_mode`、`translation_pack`、`translation_status` 及句段 `translation`），
+完全保持既有 JSON 契约。启用翻译后（`--translation bilingual|translated`，或单独 `--translate`
+按配置非关闭模式/默认 `"bilingual"`），`TranscriptPage` 追加可选字段 `translation_mode`、
+`translation_pack`（`"en-zh"|"zh-en"`）、`translation_status`
+（`"complete"|"partial"|"untranslated"|"unsupported"`）与句段可选 `translation` 字段（缺译时省略，
+格式化导出自动回退原文）；`--translation off --translate` 返回 `usage_error`（退出码 2）。
+翻译严格只作用于当前请求页 `items`；缓存命中读取 `<data-dir>/translation/cache.sqlite3` 无需模型
+或推理锁，纯只读不建库，录音 `--translate` 会持有共享 `RecordingLock` 并校验磁盘音频指纹。
 显式传入 `--transcribe` 时，播客分段转写会先获取推理并发锁再探测远端 HTTP Range
 （校验 `206` 与有效 `Content-Range`），对 `.partial.json` 采用非阻塞写锁与无锁快照读，
 绝不覆盖已有完整或并发导入字幕，且远端不支持 Range 定位时返回 `remote_seek_unsupported` 而不会静默下载整集。录音转写仅接受已停止且可解码的录音

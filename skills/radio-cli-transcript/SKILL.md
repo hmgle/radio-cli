@@ -49,8 +49,9 @@ radio recordings, or run decoupled offline ASR without interrupting an open
      lock-free.
    - Corrupt caches return explicit errors (`subtitle_failed` /
      `podcast_failed`) — never report corruption as `missing`.
-   - Never run `--transcribe`, `subtitles setup`, `subtitles models install`,
-     or build an external ASR stack without explicit user authorization.
+   - Never run `--transcribe`, `--translate`, `subtitles setup`,
+     `subtitles models install`, `subtitles translate models install`,
+     or build an external ASR/translation stack without explicit user authorization.
 2. **Capability & window-alignment awareness for `--transcribe`.**
    - **Window alignment & context:** Both `podcast transcript --transcribe` and
      windowed `recordings transcript --transcribe` align `[from, to)` outward
@@ -152,16 +153,24 @@ radio recordings, or run decoupled offline ASR without interrupting an open
    - Recording window (windowed on v0.16.0+; full-recording on v0.15.0):
      `radio --json-v2 recordings transcript "<RECORDING_ID>" --from 00:00 --to 15:00 --transcribe --limit 500`
 
-### 3. Speech Runtime & Model Maintenance (Explicit Authorization Required)
+### 3. Speech & Translation Runtime/Model Maintenance (Explicit Authorization Required)
 
-- Diagnose: `radio --json-v2 subtitles doctor`,
+- Diagnose speech: `radio --json-v2 subtitles doctor`,
   `radio --json-v2 subtitles models list`.
-- Setup / install: `radio --json-v2 subtitles setup`,
+- Setup / install speech: `radio --json-v2 subtitles setup`,
   `radio --json-v2 subtitles models install sensevoice-small-int8`
   (or `qwen3-asr-0.6b-int8` / `sensevoice-small-yue-int8`).
-- Verify / remove: `subtitles models verify <ID>`,
+- Verify / remove speech: `subtitles models verify <ID>`,
   `subtitles models remove <ID>` (keeps shared `silero-vad` and transcript
   caches; stop active subtitle sessions first). Re-check `subtitles doctor`.
+- Diagnose / manage offline EN↔ZH translation:
+  `radio --json-v2 subtitles translate doctor`,
+  `radio --json-v2 subtitles translate models list|install|verify|remove <en-zh|zh-en>`.
+  Query cached translations with `--translation bilingual|translated` (default
+  `off`, pure read never creates `translation/cache.sqlite3`); only pass
+  `--translate` when authorized (translates **only the requested page**;
+  bare `--translate` uses configured non-off mode or `bilingual`;
+  `--translation off --translate` fails with `usage_error`, exit `2`).
 
 ### 4. Scoped Cross-Episode / Multi-Recording Research
 

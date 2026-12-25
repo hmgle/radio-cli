@@ -13,7 +13,7 @@
 面向 Linux 与 macOS 的轻量终端收音机与播客播放器。Rust 管理本地目录和交互，SQLite 保存收藏与历史，
 mpv 负责播放，FFmpeg 以流拷贝方式录音。无需账号或 API Key。
 
-- 发现和订阅公开播客、管理收听队列和下载，并在 TUI 中跟随同步字幕。见[播客指南](docs/podcasts.zh-CN.md)。
+- 发现和订阅公开播客、管理收听队列和下载，并在 TUI 中跟随同步字幕（支持可选离线英中双向双语翻译）。见[播客指南](docs/podcasts.zh-CN.md)。
 - 浏览 [Radio Browser](https://www.radio-browser.info/) 目录，在本地搜索，
   按国家/地区、语言、标签和码率筛选，并随机播放匹配电台。
 - 使用键盘优先的 TUI，或用 CLI 编写脚本；支持兼容旧格式的 `--json`、稳定的
@@ -127,8 +127,10 @@ tmux 会把 `Ctrl-b` 当作前缀键截获，翻页请改用 `PgUp` / `PgDn`。
 | `:doctor` / `:focus sources\|list\|details\|player\|activity` | 运行诊断 / 移动焦点 |
 | `:subtitles on\|off\|toggle\|history\|clear\|retry\|panel\|follow` | 控制字幕 / 切换详情视图 / 跟随字幕 |
 | `:subtitles sync [delayed\|off\|toggle]` | 切换电台直播延迟同步字幕模式 |
+| `:subtitles translate [off\|bilingual\|translated\|toggle\|direction auto\|en-zh\|zh-en]` | 控制播客字幕的离线双语翻译 |
 | `:set subtitles.model ID` | 切换当前会话字幕模型 |
 | `:set subtitles.sync off\|delayed` / `:set subtitles.sync_delay_secs 4-20` | 修改当前会话的延迟同步模式或缓冲秒数 |
+| `:set subtitles.translation.mode ...` / `:set subtitles.translation.direction ...` | 修改当前会话播客字幕翻译模式或方向 |
 | `p` / `P`、`:podcast` | 打开当前播放 / 选中单集的操作菜单，见[播客指南](docs/podcasts.zh-CN.md) |
 | `:subtitles transcribe` / `:subtitles import 文件` | 为当前单集生成或导入字幕 |
 | `:quit` / `:q` | 收尾录音并退出 |
@@ -406,4 +408,7 @@ mpv 测试使用空音频输出，找不到 mpv 时跳过，可用
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。随附的中文国家/地区名称表使用
-[Unicode License V3](locales/LICENSE.unicode)。
+[Unicode License V3](locales/LICENSE.unicode)。离线字幕翻译功能内嵌纯 Rust 实现的
+[fxtranslate](https://crates.io/crates/fxtranslate) 0.5.0（采用 Mozilla Public
+License 2.0，MPL-2.0）；该版本未修改源码可从 crates.io 与上游仓库获取，所下载的
+Mozilla Firefox Translations 模型包遵循各自模型许可（见 `radio subtitles translate models list`）。

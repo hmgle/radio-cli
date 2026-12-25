@@ -16,8 +16,8 @@ audio, and FFmpeg records streams without re-encoding. No account or API key is
 required.
 
 - Discover and subscribe to public podcasts, manage your listening queue and
-  downloads, and follow synchronized captions in the TUI. See the
-  [podcast guide](docs/podcasts.md).
+  downloads, and follow synchronized captions (with optional offline EN↔ZH
+  bilingual translation) in the TUI. See the [podcast guide](docs/podcasts.md).
 - Browse a catalog from [Radio Browser](https://www.radio-browser.info/), search
   locally, filter by country, language, tag, and bitrate, and play a random match.
 - Use the keyboard-first TUI or script the CLI, with legacy `--json`, stable
@@ -145,8 +145,10 @@ truncated and reported.
 | `:doctor` / `:focus sources\|list\|details\|player\|activity` | Run diagnostics / move focus |
 | `:subtitles on\|off\|toggle\|history\|clear\|retry\|panel\|follow` | Control subtitles / switch Details view / follow captions |
 | `:subtitles sync [delayed\|off\|toggle]` | Toggle delayed speech-aligned live radio subtitles |
+| `:subtitles translate [off\|bilingual\|translated\|toggle\|direction auto\|en-zh\|zh-en]` | Control offline bilingual translation for podcast subtitles |
 | `:set subtitles.model ID` | Change the subtitle model for this session |
 | `:set subtitles.sync off\|delayed` / `:set subtitles.sync_delay_secs 4-20` | Change live subtitle sync mode or delay for this session |
+| `:set subtitles.translation.mode ...` / `:set subtitles.translation.direction ...` | Change session podcast subtitle translation mode or direction |
 | `p` / `P`, `:podcast` | Open actions for the playing / selected episode; see the [podcast guide](docs/podcasts.md) |
 | `:subtitles transcribe` / `:subtitles import FILE` | Generate or import captions for the current episode |
 | `:quit` / `:q` | Finalize recordings and quit |
@@ -452,4 +454,9 @@ The paired guides under `docs/` include English and Simplified Chinese versions.
 ## License
 
 MIT. See [LICENSE](LICENSE). The bundled Chinese country/region name table is
-covered by the [Unicode License V3](locales/LICENSE.unicode).
+covered by the [Unicode License V3](locales/LICENSE.unicode). Offline subtitle
+translation embeds the pure-Rust [fxtranslate](https://crates.io/crates/fxtranslate)
+0.5.0 crate under the Mozilla Public License 2.0 (MPL-2.0); unmodified source
+for that version is available from crates.io and the upstream repository, while
+downloaded Mozilla Firefox Translations model packs use their own licenses
+(see `radio subtitles translate models list`).

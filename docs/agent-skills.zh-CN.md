@@ -89,6 +89,7 @@ cp -r skills/radio-cli-* ~/.agents/skills/
 | `RecordingLock`（按录音 ID） | 独占：活跃 `record`、`recordings recover`、`recordings remove`。共享：`recordings play`、`recordings transcript --transcribe`。 | 已停止录音的本地播放（`recordings play`）与离线转写（`recordings transcript --transcribe`）均持共享锁，**可以并存**。`recordings recover` 和 TUI 启动自动跳过活跃锁。`recordings remove` 在录制、播放、转写或 `recovery_pending` 时返回 `recording_in_use`；`recordings transcript --transcribe` 仅在录制中、`finalizing`、`recovery_pending` 或独占锁被持有时返回 `recording_in_use`。 |
 | `speech-inference.lock`（`InferenceLock`，并发度 `1`）与 `.partial.lock` | TUI 直播/渐进字幕与全部 CLI 离线 ASR（`podcast transcript --transcribe`、`podcast subtitles --transcribe`、`recordings transcript --transcribe`） | 仅在实际存在未覆盖窗口需要推理时才获取（已命中缓存直接跳过）。并发推理或同文件并发写 `.partial.json` 会快速返回 `subtitle_busy`（退出码 `1`）；纯读取走无锁快照。独立于 `resources.lock` 和 `media.lock`。 |
 | `EpisodeAudioLock`（按单集 ID） | 共享：离线 ASR 复用已下载音频。独占：`podcast downloads remove`（自动清理遇争锁静默跳过）。 | 防止离线 ASR 读取音频期间文件被删除。 |
+| `translate-inference.lock`（并发度 `1`）与 `translation/resources.lock` | TUI 播客翻译、CLI `podcast`/`recordings transcript --translate`，以及翻译模型安装/校验/删除 | 仅在请求页存在缺译句段且显式传入 `--translate` 时获取（缓存命中直接跳过）。独立于 `speech-inference.lock` 与 `media.lock`；冲突返回 `translate_busy`（退出码 `1`）。录音 `--translate` 同时获取共享 `RecordingLock`。 |
 
 ## 应用场景与提示词示例
 
