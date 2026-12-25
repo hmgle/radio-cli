@@ -420,43 +420,33 @@ pub(super) fn has_complete_or_imported(config: &Config, episode: &Episode) -> Re
     Ok(cached_detailed(config, episode)?.is_some())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StoreMediaCheck {
-    ConfirmedCurrent,
-    NoStore,
-}
-
-fn verify_episode_media_in_store(config: &Config, episode: &Episode) -> Result<StoreMediaCheck> {
-    let db_path = config.data_dir.join("radio.db");
-    if !db_path.exists() {
-        return Ok(StoreMediaCheck::NoStore);
-    }
-    let store = Store::open_reader(&db_path)?;
-    match store.podcast_episode(&episode.id) {
-        Ok(fresh) => {
-            ensure!(
-                fresh.media() == episode.media(),
-                error(crate::t!("podcast_subtitle_changed"))
-            );
-            Ok(StoreMediaCheck::ConfirmedCurrent)
+fn current_episode(store: &Store, episode: &Episode) -> Result<Episode> {
+    let fresh = store.podcast_episode(&episode.id).map_err(|err| {
+        if Store::is_busy(&err) {
+            err
+        } else {
+            error(crate::t!("podcast_subtitle_changed"))
         }
-        Err(err) => {
-            if Store::is_busy(&err) {
-                return Err(err);
-            }
-            Err(error(crate::t!("podcast_subtitle_changed")))
-        }
-    }
+    })?;
+    ensure!(
+        fresh.media() == episode.media(),
+        error(crate::t!("podcast_subtitle_changed"))
+    );
+    Ok(fresh)
 }
 
 fn verify_episode_transcript_source_locked(
     config: &Config,
+    store: Option<&Store>,
     episode: &Episode,
     expected_source: &str,
     expected_source_version: &str,
     allow_unflushed_asr: bool,
 ) -> Result<()> {
-    let store_check = verify_episode_media_in_store(config, episode)?;
+    // A feed refresh can remove a transcript URL without changing the audio.
+    // Resolve disk captions against the current feed, even for a paused TUI.
+    let fresh = store.map(|s| current_episode(s, episode)).transpose()?;
+    let episode = fresh.as_ref().unwrap_or(episode);
     match inspect_cached_detailed(config, episode)? {
         DiskCacheState::Matched(complete) => {
             ensure!(
@@ -471,7 +461,7 @@ fn verify_episode_transcript_source_locked(
             // media and this is a local-asr session; still validate `.partial.json`
             // below so an existing partial cache is never skipped.
             ensure!(
-                store_check == StoreMediaCheck::ConfirmedCurrent && expected_source == "local-asr",
+                fresh.is_some() && expected_source == "local-asr",
                 error(crate::t!("podcast_subtitle_changed"))
             );
         }
@@ -492,7 +482,7 @@ fn verify_episode_transcript_source_locked(
         }
         DiskCacheState::MediaMismatch => {
             ensure!(
-                store_check == StoreMediaCheck::ConfirmedCurrent && allow_unflushed_asr,
+                fresh.is_some() && allow_unflushed_asr,
                 error(crate::t!("podcast_subtitle_changed"))
             );
             Ok(())
@@ -552,8 +542,14 @@ pub(crate) fn prepare_episode_translation_epoch_nonblocking(
     }
     let res = (|| {
         crate::error::check_cancelled(cancel)?;
+        let db = config.data_dir.join("radio.db");
+        let store = db
+            .try_exists()?
+            .then(|| Store::open_reader(&db))
+            .transpose()?;
         verify_episode_transcript_source_locked(
             config,
+            store.as_ref(),
             episode,
             expected_source,
             expected_source_version,
@@ -607,14 +603,10 @@ pub(crate) fn acquire_episode_translation_with_inference(
         }
         let precheck = (|| {
             crate::error::check_cancelled(stop)?;
-            let fresh = store.podcast_episode(&episode.id)?;
-            ensure!(
-                fresh.media() == episode.media(),
-                error(crate::t!("podcast_subtitle_changed"))
-            );
             verify_episode_transcript_source_locked(
                 config,
-                &fresh,
+                Some(store),
+                episode,
                 expected_source,
                 expected_source_version,
                 false,
@@ -636,14 +628,10 @@ pub(crate) fn acquire_episode_translation_with_inference(
         }
         let commit = (|| {
             crate::error::check_cancelled(stop)?;
-            let fresh = store.podcast_episode(&episode.id)?;
-            ensure!(
-                fresh.media() == episode.media(),
-                error(crate::t!("podcast_subtitle_changed"))
-            );
             verify_episode_transcript_source_locked(
                 config,
-                &fresh,
+                Some(store),
+                episode,
                 expected_source,
                 expected_source_version,
                 false,
@@ -652,7 +640,7 @@ pub(crate) fn acquire_episode_translation_with_inference(
             crate::translate::cache::prepare_item(
                 config,
                 "episode",
-                &fresh.id,
+                &episode.id,
                 media_fp,
                 expected_source_version,
             )
@@ -735,13 +723,11 @@ pub(crate) fn query_or_transcribe(
                 )
             },
             || {
-                let fresh = store.podcast_episode(&episode.id)?;
-                ensure!(
-                    fresh.media() == episode.media(),
-                    error(crate::t!("podcast_subtitle_changed"))
-                );
+                let fresh = current_episode(store, &episode)?;
                 let current_stamp = crate::transcript::stat_audio_file(&cache_path)?;
-                if current_stamp != verified_complete_stamp {
+                if current_stamp != verified_complete_stamp
+                    || fresh.transcripts != episode.transcripts
+                {
                     // Complete cache stamp changed (e.g. normal `.partial.json` -> complete
                     // promotion or concurrent rewrite): verify actual source version and every
                     // translatable cue in this page before updating the fast-path stamp.
@@ -1006,6 +992,95 @@ mod tests {
         assert_eq!(load(&config, &episode, &stop).unwrap().unwrap().len(), 1);
         episode.transcripts.clear();
         assert!(cached(&config, &episode).unwrap().is_none());
+    }
+
+    #[test]
+    fn refreshed_feed_rejects_old_transcript_even_with_unchanged_audio() {
+        use crate::podcast::{Feed, Preview};
+        use crate::translate::{PackId, cache};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.language = "en".into();
+        let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+        let url = "https://example.test/feed.xml";
+        let captions = "https://example.test/a.vtt";
+        let mut preview = Preview {
+            feed: Feed {
+                url: url.into(),
+                title: "Show".into(),
+                ..Default::default()
+            },
+            episodes: vec![Episode {
+                guid: Some("unchanged".into()),
+                title: "Episode".into(),
+                url: "https://example.test/audio".into(),
+                transcripts: vec![Transcript {
+                    url: captions.into(),
+                    mime: "text/vtt".into(),
+                    language: Some("en".into()),
+                }],
+                ..Default::default()
+            }],
+        };
+        let feed = store.podcast_subscribe(&preview, url).unwrap();
+        let old = store.podcast_episodes(&feed.id).unwrap().remove(0);
+        let stop = AtomicBool::new(false);
+        let segs = parse(b"00:01.000 --> 00:02.000\nHello").unwrap();
+        save(&config, &old, captions.into(), segs.clone(), &stop).unwrap();
+        let feed_sv = cached_detailed(&config, &old)
+            .unwrap()
+            .unwrap()
+            .source_version_tag();
+        let fp = cache::episode_media_fingerprint(&old);
+        let prepare = |ep: &Episode, source, sv| {
+            prepare_episode_translation_epoch_nonblocking(
+                &config, ep, source, sv, &fp, false, &stop,
+            )
+        };
+        prepare(&old, "feed", &feed_sv).unwrap();
+        preview.episodes[0].transcripts.clear();
+        store
+            .podcast_refresh_merge(&feed, Some(preview.clone()))
+            .unwrap();
+        let fresh = current_episode(&store, &old).unwrap();
+        super::super::progressive::test_hooks::write_and_append_checkpoint(
+            &config,
+            &fresh,
+            &[(0, None, segs)],
+        )
+        .unwrap();
+        let sv = cache::source_version_tag("local-asr", Some("en"), "local-asr");
+        let epoch = prepare(&fresh, "local-asr", &sv).unwrap();
+        assert!(
+            cache::upsert_entries(
+                &config,
+                "episode",
+                &old.id,
+                &fp,
+                &sv,
+                epoch,
+                PackId::EnZh,
+                &[("key".into(), "你好".into())]
+            )
+            .unwrap()
+        );
+        for replacement in [None, Some("https://example.test/b.vtt")] {
+            if let Some(url) = replacement {
+                preview.episodes[0].transcripts.push(Transcript {
+                    url: url.into(),
+                    ..old.transcripts[0].clone()
+                });
+                store
+                    .podcast_refresh_merge(&feed, Some(preview.clone()))
+                    .unwrap();
+            }
+            assert!(prepare(&old, "feed", &feed_sv).is_err());
+            assert_eq!(prepare(&fresh, "local-asr", &sv).unwrap(), epoch);
+            let kept =
+                cache::load_entries(&config, "episode", &old.id, &fp, Some(&sv), PackId::EnZh)
+                    .unwrap();
+            assert_eq!(kept["key"], "你好");
+        }
     }
 
     #[test]
