@@ -639,6 +639,24 @@ class Queues(unittest.TestCase):
         )
         self.assertEqual(f"{zh_left[2]}{zh_right[2]}", "欢迎收听我们的播客。")
 
+    def test_repeated_words_share_one_cut_when_canonical_count_differs(self):
+        for times in ([14760, 15120], [14580, 14820, 15060, 15300]):
+            with self.subTest(canonical_count=len(times)):
+                words = [(i, i + 1, t, t, "go") for i, t in enumerate(times)]
+
+                def resolve(boundary):
+                    return ([w for w in words if w[3] < boundary],
+                            [w for w in words if w[3] >= boundary])
+
+                def clip(start):
+                    return worker.clip_tokens_to_window(
+                        14000, 16000, "go go go", ["go", " go", " go"],
+                        [0.76, 1.0, 1.24], start, start + 15000,
+                        boundary_resolver=resolve, total_ms=31000,
+                    )
+
+                self.assertEqual(f"{clip(0)[2]} {clip(15000)[2]}", "go go go")
+
     def test_single_sided_and_low_evidence_canonical_boundary_alignment(self):
         # 1) canon_left empty while speech starts well before B (long-1500 pattern):
         # must anchor on canon_right rather than discarding [B-1s, B).

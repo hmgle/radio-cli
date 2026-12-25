@@ -222,7 +222,7 @@ def _word_match_score(w_norm, t_norm, side):
     return -40
 
 
-def _align_boundary_cut(full_words, canon_left, canon_right, boundary_ms, is_left_window):
+def _align_boundary_cut(full_words, canon_left, canon_right, boundary_ms):
     """Map the shared canonical boundary split onto full_words cleanly.
 
     Both adjacent windows run the exact same canonical [B-1s, B+1s) slice so
@@ -296,8 +296,6 @@ def _align_boundary_cut(full_words, canon_left, canon_right, boundary_ms, is_lef
     left_target = [w[4] for w in canon_left[-3:]]
     right_target = [w[4] for w in canon_right[:3]]
     split_time = (canon_left[-1][3] + canon_right[0][2]) // 2
-    starts_aligned = abs(canon_left[0][2] - full_words[0][2]) <= 350
-    ends_aligned = abs(canon_right[-1][3] - full_words[-1][3]) <= 350
 
     best_c = None
     best_score = (-(10**9), -(10**9))
@@ -314,10 +312,8 @@ def _align_boundary_cut(full_words, canon_left, canon_right, boundary_ms, is_lef
             score += _word_match_score(full_words[c - k][4], left_target[-k], "left")
         for k in range(0, min(len(right_target), n - c)):
             score += _word_match_score(full_words[c + k][4], right_target[k], "right")
-        if not is_left_window and starts_aligned and c == len(canon_left):
-            score += 20
-        if is_left_window and ends_aligned and (n - c) == len(canon_right):
-            score += 20
+        # Both windows must break repeated-word ties the same way, even if
+        # the canonical slice recognized a different number of repetitions.
         cut_mid = (prev_t + next_t) // 2
         cand = (score, -abs(cut_mid - split_time))
         if cand > best_score:
@@ -337,8 +333,8 @@ def clip_tokens_to_window(
 
     Preserves full acoustic context during ASR and decides ownership after
     decoding on word-safe token boundaries. When `boundary_resolver` is given,
-    both adjacent windows share the canonical [B-1s, B+1s) boundary decision so
-    token timestamp jitter cannot double-drop or duplicate boundary words.
+    both adjacent windows use the same canonical [B-1s, B+1s) reference to
+    reduce sensitivity to token timestamp jitter.
     Falls back to intact-utterance midpoint ownership when timestamps are
     unavailable or unreliable.
     """
@@ -365,9 +361,7 @@ def clip_tokens_to_window(
     if clip_start_ms > 0 and start_ms < clip_start_ms:
         canon = boundary_resolver(clip_start_ms) if boundary_resolver is not None else None
         if canon is not None:
-            w_lo = _align_boundary_cut(
-                words, canon[0], canon[1], clip_start_ms, is_left_window=False
-            )
+            w_lo = _align_boundary_cut(words, canon[0], canon[1], clip_start_ms)
         else:
             w_lo = next((i for i, w in enumerate(words) if w[3] >= clip_start_ms), len(words))
 
@@ -375,9 +369,7 @@ def clip_tokens_to_window(
     if has_right_neighbor and end_ms > clip_end_ms:
         canon = boundary_resolver(clip_end_ms) if boundary_resolver is not None else None
         if canon is not None:
-            w_hi = _align_boundary_cut(
-                words, canon[0], canon[1], clip_end_ms, is_left_window=True
-            )
+            w_hi = _align_boundary_cut(words, canon[0], canon[1], clip_end_ms)
         else:
             w_hi = next((i for i, w in enumerate(words) if w[3] >= clip_end_ms), len(words))
 
