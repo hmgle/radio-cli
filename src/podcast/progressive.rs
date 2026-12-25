@@ -197,13 +197,17 @@ fn read(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
     read_for_source(config, episode, None)
 }
 
-fn read_for_source(
+fn inspect_partial(
     config: &Config,
     episode: &Episode,
     expected_source: Option<&str>,
-) -> Result<Option<Partial>> {
+) -> Result<Option<Result<Partial, ()>>> {
     // Lock-free atomic snapshot read: writers only replace via atomic rename or
     // append newline-terminated records, and torn trailing lines are ignored.
+    // Returns:
+    // - Ok(None): absent, unsupported version, or non-matching expected_source
+    // - Ok(Some(Err(()))): file exists with a different `episode.media()`
+    // - Ok(Some(Ok(partial))): validated partial matching `episode.media()`
     let path = path(config, episode);
     if !path.exists() {
         return Ok(None);
@@ -214,8 +218,11 @@ fn read_for_source(
         .next()
         .transpose()?
         .ok_or_else(|| error(crate::t!("podcast_subtitle_invalid")))?;
-    if !matches!(partial.version, 1 | 2) || partial.media != episode.media() {
+    if !matches!(partial.version, 1 | 2) {
         return Ok(None);
+    }
+    if partial.media != episode.media() {
+        return Ok(Some(Err(())));
     }
     if expected_source.is_some_and(|expected| partial.source != expected) {
         return Ok(None);
@@ -248,34 +255,59 @@ fn read_for_source(
         error(crate::t!("podcast_subtitle_invalid"))
     );
     transcript::validate(&mut partial.segments)?;
-    Ok(Some(partial))
+    Ok(Some(Ok(partial)))
+}
+
+fn read_for_source(
+    config: &Config,
+    episode: &Episode,
+    expected_source: Option<&str>,
+) -> Result<Option<Partial>> {
+    Ok(match inspect_partial(config, episode, expected_source)? {
+        Some(Ok(partial)) => Some(partial),
+        _ => None,
+    })
 }
 #[cfg(test)]
 pub(super) fn load_partial(config: &Config, episode: &Episode) -> Result<Option<Vec<Segment>>> {
     Ok(read(config, episode)?.map(|p| p.segments))
 }
 
-pub(super) fn load_partial_detailed(
+pub(super) fn inspect_partial_detailed(
     config: &Config,
     episode: &Episode,
-) -> Result<Option<crate::transcript::TranscriptInput>> {
-    let Some(partial) = read(config, episode)? else {
-        return Ok(None);
+) -> Result<transcript::DiskCacheState> {
+    let partial = match inspect_partial(config, episode, None)? {
+        None => return Ok(transcript::DiskCacheState::Absent),
+        Some(Err(())) => return Ok(transcript::DiskCacheState::MediaMismatch),
+        Some(Ok(partial)) => partial,
     };
     // Only use confirmed EOF (`partial.end_ms`), never an unverified RSS
     // duration hint, so partial coverage is neither truncated nor falsely
     // promoted to `no_speech` on open-ended queries.
     let end_ms = partial.end_ms;
     let covered_ranges_ms = window_ranges_ms(&partial.windows, end_ms);
-    Ok(Some(crate::transcript::TranscriptInput {
-        source: "local-asr",
-        language: parse_asr_language(&partial.source),
-        source_revision: None,
-        coverage: "partial",
-        covered_ranges_ms,
-        end_ms,
-        segments: partial.segments,
-    }))
+    Ok(transcript::DiskCacheState::Matched(
+        crate::transcript::TranscriptInput {
+            source: "local-asr",
+            language: parse_asr_language(&partial.source),
+            source_revision: None,
+            coverage: "partial",
+            covered_ranges_ms,
+            end_ms,
+            segments: partial.segments,
+        },
+    ))
+}
+
+pub(super) fn load_partial_detailed(
+    config: &Config,
+    episode: &Episode,
+) -> Result<Option<crate::transcript::TranscriptInput>> {
+    Ok(match inspect_partial_detailed(config, episode)? {
+        transcript::DiskCacheState::Matched(input) => Some(input),
+        _ => None,
+    })
 }
 fn save(config: &Config, episode: &Episode, partial: &Partial) -> Result<()> {
     let path = path(config, episode);

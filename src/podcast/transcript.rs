@@ -84,23 +84,29 @@ fn normalize_language(lang: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
 }
 
-fn cached_detailed(
-    config: &Config,
-    episode: &Episode,
-) -> Result<Option<crate::transcript::TranscriptInput>> {
+pub(super) enum DiskCacheState {
+    Absent,
+    Matched(crate::transcript::TranscriptInput),
+    MediaMismatch,
+}
+
+fn inspect_cached_detailed(config: &Config, episode: &Episode) -> Result<DiskCacheState> {
     let p = path(config, episode);
     if !p.exists() {
-        return Ok(None);
+        return Ok(DiskCacheState::Absent);
     }
     let raw = read(&p)?;
     let mut c: Cache = serde_json::from_slice(&raw)?;
-    if c.version != 1 || c.media != episode.media() {
-        return Ok(None);
+    if c.version != 1 {
+        return Ok(DiskCacheState::Absent);
+    }
+    if c.media != episode.media() {
+        return Ok(DiskCacheState::MediaMismatch);
     }
     // Explicit imports and generated captions stay usable offline. Feed captions
     // are invalidated when their source disappears or changes.
     if c.source.starts_with("http") && !episode.transcripts.iter().any(|t| t.url == c.source) {
-        return Ok(None);
+        return Ok(DiskCacheState::Absent);
     }
     validate(&mut c.segments)?;
     let (source, fallback_lang, source_revision): (&'static str, Option<String>, Option<String>) =
@@ -130,15 +136,27 @@ fn cached_detailed(
         .or(episode.duration_ms)
         .or_else(|| c.segments.last().map(|s| s.end_ms));
     let covered_ranges_ms = end_ms.map(|end| vec![[0, end]]).unwrap_or_default();
-    Ok(Some(crate::transcript::TranscriptInput {
-        source,
-        language: normalize_language(c.language.or(fallback_lang)),
-        source_revision,
-        coverage: "complete",
-        covered_ranges_ms,
-        end_ms,
-        segments: c.segments,
-    }))
+    Ok(DiskCacheState::Matched(
+        crate::transcript::TranscriptInput {
+            source,
+            language: normalize_language(c.language.or(fallback_lang)),
+            source_revision,
+            coverage: "complete",
+            covered_ranges_ms,
+            end_ms,
+            segments: c.segments,
+        },
+    ))
+}
+
+fn cached_detailed(
+    config: &Config,
+    episode: &Episode,
+) -> Result<Option<crate::transcript::TranscriptInput>> {
+    Ok(match inspect_cached_detailed(config, episode)? {
+        DiskCacheState::Matched(input) => Some(input),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,20 +420,109 @@ pub(super) fn has_complete_or_imported(config: &Config, episode: &Episode) -> Re
     Ok(cached_detailed(config, episode)?.is_some())
 }
 
-/// Verifies that the episode's current on-disk transcript still matches
-/// `(expected_source, expected_source_version)` under a short shared episode
-/// transcript lock (coordinating with `save_detailed_with_end`'s exclusive
-/// lock) before registering/obtaining the SQLite translation write epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreMediaCheck {
+    ConfirmedCurrent,
+    NoStore,
+}
+
+fn verify_episode_media_in_store(config: &Config, episode: &Episode) -> Result<StoreMediaCheck> {
+    let db_path = config.data_dir.join("radio.db");
+    if !db_path.exists() {
+        return Ok(StoreMediaCheck::NoStore);
+    }
+    let store = Store::open_reader(&db_path)?;
+    match store.podcast_episode(&episode.id) {
+        Ok(fresh) => {
+            ensure!(
+                fresh.media() == episode.media(),
+                error(crate::t!("podcast_subtitle_changed"))
+            );
+            Ok(StoreMediaCheck::ConfirmedCurrent)
+        }
+        Err(err) => {
+            if Store::is_busy(&err) {
+                return Err(err);
+            }
+            Err(error(crate::t!("podcast_subtitle_changed")))
+        }
+    }
+}
+
+fn verify_episode_transcript_source_locked(
+    config: &Config,
+    episode: &Episode,
+    expected_source: &str,
+    expected_source_version: &str,
+    allow_unflushed_asr: bool,
+) -> Result<()> {
+    let store_check = verify_episode_media_in_store(config, episode)?;
+    match inspect_cached_detailed(config, episode)? {
+        DiskCacheState::Matched(complete) => {
+            ensure!(
+                complete.source_version_tag() == expected_source_version,
+                error(crate::t!("podcast_subtitle_changed"))
+            );
+            return Ok(());
+        }
+        DiskCacheState::MediaMismatch => {
+            // Only allow bypassing a media-mismatched complete cache when the
+            // podcast store authoritatively confirms `episode` holds the current
+            // media and this is a local-asr session; still validate `.partial.json`
+            // below so an existing partial cache is never skipped.
+            ensure!(
+                store_check == StoreMediaCheck::ConfirmedCurrent && expected_source == "local-asr",
+                error(crate::t!("podcast_subtitle_changed"))
+            );
+        }
+        DiskCacheState::Absent => {
+            ensure!(
+                expected_source == "local-asr",
+                error(crate::t!("podcast_subtitle_changed"))
+            );
+        }
+    }
+    match super::progressive::inspect_partial_detailed(config, episode)? {
+        DiskCacheState::Matched(partial) => {
+            ensure!(
+                partial.source_version_tag() == expected_source_version,
+                error(crate::t!("podcast_subtitle_changed"))
+            );
+            Ok(())
+        }
+        DiskCacheState::MediaMismatch => {
+            ensure!(
+                store_check == StoreMediaCheck::ConfirmedCurrent && allow_unflushed_asr,
+                error(crate::t!("podcast_subtitle_changed"))
+            );
+            Ok(())
+        }
+        DiskCacheState::Absent => {
+            ensure!(
+                allow_unflushed_asr,
+                error(crate::t!("podcast_subtitle_changed"))
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Verifies that the episode's current store media and on-disk transcript still
+/// match `(expected_source, expected_source_version)` under a short shared
+/// episode transcript lock (coordinating with `save_detailed_with_end`'s
+/// exclusive lock) before registering/obtaining the SQLite translation write
+/// epoch.
 ///
-/// Never holds the lock across translation inference. Allows in-memory
-/// progressive `"local-asr"` before its first `.partial.json` flushes to disk,
-/// provided no complete/imported caption cache exists on disk.
+/// Never holds the lock across translation inference. Allows un-flushed
+/// in-memory progressive `"local-asr"` only when `allow_unflushed_asr` is true
+/// and no conflicting on-disk transcript/media exists.
 pub(crate) fn prepare_episode_translation_epoch(
     config: &Config,
     episode: &Episode,
     expected_source: &str,
     expected_source_version: &str,
     media_fp: &str,
+    allow_unflushed_asr: bool,
 ) -> Result<i64> {
     let p = path(config, episode);
     if let Some(parent) = p.parent() {
@@ -429,23 +536,13 @@ pub(crate) fn prepare_episode_translation_epoch(
         .open(p.with_extension("lock"))?;
     lock_file.lock_shared()?;
     let res = (|| {
-        if let Some(complete) = cached_detailed(config, episode)? {
-            ensure!(
-                complete.source_version_tag() == expected_source_version,
-                error(crate::t!("podcast_subtitle_changed"))
-            );
-        } else if expected_source == "local-asr" {
-            if let Some(partial) = super::progressive::load_partial_detailed(config, episode)? {
-                ensure!(
-                    partial.source_version_tag() == expected_source_version,
-                    error(crate::t!("podcast_subtitle_changed"))
-                );
-            }
-            // Progressive ASR with no on-disk file yet: allowed since no complete cache exists.
-        } else {
-            // Imported or feed captions must exist on disk and match the expected version.
-            return Err(error(crate::t!("podcast_subtitle_changed")));
-        }
+        verify_episode_transcript_source_locked(
+            config,
+            episode,
+            expected_source,
+            expected_source_version,
+            allow_unflushed_asr,
+        )?;
         crate::translate::cache::prepare_item(
             config,
             "episode",
@@ -519,6 +616,7 @@ pub(crate) fn query_or_transcribe(
                     loaded_source,
                     &expected_sv,
                     &media_fp,
+                    false,
                 )
             },
             || {

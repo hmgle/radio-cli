@@ -790,6 +790,7 @@ fn ensure_job_ready_for_inference(
             &job.source,
             &job.source_version,
             &job.media_fp,
+            job.asr_active,
         ) {
             Ok(ep) => job.db_epoch = Some(ep),
             Err(err) => {
@@ -1835,6 +1836,23 @@ for line in sys.stdin:
         }
     }
 
+    fn seed_local_asr_cache(
+        config: &Config,
+        ep: &crate::podcast::Episode,
+        lang: &str,
+        segments: &[Segment],
+    ) {
+        let stop = AtomicBool::new(false);
+        crate::podcast::transcript::save(
+            config,
+            ep,
+            format!("sensevoice-small-int8:{lang}:8:v3"),
+            segments.to_vec(),
+            &stop,
+        )
+        .unwrap();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn poll_until(
         ctrl: &mut Controller,
@@ -1885,6 +1903,18 @@ for line in sys.stdin:
             3_000,
             "你好，欢迎来到中文播客节目。",
         )]));
+        seed_local_asr_cache(
+            &config,
+            &ep_a,
+            "en",
+            &[seg(1_000, 3_000, "Hello world from episode A.")],
+        );
+        seed_local_asr_cache(
+            &config,
+            &ep_b,
+            "zh",
+            &[seg(1_000, 3_000, "你好，欢迎来到中文播客节目。")],
+        );
 
         let mut ctrl = Controller::with_worker_factory_for_test(|| make_delayed_worker(350, "译"));
 
@@ -2130,6 +2160,16 @@ for line in sys.stdin:
             3_000,
             "This sentence needs translation while SQLite is locked.",
         )]));
+        seed_local_asr_cache(
+            &config,
+            &ep_new,
+            "en",
+            &[seg(
+                1_000,
+                3_000,
+                "This sentence needs translation while SQLite is locked.",
+            )],
+        );
 
         let mut ctrl = Controller::with_worker_factory_for_test(|| make_delayed_worker(10, "译"));
 
@@ -2249,7 +2289,7 @@ for line in sys.stdin:
         let fp = cache::episode_media_fingerprint(&ep);
         let sv_b = detailed_b.source_version_tag();
         let ep_b = crate::podcast::transcript::prepare_episode_translation_epoch(
-            &config, &ep, "import", &sv_b, &fp,
+            &config, &ep, "import", &sv_b, &fp, false,
         )
         .unwrap();
         let k_b1 = cue_key(1_000, 3_000, "Shared first English line.");
@@ -2455,6 +2495,12 @@ for line in sys.stdin:
             url: "https://example.test/empty.mp3".into(),
             ..Default::default()
         };
+        seed_local_asr_cache(
+            &config,
+            &ep,
+            "en",
+            &[seg(1_000, 3_000, "Hello world single cue.")],
+        );
 
         // Case A: Worker returns valid version/pack_id/req_id with items=[] (protocol violation).
         let h_single = Arc::new(VecDeque::from([seg(
@@ -2589,6 +2635,274 @@ for line in sys.stdin:
         assert_eq!(
             ctrl_partial.snapshot.entries.get(&k_good).map(|(_, t)| t),
             Some("译:Good first sentence.".into())
+        );
+    }
+
+    #[test]
+    fn media_mismatch_and_same_guid_url_refresh_guard_translations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.translation.mode = SubtitleTranslationMode::Bilingual;
+        seed_sparse_pack(&config, PackId::EnZh);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // Part A: Storeless probe (no radio.db) — disk has new.mp3 import + cached translation,
+        // stale TUI holds old.mp3 local-asr (both asr_active=false and asr_active=true).
+        let ep_new_probe = crate::podcast::Episode {
+            id: "probe-ep".into(),
+            url: "https://example.test/new.mp3".into(),
+            bytes: Some(2000),
+            ..Default::default()
+        };
+        let ep_old_probe = crate::podcast::Episode {
+            url: "https://example.test/old.mp3".into(),
+            bytes: Some(1000),
+            ..ep_new_probe.clone()
+        };
+        crate::podcast::transcript::save(
+            &config,
+            &ep_new_probe,
+            "import".into(),
+            vec![seg(1_000, 2_000, "Hello from the new show.")],
+            &stop,
+        )
+        .unwrap();
+        let det_probe = crate::podcast::transcript::load_detailed(&config, &ep_new_probe, &stop)
+            .unwrap()
+            .unwrap();
+        let fp_new_probe = cache::episode_media_fingerprint(&ep_new_probe);
+        let sv_new_probe = det_probe.source_version_tag();
+        let epoch_probe = crate::podcast::transcript::prepare_episode_translation_epoch(
+            &config,
+            &ep_new_probe,
+            "import",
+            &sv_new_probe,
+            &fp_new_probe,
+            false,
+        )
+        .unwrap();
+        let k_probe = cue_key(1_000, 2_000, "Hello from the new show.");
+        assert!(
+            cache::upsert_entries(
+                &config,
+                "episode",
+                &ep_new_probe.id,
+                &fp_new_probe,
+                &sv_new_probe,
+                epoch_probe,
+                PackId::EnZh,
+                &[(k_probe.clone(), "新节目的译文".into())],
+            )
+            .unwrap()
+        );
+        let stale_hist = Arc::new(VecDeque::from([seg(0, 1_000, "Old audio caption.")]));
+        for asr_active in [false, true] {
+            let mut ctrl =
+                Controller::with_worker_factory_for_test(|| make_delayed_worker(10, "旧译"));
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                ctrl.update_episode(
+                    &config,
+                    1,
+                    &ep_old_probe,
+                    true,
+                    &stale_hist,
+                    Some("local-asr"),
+                    Some("en"),
+                    None,
+                    asr_active,
+                );
+                if matches!(ctrl.snapshot.status, TranslationStatus::Failed(_)) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(
+                matches!(ctrl.snapshot.status, TranslationStatus::Failed(_)),
+                "storeless stale media (asr_active={asr_active}) must fail, got {:?}",
+                ctrl.snapshot.status
+            );
+            let preserved = cache::load_entries(
+                &config,
+                "episode",
+                &ep_new_probe.id,
+                &fp_new_probe,
+                Some(&sv_new_probe),
+                PackId::EnZh,
+            )
+            .unwrap();
+            assert_eq!(
+                preserved.get(&k_probe).map(String::as_str),
+                Some("新节目的译文")
+            );
+        }
+
+        // Part B: Real Store same-GUID enclosure URL refresh (old.mp3 -> new.mp3).
+        let store_dir = tempfile::tempdir().unwrap();
+        let mut sconfig = crate::test_support::config(store_dir.path());
+        sconfig.settings.subtitles.translation.mode = SubtitleTranslationMode::Bilingual;
+        seed_sparse_pack(&sconfig, PackId::EnZh);
+
+        let store = crate::store::Store::open(&sconfig.data_dir.join("radio.db")).unwrap();
+        let feed_url = "https://example.test/feed.xml";
+        let make_preview = |enclosure_url: &str, bytes: u64| crate::podcast::Preview {
+            feed: crate::podcast::Feed {
+                url: feed_url.into(),
+                title: "Show".into(),
+                ..Default::default()
+            },
+            episodes: vec![crate::podcast::Episode {
+                guid: Some("guid-1".into()),
+                title: "Ep 1".into(),
+                url: enclosure_url.into(),
+                bytes: Some(bytes),
+                ..Default::default()
+            }],
+        };
+        let feed = store
+            .podcast_subscribe(
+                &make_preview("https://example.test/old.mp3", 1000),
+                feed_url,
+            )
+            .unwrap();
+        let old_ep = store.podcast_episodes(&feed.id).unwrap().remove(0);
+
+        // Old media had a complete local-asr transcript cached on disk.
+        seed_local_asr_cache(
+            &sconfig,
+            &old_ep,
+            "en",
+            &[seg(0, 2_000, "Old enclosure audio text.")],
+        );
+
+        // Refresh feed with same GUID but updated enclosure URL.
+        store
+            .podcast_refresh_merge(
+                &feed,
+                Some(make_preview("https://example.test/new.mp3", 2000)),
+            )
+            .unwrap();
+        let new_ep = store.podcast_episode(&old_ep.id).unwrap();
+        assert_eq!(new_ep.id, old_ep.id);
+        assert_ne!(new_ep.media(), old_ep.media());
+
+        // B1: Old-media complete cache still on disk; new media is NOT yet flushed to disk.
+        // - Unflushed exception MUST require asr_active=true:
+        let fp_new = cache::episode_media_fingerprint(&new_ep);
+        let sv_new_en = cache::source_version_tag("local-asr", Some("en"), "local-asr");
+        assert!(
+            crate::podcast::transcript::prepare_episode_translation_epoch(
+                &sconfig,
+                &new_ep,
+                "local-asr",
+                &sv_new_en,
+                &fp_new,
+                false,
+            )
+            .is_err(),
+            "local-asr without disk file must be rejected when asr_active=false"
+        );
+        // - Legitimate active progressive ASR for new_ep MUST succeed even with old_ep's cache on disk:
+        let new_hist = Arc::new(VecDeque::from([seg(1_000, 3_000, "Fresh new media cue.")]));
+        let k_new = cue_key(1_000, 3_000, "Fresh new media cue.");
+        let mut new_ctrl =
+            Controller::with_worker_factory_for_test(|| make_delayed_worker(10, "新译"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            new_ctrl.update_episode(
+                &sconfig,
+                1,
+                &new_ep,
+                true,
+                &new_hist,
+                Some("local-asr"),
+                Some("en"),
+                None,
+                true,
+            );
+            if new_ctrl.snapshot.translated_count == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(new_ctrl.snapshot.translated_count, 1);
+        assert_eq!(
+            new_ctrl.snapshot.entries.get(&k_new).map(|(_, t)| t),
+            Some("新译:Fresh new media cue.".into())
+        );
+
+        // B2: Old TUI holding old_ep (even with asr_active=true) MUST be rejected by store fresh.media()
+        // check and leave new_ep's SQLite translations untouched.
+        let mut old_ctrl =
+            Controller::with_worker_factory_for_test(|| make_delayed_worker(10, "旧译"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            old_ctrl.update_episode(
+                &sconfig,
+                2,
+                &old_ep,
+                true,
+                &stale_hist,
+                Some("local-asr"),
+                Some("en"),
+                None,
+                true,
+            );
+            if matches!(old_ctrl.snapshot.status, TranslationStatus::Failed(_)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(matches!(
+            old_ctrl.snapshot.status,
+            TranslationStatus::Failed(_)
+        ));
+        let kept = cache::load_entries(
+            &sconfig,
+            "episode",
+            &new_ep.id,
+            &fp_new,
+            Some(&sv_new_en),
+            PackId::EnZh,
+        )
+        .unwrap();
+        assert_eq!(
+            kept.get(&k_new).map(String::as_str),
+            Some("新译:Fresh new media cue.")
+        );
+
+        // B3: Old-media complete cache on disk MUST NOT skip checking new_ep's existing .partial.json!
+        sconfig.settings.subtitles.language = "en".into();
+        crate::podcast::progressive::test_hooks::write_and_append_checkpoint(
+            &sconfig,
+            &new_ep,
+            &[(0, None, vec![seg(1_000, 3_000, "Fresh new media cue.")])],
+        )
+        .unwrap();
+        let sv_wrong_lang = cache::source_version_tag("local-asr", Some("zh"), "local-asr");
+        assert!(
+            crate::podcast::transcript::prepare_episode_translation_epoch(
+                &sconfig,
+                &new_ep,
+                "local-asr",
+                &sv_wrong_lang,
+                &fp_new,
+                true,
+            )
+            .is_err(),
+            "old-media complete cache must not bypass current media partial source_version check"
+        );
+        assert!(
+            crate::podcast::transcript::prepare_episode_translation_epoch(
+                &sconfig,
+                &new_ep,
+                "local-asr",
+                &sv_new_en,
+                &fp_new,
+                false,
+            )
+            .is_ok(),
+            "matching current media partial must succeed even with old-media complete cache on disk"
         );
     }
 }
