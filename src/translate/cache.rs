@@ -18,6 +18,7 @@ use std::{
     collections::HashMap,
     fs,
     path::PathBuf,
+    sync::atomic::AtomicBool,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -85,7 +86,34 @@ fn open_readonly(config: &Config) -> Result<Option<Connection>> {
     Ok(Some(conn))
 }
 
-fn open_readwrite(config: &Config) -> Result<Connection> {
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_POLL: Duration = Duration::from_millis(25);
+
+/// Retry a whole write attempt so callers can release their locks between
+/// attempts. Never retry the inference itself.
+pub(crate) fn retry_write<T>(
+    stop: &AtomicBool,
+    mut attempt: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let started = std::time::Instant::now();
+    loop {
+        crate::error::check_cancelled(stop)?;
+        match attempt() {
+            Err(err) if crate::store::Store::is_busy(&err) => {
+                crate::error::check_cancelled(stop)?;
+                if started.elapsed() >= WRITE_TIMEOUT {
+                    anyhow::bail!(crate::error::DomainError::new(
+                        crate::error::ErrorCode::TranslateBusy
+                    ));
+                }
+                std::thread::sleep(WRITE_POLL);
+            }
+            result => return result,
+        }
+    }
+}
+
+fn open_readwrite(config: &Config, timeout: Duration) -> Result<Connection> {
     let path = db_path(config);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -96,7 +124,7 @@ fn open_readwrite(config: &Config) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.busy_timeout(timeout)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.execute_batch(
@@ -293,10 +321,33 @@ pub fn prepare_item(
     media_fingerprint: &str,
     source_version: &str,
 ) -> Result<i64> {
-    let mut conn = open_readwrite(config)?;
+    let stop = AtomicBool::new(false);
+    retry_write(&stop, || {
+        try_prepare_item(
+            config,
+            item_kind,
+            item_id,
+            media_fingerprint,
+            source_version,
+            &stop,
+        )
+    })
+}
+
+pub(crate) fn try_prepare_item(
+    config: &Config,
+    item_kind: &str,
+    item_id: &str,
+    media_fingerprint: &str,
+    source_version: &str,
+    stop: &AtomicBool,
+) -> Result<i64> {
+    crate::error::check_cancelled(stop)?;
+    let mut conn = open_readwrite(config, WRITE_POLL)?;
     let hash = item_hash(item_id);
     let now = now_secs();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::error::check_cancelled(stop)?;
     let existing: Option<(String, String, i64)> = tx
         .query_row(
             "SELECT media_fingerprint, source_version, epoch FROM translation_items WHERE item_kind = ?1 AND item_hash = ?2",
@@ -328,6 +379,7 @@ pub fn prepare_item(
             1
         }
     };
+    crate::error::check_cancelled(stop)?;
     tx.commit()?;
     Ok(epoch)
 }
@@ -346,57 +398,85 @@ pub fn upsert_entries(
     pack_id: PackId,
     entries: &[(String, String)],
 ) -> Result<bool> {
+    upsert_entries_cancellable(
+        config,
+        item_kind,
+        item_id,
+        media_fingerprint,
+        source_version,
+        expected_epoch,
+        pack_id,
+        entries,
+        &AtomicBool::new(false),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upsert_entries_cancellable(
+    config: &Config,
+    item_kind: &str,
+    item_id: &str,
+    media_fingerprint: &str,
+    source_version: &str,
+    expected_epoch: i64,
+    pack_id: PackId,
+    entries: &[(String, String)],
+    stop: &AtomicBool,
+) -> Result<bool> {
     if entries.is_empty() {
         return Ok(true);
     }
-    let mut conn = open_readwrite(config)?;
-    let hash = item_hash(item_id);
-    let model_version = models::lookup_spec(pack_id).version;
-    let now = now_secs();
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let current: Option<(String, String, i64)> = tx
+    retry_write(stop, || {
+        let mut conn = open_readwrite(config, WRITE_POLL)?;
+        let hash = item_hash(item_id);
+        let model_version = models::lookup_spec(pack_id).version;
+        let now = now_secs();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<(String, String, i64)> = tx
         .query_row(
             "SELECT media_fingerprint, source_version, epoch FROM translation_items WHERE item_kind = ?1 AND item_hash = ?2",
             params![item_kind, hash],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((fp, sv, ep)) = current else {
-        return Ok(false);
-    };
-    if fp != media_fingerprint || sv != source_version || ep != expected_epoch {
-        return Ok(false);
-    }
-    {
-        let mut stmt = tx.prepare(
+        let Some((fp, sv, ep)) = current else {
+            return Ok(false);
+        };
+        if fp != media_fingerprint || sv != source_version || ep != expected_epoch {
+            return Ok(false);
+        }
+        {
+            let mut stmt = tx.prepare(
             "INSERT INTO translation_entries
              (item_kind, item_hash, media_fingerprint, pack_id, model_version, vocab_mode, cue_key, translated_text, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(item_kind, item_hash, media_fingerprint, pack_id, model_version, vocab_mode, cue_key)
              DO UPDATE SET translated_text = excluded.translated_text, updated_at = excluded.updated_at",
         )?;
-        for (cue_key, translated) in entries {
-            if cue_key.is_empty() {
-                continue;
+            for (cue_key, translated) in entries {
+                if cue_key.is_empty() {
+                    continue;
+                }
+                let Some(cleaned) = super::clean_translation_text(translated) else {
+                    continue;
+                };
+                stmt.execute(params![
+                    item_kind,
+                    hash,
+                    media_fingerprint,
+                    pack_id.as_str(),
+                    model_version,
+                    VOCAB_MODE_FULL,
+                    cue_key,
+                    cleaned,
+                    now
+                ])?;
             }
-            let Some(cleaned) = super::clean_translation_text(translated) else {
-                continue;
-            };
-            stmt.execute(params![
-                item_kind,
-                hash,
-                media_fingerprint,
-                pack_id.as_str(),
-                model_version,
-                VOCAB_MODE_FULL,
-                cue_key,
-                cleaned,
-                now
-            ])?;
         }
-    }
-    tx.commit()?;
-    Ok(true)
+        crate::error::check_cancelled(stop)?;
+        tx.commit()?;
+        Ok(true)
+    })
 }
 
 /// Invalidates all cached translations for `(item_kind, item_id)` and advances
@@ -406,7 +486,7 @@ pub fn invalidate_item(config: &Config, item_kind: &str, item_id: &str) -> Resul
     if !db_path(config).exists() {
         return Ok(());
     }
-    let mut conn = open_readwrite(config)?;
+    let mut conn = open_readwrite(config, WRITE_TIMEOUT)?;
     let hash = item_hash(item_id);
     let now = now_secs();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

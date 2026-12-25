@@ -721,119 +721,46 @@ fn prepare_job_off_thread(
     }))
 }
 
-enum PrepareWait {
-    Retry,
-    Terminal,
-    Preempted,
+struct BatchLease {
+    paths: ModelPaths,
+    epoch: i64,
+    _resources: models::ResourceLock,
+    _inference: models::InferenceLock,
 }
 
-fn ensure_job_ready_for_inference(
-    state: &Mutex<SharedState>,
-    cond: &Condvar,
-    job: &mut ActiveJob,
-) -> std::result::Result<(ModelPaths, i64), PrepareWait> {
-    if !is_current_gen(state, job.job_gen, &job.cancel) {
-        return Err(PrepareWait::Preempted);
-    }
-    if job.paths.is_none() {
-        match models::resolve_model_paths(&job.config, job.pack) {
-            Ok((paths, _lock)) => {
-                job.paths = Some(paths);
-            }
-            Err(err) => {
-                if !is_current_gen(state, job.job_gen, &job.cancel) {
-                    return Err(PrepareWait::Preempted);
-                }
-                match err.downcast_ref::<DomainError>().map(|e| e.code) {
-                    Some(ErrorCode::TranslateBusy) => {
-                        publish_if_current(state, job.job_gen, &job.cancel, |out| {
-                            out.pack = Some(job.pack);
-                            out.status = TranslationStatus::Busy;
-                        });
-                        if !wait_or_preempt(
-                            state,
-                            cond,
-                            job.job_gen,
-                            &job.cancel,
-                            Duration::from_millis(300),
-                        ) {
-                            return Err(PrepareWait::Preempted);
-                        }
-                        return Err(PrepareWait::Retry);
-                    }
-                    Some(ErrorCode::TranslateModel | ErrorCode::TranslateIntegrity) => {
-                        publish_if_current(state, job.job_gen, &job.cancel, |out| {
-                            out.pack = Some(job.pack);
-                            out.status = TranslationStatus::ModelMissing(job.pack);
-                        });
-                        job.terminal = true;
-                        return Err(PrepareWait::Terminal);
-                    }
-                    _ => {
-                        publish_if_current(state, job.job_gen, &job.cancel, |out| {
-                            out.pack = Some(job.pack);
-                            out.status =
-                                TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}")));
-                        });
-                        job.terminal = true;
-                        return Err(PrepareWait::Terminal);
-                    }
-                }
-            }
+fn start_batch(job: &mut ActiveJob) -> Result<BatchLease> {
+    crate::error::check_cancelled(&job.cancel)?;
+    let (paths, resources) = match &job.paths {
+        Some(paths) => (paths.clone(), models::lock_resources(&job.config, false)?),
+        None => {
+            let (paths, lock) = models::resolve_model_paths(&job.config, job.pack)?;
+            job.paths = Some(paths.clone());
+            (paths, lock)
         }
-    }
-
-    if job.db_epoch.is_none() {
-        match crate::podcast::transcript::prepare_episode_translation_epoch_nonblocking(
-            &job.config,
-            &job.episode,
-            &job.source,
-            &job.source_version,
-            &job.media_fp,
-            job.asr_active,
-            &job.cancel,
-        ) {
-            Ok(ep) => job.db_epoch = Some(ep),
-            Err(err) => {
-                if !is_current_gen(state, job.job_gen, &job.cancel)
-                    || err
-                        .downcast_ref::<DomainError>()
-                        .is_some_and(|e| e.code == ErrorCode::Cancelled)
-                {
-                    return Err(PrepareWait::Preempted);
-                }
-                let is_busy = is_sqlite_busy(&err)
-                    || err
-                        .downcast_ref::<DomainError>()
-                        .is_some_and(|e| e.code == ErrorCode::SubtitleBusy);
-                if is_busy {
-                    publish_if_current(state, job.job_gen, &job.cancel, |out| {
-                        out.pack = Some(job.pack);
-                        out.status = TranslationStatus::Busy;
-                    });
-                    if !wait_or_preempt(
-                        state,
-                        cond,
-                        job.job_gen,
-                        &job.cancel,
-                        Duration::from_millis(200),
-                    ) {
-                        return Err(PrepareWait::Preempted);
-                    }
-                    return Err(PrepareWait::Retry);
-                }
-                publish_if_current(state, job.job_gen, &job.cancel, |out| {
-                    out.pack = Some(job.pack);
-                    out.status =
-                        TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}")));
-                });
-                job.terminal = true;
-                return Err(PrepareWait::Terminal);
-            }
+    };
+    let (inference, epoch) = match job.db_epoch {
+        Some(epoch) => (models::acquire_inference(&job.config)?, epoch),
+        None => {
+            let (lock, epoch) = crate::podcast::transcript::try_start_episode_translation(
+                &job.config,
+                None,
+                &job.episode,
+                &job.source,
+                &job.source_version,
+                &job.media_fp,
+                job.asr_active,
+                &job.cancel,
+            )?;
+            job.db_epoch = Some(epoch);
+            (lock, epoch)
         }
-    }
-
-    Ok((job.paths.clone().unwrap(), job.db_epoch.unwrap()))
+    };
+    Ok(BatchLease {
+        paths,
+        epoch,
+        _resources: resources,
+        _inference: inference,
+    })
 }
 
 fn run_worker_loop(
@@ -1087,93 +1014,52 @@ fn run_worker_loop(
             continue;
         }
 
-        let (paths, db_epoch) = match ensure_job_ready_for_inference(&state, &cond, job) {
-            Ok(ready) => ready,
-            Err(PrepareWait::Retry) => continue,
-            Err(PrepareWait::Terminal) => continue,
-            Err(PrepareWait::Preempted) => {
-                active_job = None;
+        let lease = match start_batch(job) {
+            Ok(lease) => lease,
+            Err(err) => {
+                if !is_current_gen(&state, job.job_gen, &job.cancel) {
+                    active_job = None;
+                    continue;
+                }
+                let code = err.downcast_ref::<DomainError>().map(|e| e.code);
+                let status = match code {
+                    Some(ErrorCode::TranslateBusy | ErrorCode::SubtitleBusy) => {
+                        TranslationStatus::Busy
+                    }
+                    _ if is_sqlite_busy(&err) => TranslationStatus::Busy,
+                    Some(ErrorCode::TranslateModel | ErrorCode::TranslateIntegrity) => {
+                        TranslationStatus::ModelMissing(job.pack)
+                    }
+                    _ => TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}"))),
+                };
+                let busy = status == TranslationStatus::Busy;
+                publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                    out.pack = Some(job.pack);
+                    out.status = status;
+                });
+                if !busy {
+                    job.terminal = true;
+                } else if !wait_or_preempt(
+                    &state,
+                    &cond,
+                    job.job_gen,
+                    &job.cancel,
+                    Duration::from_millis(200),
+                ) {
+                    active_job = None;
+                }
                 continue;
             }
         };
-
         publish_if_current(&state, job.job_gen, &job.cancel, |out| {
             out.pack = Some(job.pack);
             out.translated_count = job.translated_keys.len();
             out.total_count = job.translatable_total;
             out.status = TranslationStatus::Translating;
         });
-
-        let inf_lock = match models::acquire_inference(&job.config) {
-            Ok(lock) => lock,
-            Err(err)
-                if err
-                    .downcast_ref::<DomainError>()
-                    .is_some_and(|e| e.code == ErrorCode::TranslateBusy) =>
-            {
-                publish_if_current(&state, job.job_gen, &job.cancel, |out| {
-                    out.pack = Some(job.pack);
-                    out.status = TranslationStatus::Busy;
-                });
-                if !wait_or_preempt(
-                    &state,
-                    &cond,
-                    job.job_gen,
-                    &job.cancel,
-                    Duration::from_millis(400),
-                ) {
-                    active_job = None;
-                }
-                continue;
-            }
-            Err(err) => {
-                publish_if_current(&state, job.job_gen, &job.cancel, |out| {
-                    out.pack = Some(job.pack);
-                    out.status =
-                        TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}")));
-                });
-                job.terminal = true;
-                continue;
-            }
-        };
-        let _res_lock = match models::lock_resources(&job.config, false) {
-            Ok(lock) => lock,
-            Err(err)
-                if err
-                    .downcast_ref::<DomainError>()
-                    .is_some_and(|e| e.code == ErrorCode::TranslateBusy) =>
-            {
-                drop(inf_lock);
-                publish_if_current(&state, job.job_gen, &job.cancel, |out| {
-                    out.pack = Some(job.pack);
-                    out.status = TranslationStatus::Busy;
-                });
-                if !wait_or_preempt(
-                    &state,
-                    &cond,
-                    job.job_gen,
-                    &job.cancel,
-                    Duration::from_millis(400),
-                ) {
-                    active_job = None;
-                }
-                continue;
-            }
-            Err(err) => {
-                drop(inf_lock);
-                publish_if_current(&state, job.job_gen, &job.cancel, |out| {
-                    out.pack = Some(job.pack);
-                    out.status =
-                        TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}")));
-                });
-                job.terminal = true;
-                continue;
-            }
-        };
-
-        let result = client.translate_batch(job.pack, &paths, &batch, &job.cancel);
-        drop(_res_lock);
-        drop(inf_lock);
+        let db_epoch = lease.epoch;
+        let result = client.translate_batch(job.pack, &lease.paths, &batch, &job.cancel);
+        drop(lease);
 
         if !is_current_gen(&state, job.job_gen, &job.cancel) {
             active_job = None;
@@ -1194,7 +1080,7 @@ fn run_worker_loop(
                     }
                 }
                 if !pairs.is_empty() {
-                    match cache::upsert_entries(
+                    match cache::upsert_entries_cancellable(
                         &job.config,
                         "episode",
                         &job.episode.id,
@@ -1203,6 +1089,7 @@ fn run_worker_loop(
                         db_epoch,
                         job.pack,
                         &pairs,
+                        &job.cancel,
                     ) {
                         Ok(true) => {}
                         Ok(false) => {
@@ -1215,7 +1102,12 @@ fn run_worker_loop(
                             job.terminal = true;
                             continue;
                         }
-                        Err(err) if is_sqlite_busy(&err) => {
+                        Err(err)
+                            if is_sqlite_busy(&err)
+                                || err
+                                    .downcast_ref::<DomainError>()
+                                    .is_some_and(|e| e.code == ErrorCode::TranslateBusy) =>
+                        {
                             publish_if_current(&state, job.job_gen, &job.cancel, |out| {
                                 out.pack = Some(job.pack);
                                 out.status = TranslationStatus::Busy;
@@ -1696,7 +1588,7 @@ pub fn translate_page_cues(
         }
         if !pairs.is_empty() {
             verify_before_commit()?;
-            let written = cache::upsert_entries(
+            let written = cache::upsert_entries_cancellable(
                 config,
                 item_kind,
                 item_id,
@@ -1705,6 +1597,7 @@ pub fn translate_page_cues(
                 db_epoch,
                 pack,
                 &pairs,
+                stop,
             )?;
             if !written {
                 anyhow::bail!(
@@ -3011,8 +2904,25 @@ for line in sys.stdin:
                 .unwrap();
         assert_eq!(kept.get(&sentinel_key).map(String::as_str), Some("保留"));
 
-        // Direct nonblocking call with cancel=true must also never mutate epoch even after unlock.
+        // A busy inference lock must not let the next job purge the previous source.
         let _ = excl.unlock();
+        let inference = models::acquire_inference(&config).unwrap();
+        let mut busy = Controller::with_worker_factory_for_test(|| make_delayed_worker(10, "译"));
+        assert!(poll_until(
+            &mut busy,
+            &config,
+            3,
+            &ep,
+            &hist,
+            Some("local-asr"),
+            Some("en"),
+            Duration::from_secs(3),
+            |s| s.status == TranslationStatus::Busy
+        ));
+        drop(busy);
+        drop(inference);
+
+        // Direct nonblocking call with cancel=true must also never mutate epoch even after unlock.
         let cancelled = AtomicBool::new(true);
         let new_sv = cache::source_version_tag("local-asr", Some("en"), "local-asr");
         let err = crate::podcast::transcript::prepare_episode_translation_epoch_nonblocking(

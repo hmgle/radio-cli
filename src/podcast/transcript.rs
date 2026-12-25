@@ -510,20 +510,19 @@ fn try_acquire_shared_lock(lock_file: &fs::File) -> Result<bool> {
     }
 }
 
-/// Non-blocking episode transcript verification and SQLite epoch preparation
-/// for TUI background workers. Returns `ErrorCode::SubtitleBusy` when another
-/// writer holds the episode transcript lock so the caller can report `Busy`
-/// and remain immediately preemptable, and checks `cancel` before any SQLite
-/// mutation so cancellation never advances `epoch`.
-pub(crate) fn prepare_episode_translation_epoch_nonblocking(
+/// Verify under the shared transcript lock and acquire inference before
+/// changing the epoch. All guards drop on contention before either caller waits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_start_episode_translation(
     config: &Config,
+    store: Option<&Store>,
     episode: &Episode,
     expected_source: &str,
     expected_source_version: &str,
     media_fp: &str,
     allow_unflushed_asr: bool,
     cancel: &AtomicBool,
-) -> Result<i64> {
+) -> Result<(crate::translate::models::InferenceLock, i64)> {
     crate::error::check_cancelled(cancel)?;
     let p = path(config, episode);
     if let Some(parent) = p.parent() {
@@ -536,124 +535,47 @@ pub(crate) fn prepare_episode_translation_epoch_nonblocking(
         .write(true)
         .open(p.with_extension("lock"))?;
     if !try_acquire_shared_lock(&lock_file)? {
-        anyhow::bail!(crate::error::DomainError::new(
-            crate::error::ErrorCode::SubtitleBusy
-        ));
+        anyhow::bail!(DomainError::new(ErrorCode::SubtitleBusy));
     }
-    let res = (|| {
-        crate::error::check_cancelled(cancel)?;
-        let db = config.data_dir.join("radio.db");
-        let store = db
-            .try_exists()?
-            .then(|| Store::open_reader(&db))
-            .transpose()?;
-        verify_episode_transcript_source_locked(
-            config,
-            store.as_ref(),
-            episode,
-            expected_source,
-            expected_source_version,
-            allow_unflushed_asr,
-        )?;
-        crate::error::check_cancelled(cancel)?;
-        crate::translate::cache::prepare_item(
-            config,
-            "episode",
-            &episode.id,
-            media_fp,
-            expected_source_version,
-        )
-    })();
-    let _ = fs2::FileExt::unlock(&lock_file);
-    res
+    let db = config.data_dir.join("radio.db");
+    let reader = (store.is_none() && db.try_exists()?)
+        .then(|| Store::open_reader(&db))
+        .transpose()?;
+    verify_episode_transcript_source_locked(
+        config,
+        store.or(reader.as_ref()),
+        episode,
+        expected_source,
+        expected_source_version,
+        allow_unflushed_asr,
+    )?;
+    crate::error::check_cancelled(cancel)?;
+    let inference = crate::translate::models::acquire_inference(config)?;
+    let epoch = crate::translate::cache::try_prepare_item(
+        config,
+        "episode",
+        &episode.id,
+        media_fp,
+        expected_source_version,
+        cancel,
+    )?;
+    Ok((inference, epoch))
 }
 
-/// Acquires the global translation inference lock and registers the episode's
-/// SQLite write epoch without ever holding `translation-inference.lock` while
-/// waiting on the per-episode `<hash>.lock`, and without mutating SQLite on
-/// `Cancelled` or `TranslateBusy`.
-pub(crate) fn acquire_episode_translation_with_inference(
+#[cfg(test)]
+pub(crate) fn prepare_episode_translation_epoch_nonblocking(
     config: &Config,
-    store: &Store,
     episode: &Episode,
-    expected_source: &str,
-    expected_source_version: &str,
+    source: &str,
+    version: &str,
     media_fp: &str,
-    stop: &AtomicBool,
-) -> Result<(crate::translate::models::InferenceLock, i64)> {
-    let p = path(config, episode);
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(p.with_extension("lock"))?;
-    loop {
-        // Phase 1: Wait cancellably for the per-episode shared lock WITHOUT
-        // holding the global inference lock and WITHOUT mutating SQLite.
-        loop {
-            crate::error::check_cancelled(stop)?;
-            if try_acquire_shared_lock(&lock_file)? {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        let precheck = (|| {
-            crate::error::check_cancelled(stop)?;
-            verify_episode_transcript_source_locked(
-                config,
-                Some(store),
-                episode,
-                expected_source,
-                expected_source_version,
-                false,
-            )
-        })();
-        let _ = fs2::FileExt::unlock(&lock_file);
-        precheck?;
-
-        // Phase 2: Acquire global inference lock; if busy, return immediately
-        // with zero SQLite side effects.
-        crate::error::check_cancelled(stop)?;
-        let inf_lock = crate::translate::models::acquire_inference(config)?;
-
-        // Phase 3: Non-blocking re-acquire of episode shared lock. If a writer
-        // raced in, release `inf_lock` immediately and return to Phase 1.
-        if !try_acquire_shared_lock(&lock_file)? {
-            drop(inf_lock);
-            continue;
-        }
-        let commit = (|| {
-            crate::error::check_cancelled(stop)?;
-            verify_episode_transcript_source_locked(
-                config,
-                Some(store),
-                episode,
-                expected_source,
-                expected_source_version,
-                false,
-            )?;
-            crate::error::check_cancelled(stop)?;
-            crate::translate::cache::prepare_item(
-                config,
-                "episode",
-                &episode.id,
-                media_fp,
-                expected_source_version,
-            )
-        })();
-        let _ = fs2::FileExt::unlock(&lock_file);
-        match commit {
-            Ok(epoch) => return Ok((inf_lock, epoch)),
-            Err(err) => {
-                drop(inf_lock);
-                return Err(err);
-            }
-        }
-    }
+    active: bool,
+    cancel: &AtomicBool,
+) -> Result<i64> {
+    try_start_episode_translation(
+        config, None, episode, source, version, media_fp, active, cancel,
+    )
+    .map(|(_, epoch)| epoch)
 }
 
 pub(crate) fn query_or_transcribe(
@@ -712,15 +634,29 @@ pub(crate) fn query_or_transcribe(
             query,
             stop,
             || {
-                acquire_episode_translation_with_inference(
-                    config,
-                    store,
-                    &episode,
-                    loaded_source,
-                    &expected_sv,
-                    &media_fp,
-                    stop,
-                )
+                crate::translate::cache::retry_write(stop, || {
+                    loop {
+                        match try_start_episode_translation(
+                            config,
+                            Some(store),
+                            &episode,
+                            loaded_source,
+                            &expected_sv,
+                            &media_fp,
+                            false,
+                            stop,
+                        ) {
+                            Err(err)
+                                if err
+                                    .downcast_ref::<DomainError>()
+                                    .is_some_and(|e| e.code == ErrorCode::SubtitleBusy) =>
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                            }
+                            result => break result,
+                        }
+                    }
+                })
             },
             || {
                 let fresh = current_episode(store, &episode)?;

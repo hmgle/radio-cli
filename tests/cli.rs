@@ -3931,74 +3931,93 @@ fn podcast_translate_episode_lock_sigint_and_busy_are_cancellable_and_side_effec
         .unwrap();
     excl.lock_exclusive().unwrap();
 
-    let mut child = radio(dir.path())
-        .env("RADIO_TRANSLATE_WORKER", &worker)
-        .args([
-            "--json-v2",
-            "podcast",
-            "transcript",
-            &ep_id,
-            "--translation",
-            "bilingual",
-            "--translate",
-            "--translation-direction",
-            "en-zh",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let cancel_while_locked = |episode_locked: bool| {
+        let mut child = radio(dir.path())
+            .env("RADIO_TRANSLATE_WORKER", &worker)
+            .args([
+                "--json-v2",
+                "podcast",
+                "transcript",
+                &ep_id,
+                "--translation",
+                "bilingual",
+                "--translate",
+                "--translation-direction",
+                "en-zh",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
 
-    // Give CLI time to reach the episode lock wait loop.
-    thread::sleep(Duration::from_millis(200));
-    assert!(
-        child.try_wait().unwrap().is_none(),
-        "CLI should be waiting on episode lock"
-    );
-
-    // Global inference lock MUST remain free while CLI waits on the per-episode lock!
-    let probe_inf = radio_cli::translate::models::acquire_inference(&cfg)
-        .expect("CLI must not hold translation-inference.lock while waiting on episode lock");
-    drop(probe_inf);
-
-    // Send SIGINT and assert prompt exit (< 800ms) while episode lock is STILL held.
-    let pid = child.id().to_string();
-    let kill_status = Command::new("kill").args(["-INT", &pid]).status().unwrap();
-    assert!(kill_status.success());
-
-    let t_sig = Instant::now();
-    let out = loop {
-        if let Some(_status) = child.try_wait().unwrap() {
-            break child.wait_with_output().unwrap();
-        }
+        // Give the CLI time to reach the contended lock.
+        thread::sleep(Duration::from_millis(200));
         assert!(
-            t_sig.elapsed() < Duration::from_millis(800),
-            "CLI did not exit promptly after SIGINT while episode lock held"
+            child.try_wait().unwrap().is_none(),
+            "CLI should be waiting on the contended lock"
         );
-        thread::sleep(Duration::from_millis(15));
-    };
-    assert!(!out.status.success());
-    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(j["error"]["code"], "cancelled");
 
-    // SQLite sentinel row & epoch must be untouched after SIGINT.
-    let kept_after_sig = radio_cli::translate::cache::load_entries(
-        &cfg,
-        "episode",
-        &ep_id,
-        &fp,
-        Some(&sentinel_sv),
-        radio_cli::translate::PackId::EnZh,
-    )
-    .unwrap();
-    assert_eq!(
-        kept_after_sig.get(&sentinel_key).map(String::as_str),
-        Some("哨兵")
-    );
+        if episode_locked {
+            let probe_inf = radio_cli::translate::models::acquire_inference(&cfg).expect(
+                "CLI must not hold translation-inference.lock while waiting on episode lock",
+            );
+            drop(probe_inf);
+        }
+
+        // SIGINT must interrupt either wait before the lock is released.
+        let pid = child.id().to_string();
+        let kill_status = Command::new("kill").args(["-INT", &pid]).status().unwrap();
+        assert!(kill_status.success());
+
+        let t_sig = Instant::now();
+        let out = loop {
+            if let Some(_status) = child.try_wait().unwrap() {
+                break child.wait_with_output().unwrap();
+            }
+            assert!(
+                t_sig.elapsed() < Duration::from_millis(800),
+                "CLI did not exit promptly after SIGINT while lock held"
+            );
+            thread::sleep(Duration::from_millis(15));
+        };
+        assert!(!out.status.success());
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["error"]["code"], "cancelled");
+
+        // SQLite sentinel row & epoch must be untouched after SIGINT.
+        let kept_after_sig = radio_cli::translate::cache::load_entries(
+            &cfg,
+            "episode",
+            &ep_id,
+            &fp,
+            Some(&sentinel_sv),
+            radio_cli::translate::PackId::EnZh,
+        )
+        .unwrap();
+        assert_eq!(
+            kept_after_sig.get(&sentinel_key).map(String::as_str),
+            Some("哨兵")
+        );
+    };
+    cancel_while_locked(true);
+    excl.unlock().unwrap();
+
+    // A blocked BEGIN IMMEDIATE must not resume with stale writes after Ctrl-C.
+    let writer = rusqlite::Connection::open(radio_cli::translate::cache::db_path(&cfg)).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    cancel_while_locked(false);
+    writer.execute_batch("ROLLBACK").unwrap();
+    let epoch: i64 = writer
+        .query_row(
+            "SELECT epoch FROM translation_items WHERE item_hash=?1",
+            [radio_cli::translate::cache::item_hash(&ep_id)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(epoch, sentinel_epoch);
 
     // Part B: Release episode lock, hold global inference lock -> CLI returns translate_busy
     // with ZERO SQLite side effects (sentinel row & epoch still untouched!).
-    let _ = excl.unlock();
     let held_inf = radio_cli::translate::models::acquire_inference(&cfg).unwrap();
     let busy = radio(dir.path())
         .env("RADIO_TRANSLATE_WORKER", &worker)

@@ -674,19 +674,19 @@ pub(crate) fn query_recording_transcript(
             query,
             stop,
             || {
-                crate::error::check_cancelled(stop)?;
-                validate_recording()?;
-                let inf_lock = crate::translate::models::acquire_inference(config)?;
-                crate::error::check_cancelled(stop)?;
-                validate_recording()?;
-                let epoch = crate::translate::cache::prepare_item(
-                    config,
-                    "recording",
-                    &record.id,
-                    &media_fp,
-                    &sv,
-                )?;
-                Ok((inf_lock, epoch))
+                crate::translate::cache::retry_write(stop, || {
+                    validate_recording()?;
+                    let inf_lock = crate::translate::models::acquire_inference(config)?;
+                    let epoch = crate::translate::cache::try_prepare_item(
+                        config,
+                        "recording",
+                        &record.id,
+                        &media_fp,
+                        &sv,
+                        stop,
+                    )?;
+                    Ok((inf_lock, epoch))
+                })
             },
             validate_recording,
         )?;
