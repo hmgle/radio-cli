@@ -481,30 +481,38 @@ class Queues(unittest.TestCase):
         # Utterance at absolute [14.4s, 16.0s): "Welcome to our podcast."
         # Tokens: Welcome [14.4..14.85], to [14.90], our [15.10], podcast. [15.40..15.80]
         tokens = ["We", "l", "com", "e", " to", " our", " podcast", "."]
-        rel_ts = [0.00, 0.15, 0.30, 0.45, 0.50, 0.70, 1.00, 1.40]
+        vad_rel_ts = [0.00, 0.15, 0.30, 0.45, 0.50, 0.70, 1.00, 1.40]
+        canon_rel_ts = [t + 0.40 for t in vad_rel_ts]
         seen_lengths = []
 
         class TokenRecognizer:
             def create_stream(self):
-                return types.SimpleNamespace(
-                    result=types.SimpleNamespace(
-                        text="Welcome to our podcast.",
-                        tokens=tokens,
-                        timestamps=rel_ts,
-                    ),
-                    accept_waveform=lambda rate, samples: seen_lengths.append(len(samples)),
-                )
+                st = types.SimpleNamespace(samples_len=0, result=None)
+
+                def accept(_rate, samples):
+                    st.samples_len = len(samples)
+                    seen_lengths.append(len(samples))
+
+                st.accept_waveform = accept
+                return st
 
             def decode_stream(self, stream):
-                pass
+                # Canonical [B-1s, B+1s) slice is 2.0s (starts at 14.0s); VAD segment is 1.6s (starts at 14.4s).
+                ts = canon_rel_ts if stream.samples_len == 2 * worker.RATE else vad_rel_ts
+                stream.result = types.SimpleNamespace(
+                    text="Welcome to our podcast.",
+                    tokens=tokens,
+                    timestamps=ts,
+                )
 
         np = types.SimpleNamespace(pad=lambda samples, padding: list(samples))
-        data = struct.pack("<f", 0.2) * worker.WINDOW
+        pcm_16s = struct.pack("<f", 0.2) * (16 * worker.RATE)
+        pcm_17s = struct.pack("<f", 0.2) * (17 * worker.RATE)
 
         # Window 0: [0, 16s), clip=[0, 15000); utterance starts at 14.4s (chunk-local 14.4s).
         ev0 = []
         worker.run_file(
-            io.BytesIO(data), SpanVad(14.4, 1.6), TokenRecognizer(),
+            io.BytesIO(pcm_16s), SpanVad(14.4, 1.6), TokenRecognizer(),
             lambda kind, **fields: ev0.append((kind, fields)), np,
             announce=False, max_segment_secs=8, allow_split=True,
             clip_start_ms=0, clip_end_ms=15000,
@@ -512,14 +520,17 @@ class Queues(unittest.TestCase):
         # Window 1: [14s, 31s), clip=[1000, 16000); utterance starts at 14.4s (chunk-local 0.4s).
         ev1 = []
         worker.run_file(
-            io.BytesIO(data), SpanVad(0.4, 1.6), TokenRecognizer(),
+            io.BytesIO(pcm_17s), SpanVad(0.4, 1.6), TokenRecognizer(),
             lambda kind, **fields: ev1.append((kind, fields)), np,
             announce=False, max_segment_secs=8, allow_split=True,
             clip_start_ms=1000, clip_end_ms=16000,
         )
 
-        # Full 1.6s context PCM must be decoded in both windows (no pre-ASR hard cut).
-        self.assertEqual(seen_lengths, [int(1.6 * worker.RATE), int(1.6 * worker.RATE)])
+        # Full 1.6s context PCM + 2.0s shared canonical boundary slice decoded in both windows.
+        self.assertEqual(
+            seen_lengths,
+            [int(1.6 * worker.RATE), 2 * worker.RATE, int(1.6 * worker.RATE), 2 * worker.RATE],
+        )
         segs0 = [f for k, f in ev0 if k == "segment"]
         segs1 = [f for k, f in ev1 if k == "segment"]
         self.assertEqual([s["text"] for s in segs0], ["Welcome to"])
@@ -551,6 +562,82 @@ class Queues(unittest.TestCase):
         )
         self.assertEqual(fb_own[:3], (14200, 15400, "Intact fallback."))
         self.assertIsNone(fb_other)
+
+    def test_shared_boundary_resolver_handles_bidirectional_jitter_repeats_and_chinese(self):
+        # 1) Bidirectional ±60–150ms jitter on "Welcome to our podcast." across 15000ms:
+        #    Left window has Welcome ending at 15066ms (>15000), right window at 14946ms (<15000)
+        #    (which previously double-dropped Welcome), and reverse jitter (14900ms vs 15090ms).
+        toks = ["We", "l", "com", "e", " to", " our", " podcast", "."]
+        # Canonical [14000, 16000) decides Welcome -> left (<15000), "to our podcast." -> right (>=15000).
+        canon_extracted = worker._extract_word_spans(
+            14000, 16000, "Welcome to our podcast.", toks,
+            [0.45, 0.55, 0.70, 0.92, 1.05, 1.25, 1.55, 1.85],
+        )
+        _, canon_words = canon_extracted
+        canon = ([w for w in canon_words if w[3] < 15000], [w for w in canon_words if w[3] >= 15000])
+
+        for (w0_delta, w1_delta) in [(+146, -110), (-120, +130), (+66, -54)]:
+            base = [0.45, 0.55, 0.70, 0.92, 1.05, 1.25, 1.55, 1.85]
+            ts0 = [max(0.0, t + w0_delta / 1000.0) for t in base]
+            ts1 = [max(0.0, t + w1_delta / 1000.0) for t in base]
+            left = worker.clip_tokens_to_window(
+                14000, 16200, "Welcome to our podcast.", toks, ts0, 0, 15000,
+                boundary_resolver=lambda _b: canon, total_ms=16000,
+            )
+            right = worker.clip_tokens_to_window(
+                14000, 16200, "Welcome to our podcast.", toks, ts1, 15000, 30000,
+                boundary_resolver=lambda _b: canon, total_ms=31000,
+            )
+            joined = " ".join(p[2] for p in (left, right) if p is not None)
+            self.assertEqual(joined, "Welcome to our podcast.", f"deltas=({w0_delta},{w1_delta})")
+            if left is not None:
+                self.assertTrue(0 <= left[0] < left[1] <= 15000)
+            if right is not None:
+                self.assertTrue(15000 <= right[0] < right[1] <= 30000)
+
+        # 2) Legitimate repeated words ("yes yes yes yes") must NEVER be deduplicated away.
+        rep_toks = ["yes", " yes", " yes", " yes"]
+        rep_ts = [0.50, 0.85, 1.15, 1.50]
+        _, rep_canon_words = worker._extract_word_spans(
+            14000, 16000, "yes yes yes yes", rep_toks, rep_ts
+        )
+        rep_canon = (
+            [w for w in rep_canon_words if w[3] < 15000],
+            [w for w in rep_canon_words if w[3] >= 15000],
+        )
+        rep_left = worker.clip_tokens_to_window(
+            14000, 16000, "yes yes yes yes", rep_toks,
+            [t + 0.12 for t in rep_ts], 0, 15000,
+            boundary_resolver=lambda _b: rep_canon, total_ms=16000,
+        )
+        rep_right = worker.clip_tokens_to_window(
+            14000, 16000, "yes yes yes yes", rep_toks,
+            [max(0.0, t - 0.12) for t in rep_ts], 15000, 30000,
+            boundary_resolver=lambda _b: rep_canon, total_ms=31000,
+        )
+        self.assertEqual(f"{rep_left[2]} {rep_right[2]}", "yes yes yes yes")
+
+        # 3) Chinese CJK characters across 15s boundary with ±120ms jitter stay intact without drop/dup.
+        zh_toks = list("欢迎收听我们的播客。")
+        zh_ts = [0.40, 0.55, 0.70, 0.85, 1.02, 1.18, 1.32, 1.48, 1.65, 1.75]
+        _, zh_canon_words = worker._extract_word_spans(
+            14000, 16000, "欢迎收听我们的播客。", zh_toks, zh_ts
+        )
+        zh_canon = (
+            [w for w in zh_canon_words if w[3] < 15000],
+            [w for w in zh_canon_words if w[3] >= 15000],
+        )
+        zh_left = worker.clip_tokens_to_window(
+            14000, 16000, "欢迎收听我们的播客。", zh_toks,
+            [t + 0.12 for t in zh_ts], 0, 15000,
+            boundary_resolver=lambda _b: zh_canon, total_ms=16000,
+        )
+        zh_right = worker.clip_tokens_to_window(
+            14000, 16000, "欢迎收听我们的播客。", zh_toks,
+            [max(0.0, t - 0.12) for t in zh_ts], 15000, 30000,
+            boundary_resolver=lambda _b: zh_canon, total_ms=31000,
+        )
+        self.assertEqual(f"{zh_left[2]}{zh_right[2]}", "欢迎收听我们的播客。")
 
 
 if __name__ == "__main__":

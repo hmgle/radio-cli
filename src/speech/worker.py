@@ -163,32 +163,17 @@ def _timestamps_reliable(full_text, tokens, timestamps, seg_dur_secs):
     return float(timestamps[-1]) - float(timestamps[0]) > 0.05
 
 
-def clip_tokens_to_window(
-    start_ms, end_ms, raw_text, tokens, timestamps, clip_start_ms, clip_end_ms
-):
-    """Attribute a context-decoded utterance to [clip_start_ms, clip_end_ms).
+BOUNDARY_CONTEXT_MS = 1000
 
-    Preserves full acoustic context during ASR and decides ownership after
-    decoding on word-safe token boundaries (using each word's last speech token
-    timestamp, which is resilient to VAD onset jitter across adjacent windows).
-    Falls back to intact-utterance midpoint ownership when timestamps are
-    unavailable or unreliable.
-    """
+
+def _extract_word_spans(start_ms, end_ms, raw_text, tokens, timestamps):
+    """Return (tok_ms, words) where each word is (lo, hi, first_sp_ms, last_sp_ms, norm)."""
     full_text = clean_text(raw_text)
     if not has_speech_content(full_text) or end_ms <= start_ms:
         return None
-    if clip_start_ms is None or clip_end_ms is None or clip_end_ms <= clip_start_ms:
-        return (start_ms, end_ms, full_text, tokens, timestamps)
-    if start_ms >= clip_start_ms and end_ms <= clip_end_ms:
-        return (start_ms, end_ms, full_text, tokens, timestamps)
-
     seg_dur_secs = (end_ms - start_ms) / 1000.0
     if not _timestamps_valid_for_clip(full_text, tokens, timestamps, seg_dur_secs):
-        mid = (start_ms + end_ms) // 2
-        if clip_start_ms <= mid < clip_end_ms:
-            return (start_ms, end_ms, full_text, None, None)
         return None
-
     n = len(tokens)
     tok_ms = []
     for i, ts in enumerate(timestamps):
@@ -204,23 +189,157 @@ def clip_tokens_to_window(
             cuts.append(c)
     cuts.append(n)
 
-    kept_spans = []
+    words = []
     for k in range(len(cuts) - 1):
         lo, hi = cuts[k], cuts[k + 1]
+        first_sp = -1
         last_sp = -1
         for idx in range(lo, hi):
             if has_speech_content(tokens[idx]):
+                if first_sp < 0:
+                    first_sp = idx
                 last_sp = idx
-        anchor_idx = last_sp if last_sp >= 0 else (hi - 1)
-        anchor_ms = tok_ms[anchor_idx]
-        if clip_start_ms <= anchor_ms < clip_end_ms:
-            kept_spans.append((lo, hi, last_sp >= 0))
+        if last_sp < 0:
+            continue
+        text = clean_text("".join(tokens[lo:hi]))
+        norm = "".join(ch.lower() for ch in text if has_speech_content(ch))
+        words.append((lo, hi, tok_ms[first_sp], tok_ms[last_sp], norm))
+    if not words:
+        return None
+    return (tok_ms, words)
 
-    if not any(has_sp for _, _, has_sp in kept_spans):
+
+def _align_boundary_cut(full_words, canon_left, canon_right, boundary_ms, is_left_window):
+    """Map the shared canonical boundary split onto full_words cleanly.
+
+    Both adjacent windows run the exact same canonical [B-1s, B+1s) slice so
+    (canon_left, canon_right) has 0ms jitter between left and right windows.
+    """
+    n = len(full_words)
+    if not canon_left and not canon_right:
+        return next((i for i, w in enumerate(full_words) if w[3] >= boundary_ms), n)
+    if not canon_left:
+        if is_left_window:
+            return next(
+                (i for i, w in enumerate(full_words) if w[3] >= boundary_ms - BOUNDARY_CONTEXT_MS),
+                n,
+            )
+        return 0
+    if not canon_right:
+        if is_left_window:
+            return n
+        return next(
+            (i for i, w in enumerate(full_words) if w[3] >= boundary_ms + BOUNDARY_CONTEXT_MS),
+            n,
+        )
+
+    left_target = [w[4] for w in canon_left[-3:]]
+    right_target = [w[4] for w in canon_right[:3]]
+    split_time = (canon_left[-1][3] + canon_right[0][2]) // 2
+    starts_aligned = abs(canon_left[0][2] - full_words[0][2]) <= 350
+    ends_aligned = abs(canon_right[-1][3] - full_words[-1][3]) <= 350
+
+    best_c = None
+    best_score = (-(10**9), -(10**9))
+    for c in range(0, n + 1):
+        prev_t = full_words[c - 1][3] if c > 0 else boundary_ms - BOUNDARY_CONTEXT_MS
+        next_t = full_words[c][2] if c < n else boundary_ms + BOUNDARY_CONTEXT_MS
+        if c > 0 and prev_t > boundary_ms + 450:
+            continue
+        if c < n and next_t < boundary_ms - 450:
+            continue
+
+        score = 0
+        for k in range(1, min(len(left_target), c) + 1):
+            w_norm = full_words[c - k][4]
+            t_norm = left_target[-k]
+            if w_norm == t_norm:
+                score += 100
+            elif w_norm and t_norm and (w_norm.endswith(t_norm) or t_norm.endswith(w_norm)):
+                score += 60
+            else:
+                score -= 40
+        for k in range(0, min(len(right_target), n - c)):
+            w_norm = full_words[c + k][4]
+            t_norm = right_target[k]
+            if w_norm == t_norm:
+                score += 100
+            elif w_norm and t_norm and (w_norm.startswith(t_norm) or t_norm.startswith(w_norm)):
+                score += 60
+            else:
+                score -= 40
+        if not is_left_window and starts_aligned and c == len(canon_left):
+            score += 20
+        if is_left_window and ends_aligned and (n - c) == len(canon_right):
+            score += 20
+        cut_mid = (prev_t + next_t) // 2
+        cand = (score, -abs(cut_mid - split_time))
+        if cand > best_score:
+            best_score = cand
+            best_c = c
+
+    if best_c is None:
+        return next((i for i, w in enumerate(full_words) if w[3] >= boundary_ms), n)
+    return best_c
+
+
+def clip_tokens_to_window(
+    start_ms, end_ms, raw_text, tokens, timestamps, clip_start_ms, clip_end_ms,
+    boundary_resolver=None, total_ms=None,
+):
+    """Attribute a context-decoded utterance to [clip_start_ms, clip_end_ms).
+
+    Preserves full acoustic context during ASR and decides ownership after
+    decoding on word-safe token boundaries. When `boundary_resolver` is given,
+    both adjacent windows share the canonical [B-1s, B+1s) boundary decision so
+    token timestamp jitter cannot double-drop or duplicate boundary words.
+    Falls back to intact-utterance midpoint ownership when timestamps are
+    unavailable or unreliable.
+    """
+    full_text = clean_text(raw_text)
+    if not has_speech_content(full_text) or end_ms <= start_ms:
+        return None
+    if clip_start_ms is None or clip_end_ms is None or clip_end_ms <= clip_start_ms:
+        return (start_ms, end_ms, full_text, tokens, timestamps)
+    if start_ms >= clip_start_ms and end_ms <= clip_end_ms:
+        return (start_ms, end_ms, full_text, tokens, timestamps)
+
+    extracted = _extract_word_spans(start_ms, end_ms, raw_text, tokens, timestamps)
+    if extracted is None:
+        mid = (start_ms + end_ms) // 2
+        if clip_start_ms <= mid < clip_end_ms:
+            return (start_ms, end_ms, full_text, None, None)
         return None
 
-    k_lo = kept_spans[0][0]
-    k_hi = kept_spans[-1][1]
+    tok_ms, words = extracted
+    n = len(tokens)
+    w_lo = 0
+    w_hi = len(words)
+
+    if clip_start_ms > 0 and start_ms < clip_start_ms:
+        canon = boundary_resolver(clip_start_ms) if boundary_resolver is not None else None
+        if canon is not None:
+            w_lo = _align_boundary_cut(
+                words, canon[0], canon[1], clip_start_ms, is_left_window=False
+            )
+        else:
+            w_lo = next((i for i, w in enumerate(words) if w[3] >= clip_start_ms), len(words))
+
+    has_right_neighbor = total_ms is None or clip_end_ms < total_ms
+    if has_right_neighbor and end_ms > clip_end_ms:
+        canon = boundary_resolver(clip_end_ms) if boundary_resolver is not None else None
+        if canon is not None:
+            w_hi = _align_boundary_cut(
+                words, canon[0], canon[1], clip_end_ms, is_left_window=True
+            )
+        else:
+            w_hi = next((i for i, w in enumerate(words) if w[3] >= clip_end_ms), len(words))
+
+    if w_lo >= w_hi:
+        return None
+
+    k_lo = words[w_lo][0]
+    k_hi = words[w_hi - 1][1]
     kept_toks = list(tokens[k_lo:k_hi])
     kept_text = clean_text("".join(kept_toks))
     if not has_speech_content(kept_text):
@@ -471,7 +590,7 @@ def split_by_token_timestamps(start_ms, end_ms, max_dur_ms, text, tokens, timest
 
 def decode_and_split(
     recognizer, samples, start_ms, end_ms, max_dur_ms, allow_split,
-    clip_start_ms=None, clip_end_ms=None,
+    clip_start_ms=None, clip_end_ms=None, boundary_resolver=None, total_ms=None,
 ):
     """Decode one PCM slice and return filtered (start_ms, end_ms, text) tuples."""
     if is_all_zero(samples):
@@ -484,7 +603,8 @@ def decode_and_split(
     tokens = getattr(res, "tokens", None)
     timestamps = getattr(res, "timestamps", None)
     clipped = clip_tokens_to_window(
-        start_ms, end_ms, raw_text, tokens, timestamps, clip_start_ms, clip_end_ms
+        start_ms, end_ms, raw_text, tokens, timestamps, clip_start_ms, clip_end_ms,
+        boundary_resolver=boundary_resolver, total_ms=total_ms,
     )
     if clipped is None:
         return []
@@ -680,8 +800,46 @@ def run_file(source, vad, recognizer, emit, np, announce=True,
     clip_lo = (int(clip_start_ms) * RATE) // 1000 if has_clip else 0
     clip_hi = (int(clip_end_ms) * RATE) // 1000 if has_clip else 0
     max_dur_ms = int(max_segment_secs) * 1000 if max_segment_secs > 0 else 0
+    chunk_pcm = array.array("f") if has_clip else None
+    canon_cache = {}
 
-    def drain():
+    def resolve_boundary(b_ms):
+        if chunk_pcm is None:
+            return None
+        if b_ms in canon_cache:
+            return canon_cache[b_ms]
+        c_lo = max(0, (int(b_ms) - BOUNDARY_CONTEXT_MS) * RATE // 1000)
+        c_hi = min(len(chunk_pcm), (int(b_ms) + BOUNDARY_CONTEXT_MS) * RATE // 1000)
+        if c_hi <= c_lo:
+            canon_cache[b_ms] = None
+            return None
+        slice_pcm = chunk_pcm[c_lo:c_hi]
+        if is_all_zero(slice_pcm):
+            canon_cache[b_ms] = ([], [])
+            return canon_cache[b_ms]
+        stream = recognizer.create_stream()
+        stream.accept_waveform(RATE, slice_pcm)
+        recognizer.decode_stream(stream)
+        res = stream.result
+        raw_text = getattr(res, "text", "") or ""
+        tokens = getattr(res, "tokens", None)
+        timestamps = getattr(res, "timestamps", None)
+        extracted = _extract_word_spans(
+            c_lo * 1000 // RATE,
+            max(c_lo * 1000 // RATE + 1, c_hi * 1000 // RATE),
+            raw_text,
+            tokens,
+            timestamps,
+        )
+        if extracted is None:
+            val = ([], []) if not has_speech_content(clean_text(raw_text)) else None
+        else:
+            _, words = extracted
+            val = ([w for w in words if w[3] < b_ms], [w for w in words if w[3] >= b_ms])
+        canon_cache[b_ms] = val
+        return val
+
+    def drain(total_ms=None):
         while not vad.empty():
             item = vad.front
             samples = item.samples.copy()
@@ -707,6 +865,8 @@ def run_file(source, vad, recognizer, emit, np, announce=True,
                     recognizer, chunk, start_ms, end_ms, max_dur_ms, allow_split,
                     clip_start_ms=clip_start_ms if has_clip else None,
                     clip_end_ms=clip_end_ms if has_clip else None,
+                    boundary_resolver=resolve_boundary if has_clip else None,
+                    total_ms=total_ms,
                 ):
                     emit("segment", start_ms=seg_s, end_ms=seg_e,
                          text=seg_text, lag_ms=0)
@@ -726,10 +886,14 @@ def run_file(source, vad, recognizer, emit, np, announce=True,
             samples.byteswap()
         if not all(math.isfinite(s) for s in samples):
             raise ValueError("invalid PCM sample")
+        if chunk_pcm is not None:
+            chunk_pcm.extend(samples)
         vad.accept_waveform(np.pad(samples, (0, WINDOW - len(samples))))
-        drain()
+        if not has_clip:
+            drain()
     vad.flush()
-    drain()
+    total_ms = (len(chunk_pcm) * 1000 // RATE) if chunk_pcm is not None else None
+    drain(total_ms=total_ms)
     emit("done")
 
 
