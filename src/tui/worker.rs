@@ -728,6 +728,10 @@ pub(super) fn execute(
         },
         Command::SubtitleModel(id) => engine.set_subtitle_model(id)?,
         Command::SubtitleVadProfile(profile) => engine.set_subtitle_vad_profile(profile)?,
+        Command::SubtitleTranslationMode(mode) => engine.set_subtitle_translation_mode(mode),
+        Command::SubtitleTranslationDirection(dir) => {
+            engine.set_subtitle_translation_direction(dir)
+        }
         Command::SubtitleSync {
             mode,
             enable_subtitles,

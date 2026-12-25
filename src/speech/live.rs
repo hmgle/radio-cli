@@ -40,6 +40,7 @@ pub struct Snapshot {
     pub timeline: Option<(u64, String)>,
     pub current: Vec<usize>,
     pub anchor: Option<usize>,
+    pub translation: crate::translate::TranslationSnapshot,
 }
 
 impl Default for Snapshot {
@@ -54,6 +55,7 @@ impl Default for Snapshot {
             timeline: None,
             current: vec![],
             anchor: None,
+            translation: crate::translate::TranslationSnapshot::default(),
         }
     }
 }
@@ -188,8 +190,10 @@ impl StatusMessage {
 
 struct EpisodeTask {
     key: (u64, crate::podcast::EpisodeMedia),
-    job: Option<Background<Option<Vec<Segment>>>>,
+    job: Option<Background<Option<crate::transcript::TranscriptInput>>>,
     incremental: bool,
+    source: Option<&'static str>,
+    language: Option<String>,
 }
 
 #[derive(Default)]
@@ -305,7 +309,7 @@ impl Controller {
             let config = config.clone();
             let episode = episode.clone();
             let job = Background::start("radio-episode-subtitles", move |stop| {
-                crate::podcast::transcript::load(&config, &episode, &stop)
+                crate::podcast::transcript::load_detailed(&config, &episode, &stop)
             });
             match job {
                 Ok(job) => {
@@ -313,6 +317,8 @@ impl Controller {
                         key,
                         job: Some(job),
                         incremental: false,
+                        source: None,
+                        language: None,
                     })
                 }
                 Err(e) => {
@@ -327,10 +333,13 @@ impl Controller {
             .and_then(|e| e.job.as_ref())
             .and_then(|j| j.poll())
         {
-            self.episode.as_mut().unwrap().job = None;
+            let ep_task = self.episode.as_mut().unwrap();
+            ep_task.job = None;
             match result {
-                Ok(Some(segments)) => {
-                    self.snapshot.history = Arc::new(segments.into());
+                Ok(Some(loaded)) => {
+                    ep_task.source = Some(loaded.source);
+                    ep_task.language = loaded.language;
+                    self.snapshot.history = Arc::new(loaded.segments.into());
                     self.message(crate::t!("podcast_subtitle_synced"));
                 }
                 Ok(None) => self.message(crate::t!("podcast_subtitle_missing")),
@@ -342,6 +351,20 @@ impl Controller {
             self.snapshot.revision += 1;
         }
         self.snapshot.seek(episode.position_ms, &mut self.intervals);
+    }
+
+    pub(crate) fn episode_metadata(&self) -> (Option<&'static str>, Option<&str>) {
+        match &self.episode {
+            Some(ep) => (ep.source, ep.language.as_deref()),
+            None => (None, None),
+        }
+    }
+
+    pub(crate) fn sync_translation(&mut self, translation: &crate::translate::TranslationSnapshot) {
+        if self.snapshot.translation != *translation {
+            self.snapshot.translation = translation.clone();
+            self.snapshot.revision += 1;
+        }
     }
 
     pub(crate) fn publish_episode(
@@ -359,6 +382,8 @@ impl Controller {
             key: (generation, episode.media()),
             job: None,
             incremental: true,
+            source: Some("local-asr"),
+            language: None,
         });
         self.snapshot.timed = true;
         self.snapshot.failed = false;
@@ -1533,14 +1558,23 @@ mod tests {
         controller.episode = Some(EpisodeTask {
             key: (7, episode.media()),
             incremental: false,
+            source: None,
+            language: None,
             job: Some(
                 Background::start("old-caption-fetch", |_| {
-                    Ok(Some(vec![Segment {
-                        epoch: 0,
-                        start_ms: 0,
-                        end_ms: 1000,
-                        text: "old fetch".into(),
-                    }]))
+                    Ok(Some(crate::transcript::TranscriptInput {
+                        source: "feed",
+                        language: None,
+                        coverage: "complete",
+                        covered_ranges_ms: vec![[0, 1000]],
+                        end_ms: Some(1000),
+                        segments: vec![Segment {
+                            epoch: 0,
+                            start_ms: 0,
+                            end_ms: 1000,
+                            text: "old fetch".into(),
+                        }],
+                    }))
                 })
                 .unwrap(),
             ),

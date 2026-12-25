@@ -1191,6 +1191,143 @@ fn subtitle_commands_toggle_and_select_models_without_running_management() {
         ))
     ));
     assert!(command::parse("set subtitles.vad_profile turbo", None, None, &data.filter).is_err());
+    assert!(matches!(
+        command::parse("subtitles translate bilingual", None, None, &data.filter).unwrap(),
+        Parsed::Worker(Command::SubtitleTranslationMode(Some(
+            crate::config::SubtitleTranslationMode::Bilingual
+        )))
+    ));
+    assert!(matches!(
+        command::parse("subtitles translate toggle", None, None, &data.filter).unwrap(),
+        Parsed::Worker(Command::SubtitleTranslationMode(None))
+    ));
+    assert!(matches!(
+        command::parse(
+            "subtitles translate direction zh-en",
+            None,
+            None,
+            &data.filter
+        )
+        .unwrap(),
+        Parsed::Worker(Command::SubtitleTranslationDirection(
+            crate::config::SubtitleTranslationDirection::ZhEn
+        ))
+    ));
+    assert!(matches!(
+        command::parse(
+            "set subtitles.translation.mode translated",
+            None,
+            None,
+            &data.filter
+        )
+        .unwrap(),
+        Parsed::Worker(Command::SubtitleTranslationMode(Some(
+            crate::config::SubtitleTranslationMode::Translated
+        )))
+    ));
+    assert!(matches!(
+        command::parse(
+            "set subtitles.translation.direction en-zh",
+            None,
+            None,
+            &data.filter
+        )
+        .unwrap(),
+        Parsed::Worker(Command::SubtitleTranslationDirection(
+            crate::config::SubtitleTranslationDirection::EnZh
+        ))
+    ));
+    assert!(command::parse("subtitles translate invalid", None, None, &data.filter).is_err());
+}
+
+#[test]
+fn bilingual_translation_updates_rewrap_only_changed_cues_and_keep_manual_anchor() {
+    let mut data = view();
+    data.subtitles.enabled = true;
+    data.subtitles.timed = true;
+    data.subtitles.timeline = Some((1, "ep-bilingual".into()));
+    data.subtitles.message = "Episode subtitles".into();
+    data.subtitles.translation.mode = crate::config::SubtitleTranslationMode::Bilingual;
+    data.subtitles.translation.pack = Some(crate::translate::PackId::EnZh);
+    data.subtitles.translation.status = crate::translate::TranslationStatus::Translating;
+    data.subtitles.translation.total_count = 40;
+    data.subtitles.translation.revision = 1;
+    let history = Arc::make_mut(&mut data.subtitles.history);
+    for i in 0..40u64 {
+        history.push_back(crate::speech::Segment {
+            epoch: 0,
+            start_ms: i * 1000,
+            end_ms: i * 1000 + 800,
+            text: format!("Original line {i}"),
+        });
+    }
+    data.subtitles.current = vec![20];
+    data.subtitles.anchor = Some(20);
+
+    let mut app = App::default();
+    app.focus = Focus::Details;
+    app.subtitle_details = true;
+    app.subtitle_details_follow = false;
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
+    assert_eq!(app.subtitle_cache.borrow().wrapped, 40);
+
+    // Manually scroll to cue 20 (disabling follow after initial timeline load).
+    app.subtitle_details_follow = false;
+    app.subtitle_scroll = 40; // 2 lines per cue before translations (1 text + 1 blank)
+    terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
+    let before_top = text(&terminal);
+    assert!(before_top.contains("Original line 20"));
+
+    // Translate ONLY cues 2 and 3 (above the reader's anchor!) without touching history Arc.
+    let k2 = crate::translate::cue_key(2000, 2800, "Original line 2");
+    let k3 = crate::translate::cue_key(3000, 3800, "Original line 3");
+    let k20 = crate::translate::cue_key(20000, 20800, "Original line 20");
+    data.subtitles
+        .translation
+        .entries
+        .insert_for_test(2, k2, "译文二".into());
+    data.subtitles
+        .translation
+        .entries
+        .insert_for_test(2, k3, "译文三".into());
+    data.subtitles
+        .translation
+        .entries
+        .insert_for_test(2, k20, "译文二十".into());
+    data.subtitles.translation.translated_count = 3;
+    data.subtitles.translation.revision = 2;
+    data.subtitles.revision += 1;
+
+    terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
+    // Only the 3 newly translated cues are re-wrapped (40 + 3 = 43), never all 40!
+    assert_eq!(app.subtitle_cache.borrow().wrapped, 43);
+    // Scroll shifted down by 2 lines added above cue 20 so cue 20 stays anchored at top.
+    assert_eq!(app.subtitle_scroll, 42);
+    let after_bilingual = text(&terminal);
+    assert!(after_bilingual.contains("Original line 20"));
+    assert!(after_bilingual.contains("译文二十"));
+
+    // Translated-only mode shows translation when present and falls back to original otherwise.
+    data.subtitles.translation.mode = crate::config::SubtitleTranslationMode::Translated;
+    data.subtitles.translation.revision = 3;
+    data.subtitles.revision += 1;
+    terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
+    let after_translated = text(&terminal);
+    assert!(after_translated.contains("译文二十"));
+    assert!(!after_translated.contains("Original line 20"));
+    assert!(after_translated.contains("Original line 21"));
+
+    // Subtitle history popup also renders bilingual/translated cues cleanly.
+    app.help = true;
+    app.subtitle_history = true;
+    app.subtitle_follow = true;
+    data.subtitles.translation.mode = crate::config::SubtitleTranslationMode::Bilingual;
+    data.subtitles.translation.revision = 4;
+    terminal.draw(|f| render::draw(f, &mut app, &data)).unwrap();
+    let history_screen = text(&terminal);
+    assert!(history_screen.contains("Original line 20"));
+    assert!(history_screen.contains("译文二十"));
 }
 
 #[test]

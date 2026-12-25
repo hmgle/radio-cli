@@ -81,6 +81,9 @@ impl Runtime {
     pub(crate) fn subtitle_target(&self) -> Option<&str> {
         self.subtitle_episode.as_deref()
     }
+    pub(crate) fn is_transcribing_episode(&self, id: &str) -> bool {
+        self.subtitle_job.is_some() && self.subtitle_episode.as_deref() == Some(id)
+    }
     pub(crate) fn follow_captions(&mut self, episode: Option<&Episode>) {
         if let (Some(captions), Some(episode)) = (&self.captions, episode) {
             captions.follow(episode);

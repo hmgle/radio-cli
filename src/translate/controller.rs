@@ -63,6 +63,11 @@ impl SharedTranslations {
         self.inner.read().unwrap().is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&self, rev: u64, key: String, text: String) {
+        self.insert_batch(rev, &[(key, text)]);
+    }
+
     fn clear(&self) {
         self.inner.write().unwrap().clear();
     }
