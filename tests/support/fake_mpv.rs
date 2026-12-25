@@ -87,6 +87,14 @@ fn main() {
     };
     let mut volume_cmds = 0usize;
     let episode=args.iter().any(|s|s=="--pause=yes");
+    let rawaudio = args.iter().any(|s| s == "--demuxer=rawaudio");
+    let rawaudio_rate = args
+        .iter()
+        .find_map(|s| s.strip_prefix("--demuxer-rawaudio-rate="))
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(48_000);
+    let rawaudio_paused = Arc::new(AtomicBool::new(false));
+    let mut rawaudio_reader: Option<thread::JoinHandle<()>> = None;
     let mut episode_eof=false;
     let mut paused = episode;
     let send = |text: &str| -> std::io::Result<()> {
@@ -135,12 +143,64 @@ fn main() {
                 let _ = send("{\"event\":\"end-file\",\"reason\":\"error\",\"file_error\":\"audio output initialization failed\"}");
                 break;
             }
+            else if rawaudio && line.contains("\"-\"") {
+                if rawaudio_reader.is_none() {
+                    let writer_r = writer.clone();
+                    let paused_r = rawaudio_paused.clone();
+                    let done_r = done.clone();
+                    let bytes_per_sec = rawaudio_rate * 4;
+                    rawaudio_reader = Some(thread::spawn(move || {
+                        use std::io::Read;
+                        let mut stdin = std::io::stdin();
+                        let mut buf = [0u8; 3840];
+                        let mut total: u64 = 0;
+                        let mut started = false;
+                        while !done_r.load(Ordering::Relaxed) {
+                            if paused_r.load(Ordering::Relaxed) {
+                                thread::sleep(Duration::from_millis(10));
+                                continue;
+                            }
+                            match stdin.read(&mut buf) {
+                                Ok(0) => {
+                                    let mut out = writer_r.lock().unwrap();
+                                    let _ = writeln!(out, "{{\"event\":\"end-file\",\"reason\":\"eof\"}}");
+                                    let _ = out.flush();
+                                    break;
+                                }
+                                Ok(n) => {
+                                    total += n as u64;
+                                    let secs = total as f64 / bytes_per_sec as f64;
+                                    let mut out = writer_r.lock().unwrap();
+                                    if !started {
+                                        started = true;
+                                        let _ = writeln!(out, "{{\"event\":\"file-loaded\"}}");
+                                        let _ = writeln!(out, "{{\"event\":\"playback-restart\"}}");
+                                    }
+                                    let _ = writeln!(out, "{{\"event\":\"property-change\",\"name\":\"time-pos\",\"data\":{secs:.6}}}");
+                                    let _ = out.flush();
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }));
+                }
+                continue;
+            }
             else if line.contains("/fail") { "{\"event\":\"end-file\",\"reason\":\"error\"}".to_owned() }
             else if line.contains("/live-eof") { "{\"event\":\"playback-restart\"}\n{\"event\":\"end-file\",\"reason\":\"eof\"}".to_owned() }
             else { "{\"event\":\"playback-restart\"}".to_owned() }
         } else if line.contains("\"cycle\",\"pause\"") {
             paused = !paused;
+            rawaudio_paused.store(paused, Ordering::Relaxed);
             format!("{{\"event\":\"property-change\",\"name\":\"pause\",\"data\":{paused}}}")
+        } else if line.contains("\"set_property\",\"pause\",true") {
+            paused = true;
+            rawaudio_paused.store(true, Ordering::Relaxed);
+            "{\"event\":\"property-change\",\"name\":\"pause\",\"data\":true}".to_owned()
+        } else if line.contains("\"set_property\",\"pause\",false") {
+            paused = false;
+            rawaudio_paused.store(false, Ordering::Relaxed);
+            "{\"event\":\"property-change\",\"name\":\"pause\",\"data\":false}".to_owned()
         } else if let Some(value) = line.split("\"set_property\",\"volume\",").nth(1) {
             volume = value.split(']').next().unwrap().parse::<i32>().unwrap();
             let _ = fs::write(exe.with_extension("volume"), volume.to_string());

@@ -155,6 +155,54 @@ class Queues(unittest.TestCase):
         self.assertEqual(len(resets), 2)
         self.assertEqual(events, ["ready", "segment", "done", "segment", "done"])
 
+    def test_framed_pcm_preserves_nonzero_offsets_gaps_and_media_lag(self):
+        first_offset = 48000
+        jumped_offset = 160000
+        chunk1 = [0.25] * (worker.WINDOW + 100)
+        chunk2 = [0.5] * 256
+        payload = (
+            worker.FRAME_HEADER.pack(first_offset, len(chunk1))
+            + struct.pack("<" + "f" * len(chunk1), *chunk1)
+            + worker.FRAME_HEADER.pack(jumped_offset, len(chunk2))
+            + struct.pack("<" + "f" * len(chunk2), *chunk2)
+            + worker.FRAME_HEADER.pack(0, 0)
+        )
+        pcm = worker.AudioQueue(10 * worker.WINDOW)
+        latest = [0]
+        events = []
+        worker.read_framed_pcm(io.BytesIO(payload), pcm, latest, events.append)
+        self.assertEqual(events, [])
+        self.assertEqual(latest[0], jumped_offset + len(chunk2))
+        s1, a1 = pcm.get()
+        s2, a2 = pcm.get()
+        s3, a3 = pcm.get()
+        self.assertEqual((s1, len(a1)), (first_offset, worker.WINDOW))
+        self.assertEqual((s2, len(a2)), (first_offset + worker.WINDOW, 100))
+        self.assertEqual((s3, len(a3)), (jumped_offset, 256))
+        pcm.close()
+        self.assertIsNone(pcm.get())
+
+        self.assertEqual(worker.framed_lag_ms(160000, 160000), 0)
+        self.assertEqual(worker.framed_lag_ms(160000, 160000 + 8 * worker.RATE), 8000)
+
+    def test_framed_pcm_rejects_truncation_and_oversized_chunks(self):
+        with self.assertRaisesRegex(ValueError, "truncated PCM frame header"):
+            worker.read_framed_pcm(io.BytesIO(b"\x01\x02"), worker.AudioQueue(512), [0], lambda _: None)
+        with self.assertRaisesRegex(ValueError, "oversized PCM frame"):
+            hdr = worker.FRAME_HEADER.pack(0, worker.MAX_FRAMED_SAMPLES + 1)
+            worker.read_framed_pcm(io.BytesIO(hdr), worker.AudioQueue(512), [0], lambda _: None)
+        with self.assertRaisesRegex(ValueError, "truncated PCM sample"):
+            hdr = worker.FRAME_HEADER.pack(0, 4)
+            worker.read_framed_pcm(io.BytesIO(hdr + b"\x00" * 8), worker.AudioQueue(512), [0], lambda _: None)
+        # Non-finite sample in a framed chunk emits gap without dropping subsequent chunks.
+        bad = worker.FRAME_HEADER.pack(1000, 2) + struct.pack("<ff", float("nan"), 0.1)
+        good = worker.FRAME_HEADER.pack(2000, 2) + struct.pack("<ff", 0.1, 0.2)
+        pcm = worker.AudioQueue(512)
+        events = []
+        worker.read_framed_pcm(io.BytesIO(bad + good), pcm, [0], events.append)
+        self.assertEqual(events, ["gap"])
+        self.assertEqual(pcm.get()[0], 2000)
+
 
 if __name__ == "__main__":
     unittest.main()

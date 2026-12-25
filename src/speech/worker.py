@@ -8,12 +8,15 @@ import collections
 import json
 import math
 import os
+import struct
 import sys
 import threading
 import time
 
 RATE = 16000
 WINDOW = 512
+FRAME_HEADER = struct.Struct("<QI")
+MAX_FRAMED_SAMPLES = RATE
 
 # Both presets share the SenseVoice graph, inputs, and vocabulary.
 SENSE_VOICE = frozenset({"sensevoice-small-int8", "sensevoice-small-yue-int8"})
@@ -57,6 +60,51 @@ class AudioQueue:
 
 def stale(end_sample, origin, now):
     return now - origin - end_sample / RATE > 30
+
+
+def framed_lag_ms(end_sample, latest_sample):
+    return max(0, (latest_sample - end_sample) * 1000 // RATE)
+
+
+def read_exact(source, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = source.read(size - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
+
+
+def read_framed_pcm(source, pcm, latest_sample, emit):
+    """Read offset-framed float32 PCM chunks while preserving absolute offsets."""
+    while True:
+        header = read_exact(source, FRAME_HEADER.size)
+        if not header:
+            break
+        if len(header) != FRAME_HEADER.size:
+            raise ValueError("truncated PCM frame header")
+        start, count = FRAME_HEADER.unpack(header)
+        if count == 0:
+            break
+        if count > MAX_FRAMED_SAMPLES:
+            raise ValueError("oversized PCM frame")
+        data = read_exact(source, count * 4)
+        if len(data) != count * 4:
+            raise ValueError("truncated PCM sample")
+        samples = array.array("f")
+        samples.frombytes(data)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        end = start + len(samples)
+        if end > latest_sample[0]:
+            latest_sample[0] = end
+        for off in range(0, len(samples), WINDOW):
+            piece = samples[off:off + WINDOW]
+            if all(math.isfinite(sample) for sample in piece):
+                pcm.put(start + off, piece)
+            else:
+                emit("gap")
 
 
 def read_pcm(source, pcm, origin, emit):
@@ -188,21 +236,27 @@ def run(args):
     if args.get("offline", False):
         run_file(sys.stdin.buffer, vad, recognizer, emit, np)
         return
+    framed = bool(args.get("framed", False))
+    max_lag_ms = max(30000, int(args.get("max_lag_ms", 30000)))
     pcm = AudioQueue(30 * RATE)
     speech = AudioQueue(20 * RATE)
     origin = [None]
+    latest_sample = [0]
     failures = []
 
     def read():
         try:
-            read_pcm(sys.stdin.buffer, pcm, origin, emit)
+            if framed:
+                read_framed_pcm(sys.stdin.buffer, pcm, latest_sample, emit)
+            else:
+                read_pcm(sys.stdin.buffer, pcm, origin, emit)
         except Exception as exc:
             failures.append(str(exc))
         finally:
             pcm.close()
 
     def segment():
-        expected = 0
+        expected = None
         base = 0
 
         def drain():
@@ -223,7 +277,9 @@ def run(args):
                 if item is None:
                     break
                 start, samples = item
-                if start != expected:
+                if expected is None:
+                    base = start
+                elif start != expected:
                     vad.reset()
                     base = start
                     emit("gap")
@@ -250,7 +306,11 @@ def run(args):
             break
         start, samples = item
         end = start + len(samples)
-        if stale(end, origin[0], time.monotonic()):
+        if framed:
+            if framed_lag_ms(end, latest_sample[0]) > max_lag_ms:
+                emit("gap")
+                continue
+        elif stale(end, origin[0], time.monotonic()):
             emit("gap")
             continue
         emit("decoding")
@@ -258,11 +318,14 @@ def run(args):
         stream.accept_waveform(RATE, samples)
         recognizer.decode_stream(stream)
         text = stream.result.text.strip()
-        lag = max(0, int((time.monotonic() - origin[0] - end / RATE) * 1000))
-        if text and lag <= 30000:
+        if framed:
+            lag = framed_lag_ms(end, latest_sample[0])
+        else:
+            lag = max(0, int((time.monotonic() - origin[0] - end / RATE) * 1000))
+        if text and lag <= max_lag_ms:
             emit("segment", start_ms=start * 1000 // RATE,
                  end_ms=end * 1000 // RATE, text=text, lag_ms=lag)
-        elif lag > 30000:
+        elif lag > max_lag_ms:
             emit("gap")
         emit("listening")
     if failures:
