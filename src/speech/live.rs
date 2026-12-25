@@ -609,6 +609,7 @@ impl Controller {
             && self.due.is_none_or(|d| Instant::now() >= d)
         {
             self.due = None;
+            self.synced_worker_status = None;
             self.epoch = self.epoch.wrapping_add(1);
             if !suppress_worker_status {
                 self.status(StatusMessage::Loading);
@@ -663,10 +664,12 @@ impl Controller {
                 self.message(crate::t!("subtitle_synced_overflow", "delay" => feed.delay_secs));
             } else if paused {
                 self.message(crate::t!("subtitle_synced_paused"));
-            } else if self.task.is_some()
-                && let Some(status) = self.synced_worker_status.clone()
-            {
-                self.message(status);
+            } else if self.task.is_some() || !self.retiring.is_empty() {
+                if let Some(status) = self.synced_worker_status.clone() {
+                    self.message(status);
+                } else {
+                    self.status(StatusMessage::Loading);
+                }
             }
         }
 
@@ -789,6 +792,7 @@ impl Controller {
             && self.due.is_none_or(|d| Instant::now() >= d)
         {
             self.due = None;
+            self.synced_worker_status = None;
             self.epoch = self.epoch.wrapping_add(1);
             self.status(StatusMessage::Loading);
             let (sender, events) = mpsc::sync_channel(64);
@@ -2518,5 +2522,69 @@ mod tests {
         assert_eq!(payload["framed"], true);
         assert_eq!(payload["max_segment_secs"], 2);
         assert_eq!(payload["max_lag_ms"], 30_000);
+    }
+
+    #[test]
+    fn synced_cold_model_start_shows_loading_after_prebuffer_completes() {
+        use crate::engine::timeshift::{SharedRing, SyncedAudioFeed};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let release_ready = dir.path().join("release-ready");
+        let release_ready_s = release_ready.to_string_lossy().into_owned();
+        let feed = SyncedAudioFeed {
+            generation: 1,
+            ingest_id: 1,
+            timeline_epoch: 1,
+            ring: SharedRing::new(48_000 * 4),
+            playback_frame: Arc::new(AtomicU64::new(0)),
+            origin_frame: 0,
+            delay_secs: 4,
+        };
+
+        let mut controller = Controller::default();
+        controller.enabled(true);
+        controller.set_synced_worker_factory_for_test(move |epoch| {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                &format!(
+                    "while [ ! -f '{release_ready_s}' ]; do sleep 0.02; done; \
+                     printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; \
+                     exec sleep 30"
+                ),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            cmd
+        });
+
+        // While pre-buffering, progress message takes precedence over model loading.
+        controller.update_synced(&config, &feed, Some((4, 4)), false, false, false, &stop);
+        assert_eq!(
+            controller.snapshot.message,
+            crate::t!("subtitle_synced_buffering", "done" => 4, "total" => 4)
+        );
+
+        // Once playback begins before the model has signaled ready, show loading
+        // rather than leaving the full buffering counter on screen.
+        controller.update_synced(&config, &feed, None, true, false, false, &stop);
+        assert_eq!(controller.snapshot.message, crate::t!("subtitle_loading"));
+
+        // Once the model signals ready, switch to the listening status.
+        std::fs::write(&release_ready, b"go").unwrap();
+        let expected_listening = crate::t!("subtitle_synced_listening", "delay" => 4);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            controller.update_synced(&config, &feed, None, true, false, false, &stop);
+            if controller.snapshot.message == expected_listening {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(controller.snapshot.message, expected_listening);
+        controller.cancel();
     }
 }
