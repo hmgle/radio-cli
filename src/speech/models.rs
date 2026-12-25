@@ -28,6 +28,11 @@ pub enum Action {
         #[command(subcommand)]
         action: ModelAction,
     },
+    /// Manage optional offline subtitle translation models and diagnostics.
+    Translate {
+        #[command(subcommand)]
+        action: crate::translate::Action,
+    },
 }
 
 #[derive(Subcommand)]
@@ -715,6 +720,7 @@ pub fn manage(
                 json!({"ready":true,"runtime":runtime(config),"model":config.settings.subtitles.model}),
             )
         }
+        Action::Translate { action } => crate::translate::manage(config, action, stop),
         Action::Models {
             action: ModelAction::List,
         } => model_list(config),

@@ -221,6 +221,9 @@ pub(super) fn save_detailed_with_end(
     ensure!(data.len() as u64 <= LIMIT, invalid());
     check(stop)?;
     crate::files::write_atomic(&p, &data, None)?;
+    if policy == OverwritePolicy::Replace {
+        let _ = crate::translate::cache::invalidate_item(config, "episode", &episode.id);
+    }
     let end_ms = confirmed_end_ms
         .or(episode.observed_duration_ms)
         .or(episode.duration_ms)

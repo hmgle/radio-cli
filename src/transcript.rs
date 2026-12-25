@@ -688,6 +688,7 @@ pub(crate) fn remove_recording_cache(config: &Config, id: &str) {
     let _ = fs::remove_file(path.with_extension("lock"));
     let _ = fs::remove_file(path.with_extension("partial.json"));
     let _ = fs::remove_file(path.with_extension("partial.lock"));
+    let _ = crate::translate::cache::invalidate_item(config, "recording", id);
 }
 
 fn try_lock_recording_partial(config: &Config, id: &str) -> Result<RecordingPartialLock> {

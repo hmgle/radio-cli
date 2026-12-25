@@ -99,6 +99,71 @@ impl SubtitleVadProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleTranslationMode {
+    #[default]
+    Off,
+    Bilingual,
+    Translated,
+}
+
+impl SubtitleTranslationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Bilingual => "bilingual",
+            Self::Translated => "translated",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitleTranslationDirection {
+    #[default]
+    Auto,
+    EnZh,
+    ZhEn,
+}
+
+impl SubtitleTranslationDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::EnZh => "en-zh",
+            Self::ZhEn => "zh-en",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubtitleTranslationSettings {
+    pub mode: SubtitleTranslationMode,
+    pub direction: SubtitleTranslationDirection,
+    pub model_mirror: Option<String>,
+}
+
+impl SubtitleTranslationSettings {
+    pub fn validate(&self) -> Result<()> {
+        let mirror_valid = self.model_mirror.as_ref().is_none_or(|value| {
+            reqwest::Url::parse(value).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+        });
+        if !mirror_valid {
+            bail!(DomainError::new(ErrorCode::TranslateSettings));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct SubtitleSettings {
@@ -112,6 +177,7 @@ pub struct SubtitleSettings {
     pub vad_profile: SubtitleVadProfile,
     pub uv: String,
     pub model_mirror: Option<String>,
+    pub translation: SubtitleTranslationSettings,
 }
 
 impl Default for SubtitleSettings {
@@ -127,6 +193,7 @@ impl Default for SubtitleSettings {
             vad_profile: SubtitleVadProfile::Standard,
             uv: "uv".into(),
             model_mirror: None,
+            translation: SubtitleTranslationSettings::default(),
         }
     }
 }
@@ -156,6 +223,7 @@ impl SubtitleSettings {
         {
             bail!(DomainError::new(ErrorCode::SubtitleSettings));
         }
+        self.translation.validate()?;
         Ok(())
     }
 
@@ -595,6 +663,42 @@ mod tests {
         }
 
         assert!(toml::from_str::<Settings>("[subtitles]\nvad_profile='aggressive'").is_err());
+    }
+
+    #[test]
+    fn subtitle_translation_settings_default_validate_and_reject_invalid_values() {
+        let default = SubtitleSettings::default().translation;
+        assert_eq!(default.mode, SubtitleTranslationMode::Off);
+        assert_eq!(default.direction, SubtitleTranslationDirection::Auto);
+        assert!(default.model_mirror.is_none());
+
+        let valid: Settings = toml::from_str(
+            "[subtitles.translation]\nmode='bilingual'\ndirection='zh-en'\nmodel_mirror='https://hf-mirror.com'",
+        )
+        .unwrap();
+        valid.subtitles.validate().unwrap();
+        assert_eq!(
+            valid.subtitles.translation.mode,
+            SubtitleTranslationMode::Bilingual
+        );
+        assert_eq!(
+            valid.subtitles.translation.direction,
+            SubtitleTranslationDirection::ZhEn
+        );
+
+        for bad in [
+            "model_mirror=''",
+            "model_mirror='file:///tmp/models'",
+            "model_mirror='https://user:pass@mirror.example.com'",
+            "model_mirror='https://mirror.example.com?token=1'",
+            "model_mirror='https://mirror.example.com#frag'",
+        ] {
+            let parsed: Settings =
+                toml::from_str(&format!("[subtitles.translation]\n{bad}")).unwrap();
+            assert!(parsed.subtitles.validate().is_err(), "{bad}");
+        }
+        assert!(toml::from_str::<Settings>("[subtitles.translation]\nmode='dual'").is_err());
+        assert!(toml::from_str::<Settings>("[subtitles.translation]\ndirection='ja-zh'").is_err());
     }
 
     #[test]
