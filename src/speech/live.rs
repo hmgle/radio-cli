@@ -17,6 +17,8 @@ use std::{
 };
 
 const STABLE_SUBTITLE_PERIOD: Duration = Duration::from_secs(60);
+const SYNC_LEAD_TOLERANCE_MS: u64 = 100;
+const SYNC_ASR_CHUNK_FRAMES: usize = 1536; // 512 samples at 16 kHz (exact VAD window)
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
@@ -196,12 +198,17 @@ pub struct Controller {
     episode: Option<EpisodeTask>,
     retiring: Vec<Background<bool>>,
     key: Option<(u64, String)>,
+    synced_key: Option<(u64, u64, u64)>,
+    synced_worker_status: Option<String>,
+    pending_synced: Vec<Segment>,
     epoch: u64,
     attempts: usize,
     due: Option<Instant>,
     status_key: Option<(StatusMessage, crate::messages::Locale)>,
     verification: Option<Arc<Mutex<models::VerificationCache>>>,
     intervals: IntervalIndex,
+    #[cfg(test)]
+    synced_worker_factory: Option<Arc<dyn Fn(u64) -> Command + Send + Sync>>,
 }
 
 impl Controller {
@@ -224,6 +231,7 @@ impl Controller {
         if let Some(episode) = &mut self.episode {
             episode.incremental = false;
         }
+        self.pending_synced.clear();
         if !self.snapshot.history.is_empty() {
             self.snapshot.history = Arc::default();
             self.snapshot.current.clear();
@@ -242,6 +250,7 @@ impl Controller {
     }
     pub fn cancel(&mut self) {
         self.episode = None;
+        self.synced_worker_status = None;
         self.epoch = self.epoch.wrapping_add(1);
         if let Some(task) = self.task.take() {
             self.retiring.push(task.job);
@@ -377,6 +386,239 @@ impl Controller {
             .is_some_and(|task| task.key == (generation, episode.media()) && task.incremental)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_synced_worker_factory_for_test(
+        &mut self,
+        factory: impl Fn(u64) -> Command + Send + Sync + 'static,
+    ) {
+        self.synced_worker_factory = Some(Arc::new(factory));
+    }
+
+    fn insert_timed_segment(&mut self, segment: Segment) {
+        let history = Arc::make_mut(&mut self.snapshot.history);
+        let key = (segment.start_ms, segment.end_ms);
+        let at = history.partition_point(|s| (s.start_ms, s.end_ms) <= key);
+        if at > 0
+            && history[at - 1].start_ms == segment.start_ms
+            && history[at - 1].end_ms == segment.end_ms
+            && history[at - 1].text == segment.text
+        {
+            return;
+        }
+        history.insert(at, segment);
+        while history.len() > 500 {
+            history.pop_front();
+        }
+        self.snapshot.revision += 1;
+    }
+
+    fn release_pending_synced(&mut self, playback_ms: u64, origin_ms: u64) {
+        let gate = playback_ms.saturating_add(SYNC_LEAD_TOLERANCE_MS);
+        let mut released = Vec::new();
+        self.pending_synced.retain(|seg| {
+            if seg.end_ms <= origin_ms {
+                return false;
+            }
+            if seg.start_ms <= gate {
+                released.push(seg.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for seg in released {
+            self.insert_timed_segment(seg);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_synced(
+        &mut self,
+        config: &Config,
+        feed: &crate::engine::timeshift::SyncedAudioFeed,
+        buffering: Option<(u64, u64)>,
+        playing: bool,
+        paused: bool,
+        overflow_notice: bool,
+        stop: &Arc<AtomicBool>,
+    ) {
+        self.poll_retiring();
+        self.episode = None;
+        self.key = None;
+        let timeline_id = format!("sync:{}:{}", feed.ingest_id, feed.timeline_epoch);
+        self.snapshot.timeline(feed.generation, &timeline_id);
+        if !self.snapshot.timed {
+            self.cancel();
+            self.clear();
+            self.snapshot.timed = true;
+            self.snapshot.revision += 1;
+        }
+        let origin_ms = feed.origin_ms();
+        let playback_ms = feed.playback_ms();
+        let next_key = (feed.generation, feed.ingest_id, feed.timeline_epoch);
+        if self.synced_key != Some(next_key) {
+            let same_ingest = self.synced_key.is_some_and(|(gen_id, ingest_id, _)| {
+                gen_id == feed.generation && ingest_id == feed.ingest_id
+            });
+            if same_ingest {
+                // Pause buffer overflow rebuilt the playback timeline on the
+                // same FFmpeg ingest: drop stale captions before `origin_ms`
+                // while keeping the warm ASR worker and any fresh cues >= origin.
+                let history = Arc::make_mut(&mut self.snapshot.history);
+                let before = history.len();
+                history.retain(|seg| seg.end_ms > origin_ms);
+                self.pending_synced.retain(|seg| seg.end_ms > origin_ms);
+                if history.len() != before {
+                    self.snapshot.current.clear();
+                    self.snapshot.anchor = None;
+                    self.snapshot.revision += 1;
+                }
+            } else {
+                self.clear();
+                self.retry();
+            }
+            self.synced_key = Some(next_key);
+        }
+        if !self.snapshot.enabled {
+            self.cancel();
+            self.pending_synced.clear();
+            self.message(crate::t!("subtitle_synced_off_kept", "delay" => feed.delay_secs));
+            self.snapshot.seek(playback_ms, &mut self.intervals);
+            return;
+        }
+        if (!playing && !paused && buffering.is_none()) || stop.load(Ordering::Relaxed) {
+            self.cancel();
+            self.status(StatusMessage::Waiting);
+            self.snapshot.seek(playback_ms, &mut self.intervals);
+            return;
+        }
+
+        // Poll completion before draining notices so final segments are not lost.
+        let finished = self.task.as_ref().and_then(|t| t.job.poll());
+        let suppress_worker_status = buffering.is_some() || paused || overflow_notice;
+        if let Some(task) = &self.task {
+            let notices: Vec<_> = task.events.try_iter().collect();
+            for notice in notices {
+                match notice {
+                    Notice::Message(message) => {
+                        self.synced_worker_status = Some(message.clone());
+                        if !suppress_worker_status {
+                            self.message(message);
+                        }
+                    }
+                    Notice::Segment(seg) if seg.epoch == self.epoch => {
+                        let first = self
+                            .task
+                            .as_mut()
+                            .unwrap()
+                            .first_segment_at
+                            .get_or_insert_with(Instant::now);
+                        if first.elapsed() >= STABLE_SUBTITLE_PERIOD {
+                            self.attempts = 0;
+                        }
+                        if seg.end_ms > origin_ms {
+                            self.pending_synced.push(seg);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(result) = finished {
+            self.task = None;
+            let retry = match result {
+                Ok(retry) => retry,
+                Err(error) => {
+                    self.message(crate::t!("subtitle_failed", "detail" => crate::redact::urls(&format!("{error:#}"))));
+                    false
+                }
+            };
+            if retry && self.attempts < 3 {
+                let seconds = [1, 3, 7][self.attempts];
+                self.attempts += 1;
+                self.due = Some(Instant::now() + Duration::from_secs(seconds));
+                self.message(crate::t!("subtitle_retrying", "attempt" => self.attempts));
+            } else {
+                self.snapshot.failed = true;
+                self.snapshot.revision += 1;
+                if retry {
+                    self.message(
+                        crate::t!("subtitle_failed", "detail" => crate::t!("subtitle_connection")),
+                    );
+                }
+            }
+        }
+        if self.task.is_none()
+            && self.retiring.is_empty()
+            && !self.snapshot.failed
+            && self.due.is_none_or(|d| Instant::now() >= d)
+        {
+            self.due = None;
+            self.epoch = self.epoch.wrapping_add(1);
+            if !suppress_worker_status {
+                self.status(StatusMessage::Loading);
+            }
+            let (sender, events) = mpsc::sync_channel(64);
+            let config = config.clone();
+            let feed_clone = feed.clone();
+            let epoch = self.epoch;
+            let verification = self
+                .verification
+                .get_or_insert_with(Default::default)
+                .clone();
+            #[cfg(test)]
+            let factory = self.synced_worker_factory.clone();
+            match Background::start("radio-speech-synced", move |cancel| {
+                #[cfg(test)]
+                if let Some(factory) = factory {
+                    let command = factory(epoch);
+                    return run_synced_with_worker(
+                        &config,
+                        &feed_clone,
+                        epoch,
+                        &cancel,
+                        sender,
+                        command,
+                        None,
+                        None,
+                    );
+                }
+                run_synced(&config, &feed_clone, epoch, &cancel, sender, &verification)
+            }) {
+                Ok(job) => {
+                    self.task = Some(Task {
+                        job,
+                        events,
+                        first_segment_at: None,
+                    });
+                }
+                Err(error) => {
+                    self.snapshot.failed = true;
+                    self.snapshot.revision += 1;
+                    self.message(format!("{error:#}"));
+                }
+            }
+        }
+
+        if let Some((done, total)) = buffering {
+            self.message(crate::t!("subtitle_synced_buffering", "done" => done, "total" => total));
+        } else if overflow_notice {
+            self.message(crate::t!("subtitle_synced_overflow", "delay" => feed.delay_secs));
+        } else if paused {
+            self.message(crate::t!("subtitle_synced_paused"));
+        } else if !self.snapshot.failed
+            && self.task.is_some()
+            && let Some(status) = self.synced_worker_status.clone()
+        {
+            self.message(status);
+        }
+
+        if buffering.is_none() {
+            self.release_pending_synced(playback_ms, origin_ms);
+            self.snapshot.seek(playback_ms, &mut self.intervals);
+        }
+    }
+
     pub fn update(
         &mut self,
         config: &Config,
@@ -387,6 +629,7 @@ impl Controller {
         stop: &Arc<AtomicBool>,
     ) {
         self.poll_retiring();
+        self.synced_key = None;
         if playing {
             self.snapshot.timeline(key.0, key.1);
         }
@@ -522,7 +765,7 @@ impl Controller {
 struct OwnedChildren {
     worker: Child,
     ffmpeg: Option<Child>,
-    _lock: models::ResourceLock,
+    _lock: Option<models::ResourceLock>,
     _inference: Option<models::InferenceLock>,
 }
 impl Drop for OwnedChildren {
@@ -608,6 +851,254 @@ pub(super) fn prepare_runtime(
 
 fn send(sender: &SyncSender<Notice>, notice: Notice) {
     let _ = sender.try_send(notice);
+}
+
+fn run_synced(
+    config: &Config,
+    feed: &crate::engine::timeshift::SyncedAudioFeed,
+    epoch: u64,
+    cancel: &Arc<AtomicBool>,
+    sender: SyncSender<Notice>,
+    verification: &Mutex<models::VerificationCache>,
+) -> Result<bool> {
+    let inference = models::acquire_inference(config)?;
+    let lock = prepare_runtime(config, cancel, Some(verification))?;
+    let command = worker_command_synced(config, epoch);
+    run_synced_with_worker(
+        config,
+        feed,
+        epoch,
+        cancel,
+        sender,
+        command,
+        Some(lock),
+        Some(inference),
+    )
+}
+
+fn worker_command_synced(config: &Config, epoch: u64) -> Command {
+    let settings = &config.settings.subtitles;
+    let max_lag_ms = (u64::from(settings.sync_delay_secs) + 15).max(30) * 1000;
+    let args = serde_json::json!({
+        "epoch": epoch,
+        "offline": false,
+        "chunks": false,
+        "framed": true,
+        "max_lag_ms": max_lag_ms,
+        "model": settings.model,
+        "model_dir": models::model_dir(config, &settings.model),
+        "vad": models::model_dir(config, "silero-vad").join("silero_vad.onnx"),
+        "language": settings.language,
+        "threads": settings.effective_threads(),
+        "max_segment_secs": settings.effective_sync_max_segment_secs(),
+    });
+    let mut command = Command::new(models::python(config));
+    command
+        .args([
+            "-I",
+            "-u",
+            "-c",
+            include_str!("worker.py"),
+            &args.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_synced_with_worker(
+    config: &Config,
+    feed: &crate::engine::timeshift::SyncedAudioFeed,
+    epoch: u64,
+    cancel: &Arc<AtomicBool>,
+    sender: SyncSender<Notice>,
+    command: Command,
+    lock: Option<models::ResourceLock>,
+    inference: Option<models::InferenceLock>,
+) -> Result<bool> {
+    use crate::engine::timeshift::{
+        BYTES_PER_FRAME, DECIMATION, Downsampler, ReadResult, align_down_decimation,
+        align_up_decimation, encode_framed_chunk,
+    };
+
+    let delay_secs = feed.delay_secs;
+    let max_lag_ms = (u64::from(config.settings.subtitles.sync_delay_secs) + 15).max(30) * 1000;
+    let worker = crate::process::spawn_owned(command)?;
+    let mut children = OwnedChildren {
+        worker,
+        ffmpeg: None,
+        _lock: lock,
+        _inference: inference,
+    };
+    let stderr = crate::process::drain(children.worker.stderr.take().unwrap(), 16384);
+    let (receiver, reader) = spawn_event_reader(children.worker.stdout.take().unwrap());
+    let started = Instant::now();
+    let mut ready = false;
+    let mut decoding = None::<Instant>;
+    let mut pump = None;
+    let pump_stop = Arc::new(AtomicBool::new(false));
+    let result = (|| -> Result<bool> {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            ensure!(
+                ready || started.elapsed() < Duration::from_secs(90),
+                "speech model loading timed out"
+            );
+            ensure!(
+                decoding.is_none_or(|t| t.elapsed() < Duration::from_secs(60)),
+                "speech inference timed out"
+            );
+            let incoming = match receiver.recv_timeout(Duration::from_millis(25)) {
+                Ok(event) => Some(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("speech worker closed its output; run radio subtitles doctor")
+                }
+            };
+            if let Some(event) = incoming {
+                let event = event.map_err(anyhow::Error::msg)?;
+                ensure!(
+                    event.v == 1 && event.epoch == epoch,
+                    "speech protocol version or epoch mismatch"
+                );
+                match event.kind.as_str() {
+                    "ready" if !ready => {
+                        ready = true;
+                        send(
+                            &sender,
+                            Notice::Message(
+                                crate::t!("subtitle_synced_listening", "delay" => delay_secs),
+                            ),
+                        );
+                        let mut output = children.worker.stdin.take().unwrap();
+                        let ring = feed.ring.clone();
+                        let playback_frame = feed.playback_frame.clone();
+                        let stop = pump_stop.clone();
+                        let cancel_p = cancel.clone();
+                        pump = Some(thread::spawn(move || {
+                            use std::io::Write;
+                            let mut cursor = align_down_decimation(
+                                playback_frame
+                                    .load(Ordering::Acquire)
+                                    .max(ring.oldest_frame()),
+                            );
+                            let mut raw = vec![0u8; SYNC_ASR_CHUNK_FRAMES * BYTES_PER_FRAME];
+                            let mut downsampler = Downsampler::new();
+                            let mut mono = Vec::with_capacity(SYNC_ASR_CHUNK_FRAMES / 3);
+                            let mut wire = Vec::with_capacity(12 + (SYNC_ASR_CHUNK_FRAMES / 3) * 4);
+                            while !stop.load(Ordering::Relaxed) && !cancel_p.load(Ordering::Relaxed)
+                            {
+                                match ring.read_frames(
+                                    cursor,
+                                    &mut raw,
+                                    SYNC_ASR_CHUNK_FRAMES,
+                                    Duration::from_millis(40),
+                                    &stop,
+                                ) {
+                                    ReadResult::Data(frames) => {
+                                        let aligned = align_down_decimation(frames as u64) as usize;
+                                        if aligned == 0 {
+                                            thread::sleep(Duration::from_millis(5));
+                                            continue;
+                                        }
+                                        let start_sample = cursor / DECIMATION;
+                                        downsampler.process_stereo_s16le(
+                                            &raw[..aligned * BYTES_PER_FRAME],
+                                            &mut mono,
+                                        );
+                                        if !mono.is_empty() {
+                                            encode_framed_chunk(start_sample, &mono, &mut wire);
+                                            if output.write_all(&wire).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        cursor = cursor.saturating_add(aligned as u64);
+                                    }
+                                    ReadResult::Overflow { oldest_frame, .. } => {
+                                        let target = oldest_frame
+                                            .max(playback_frame.load(Ordering::Acquire));
+                                        cursor = align_up_decimation(target);
+                                        downsampler.reset();
+                                    }
+                                    ReadResult::Timeout => {}
+                                    ReadResult::Eof | ReadResult::Cancelled => {
+                                        let _ = output.write_all(&[0u8; 12]);
+                                        break;
+                                    }
+                                }
+                            }
+                        }));
+                    }
+                    "decoding" => {
+                        decoding = Some(Instant::now());
+                        send(
+                            &sender,
+                            Notice::Message(
+                                crate::t!("subtitle_synced_decoding", "delay" => delay_secs),
+                            ),
+                        );
+                    }
+                    "listening" => {
+                        decoding = None;
+                        send(
+                            &sender,
+                            Notice::Message(
+                                crate::t!("subtitle_synced_listening", "delay" => delay_secs),
+                            ),
+                        );
+                    }
+                    "segment" => {
+                        ensure!(
+                            event.end_ms >= event.start_ms
+                                && event.end_ms - event.start_ms <= 20000,
+                            "invalid speech segment time range"
+                        );
+                        if event.lag_ms <= max_lag_ms {
+                            let text = crate::clean_text(&event.text);
+                            if !text.trim().is_empty() {
+                                send(
+                                    &sender,
+                                    Notice::Segment(Segment {
+                                        epoch,
+                                        start_ms: event.start_ms,
+                                        end_ms: event.end_ms.max(event.start_ms.saturating_add(1)),
+                                        text,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    "gap" => send(&sender, Notice::Message(crate::t!("subtitle_gap").into())),
+                    "done" => {
+                        ensure!(ready, "speech worker finished before ready");
+                        return Ok(true);
+                    }
+                    _ => bail!("unexpected speech protocol event"),
+                }
+            }
+        }
+    })();
+    pump_stop.store(true, Ordering::Relaxed);
+    feed.ring.notify();
+    drop(children);
+    drop(receiver);
+    let _ = reader.join();
+    if let Some(pump) = pump {
+        let _ = pump.join();
+    }
+    let diagnostics = stderr.join().unwrap_or_default();
+    if !diagnostics.is_empty() {
+        return result.map_err(|e| {
+            e.context(crate::clean_text(&crate::redact::urls(
+                &String::from_utf8_lossy(&diagnostics),
+            )))
+        });
+    }
+    result
 }
 
 fn run(
@@ -723,7 +1214,7 @@ fn run_processes_with_inference(
     let mut children = OwnedChildren {
         worker,
         ffmpeg: None,
-        _lock: lock,
+        _lock: Some(lock),
         _inference: inference,
     };
     let stderr = crate::process::drain(children.worker.stderr.take().unwrap(), 16384);

@@ -1,7 +1,88 @@
 use super::status::{PlaybackTarget, SourceKind};
+use super::timeshift;
 use super::*;
 use crate::podcast::direct::Playlist;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+enum TimeshiftPhase {
+    StartingIngest(Background<timeshift::TimeshiftIngest>),
+    Connecting,
+    Prebuffering,
+    StartingPlayer {
+        initial_volume: u8,
+        task: Background<(Player, std::process::ChildStdin)>,
+    },
+    Playing,
+}
+
+pub(super) struct TimeshiftSession {
+    ingest_id: u64,
+    timeline_epoch: u64,
+    tuning: timeshift::TimeshiftTuning,
+    delay_secs: u8,
+    origin_frame: u64,
+    playback_frame: Arc<AtomicU64>,
+    ingest: Option<timeshift::TimeshiftIngest>,
+    ring: Option<Arc<timeshift::SharedRing>>,
+    feeder: Option<timeshift::PlaybackFeeder>,
+    phase: TimeshiftPhase,
+    pause_overflowed: bool,
+    overflow_resumed_notice: bool,
+}
+
+impl TimeshiftSession {
+    fn is_pause_overflowed(&self) -> bool {
+        self.pause_overflowed
+            || self
+                .feeder
+                .as_ref()
+                .is_some_and(timeshift::PlaybackFeeder::is_overflowed)
+    }
+
+    fn buffering_progress(&self) -> Option<(u64, u64)> {
+        if !matches!(
+            self.phase,
+            TimeshiftPhase::StartingIngest(_)
+                | TimeshiftPhase::Connecting
+                | TimeshiftPhase::Prebuffering
+                | TimeshiftPhase::StartingPlayer { .. }
+        ) {
+            return None;
+        }
+        let written = self.ring.as_ref().map_or(0, |ring| {
+            ring.written_frames().saturating_sub(self.origin_frame)
+        });
+        let done = (written / u64::from(timeshift::PLAYBACK_RATE)).min(u64::from(self.delay_secs));
+        Some((done, u64::from(self.delay_secs)))
+    }
+
+    fn feed(&self, generation: u64) -> Option<timeshift::SyncedAudioFeed> {
+        let ring = self.ring.as_ref()?.clone();
+        Some(timeshift::SyncedAudioFeed {
+            generation,
+            ingest_id: self.ingest_id,
+            timeline_epoch: self.timeline_epoch,
+            ring,
+            playback_frame: self.playback_frame.clone(),
+            origin_frame: self.origin_frame,
+            delay_secs: self.delay_secs,
+        })
+    }
+
+    fn cancel_background(&self) {
+        if let Some(feeder) = &self.feeder {
+            feeder.stop();
+        }
+        if let Some(ingest) = &self.ingest {
+            ingest.cancel();
+        }
+        match &self.phase {
+            TimeshiftPhase::StartingIngest(task) => task.cancel(),
+            TimeshiftPhase::StartingPlayer { task, .. } => task.cancel(),
+            _ => {}
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum SleepTimer {
@@ -245,6 +326,11 @@ pub(super) struct PlaybackController {
     pub(super) click_task: Option<Background<()>>,
     pub(super) player: Option<Player>,
     pub(super) player_start: Option<(u64, u8, Background<Player>)>,
+    pub(super) timeshift: Option<TimeshiftSession>,
+    pub(super) delayed_pipeline: bool,
+    pub(super) next_ingest_id: u64,
+    #[cfg(test)]
+    pub(super) timeshift_tuning_override: Option<timeshift::TimeshiftTuning>,
     pub(super) retiring: Vec<Background<()>>,
     pub(super) url: String,
     pub(super) candidates: VecDeque<String>,
@@ -265,6 +351,12 @@ pub(super) struct PlaybackController {
 }
 
 type ResolvedUrl = (String, Option<Playlist>);
+
+pub(super) struct SyncedAudioState {
+    pub(super) feed: timeshift::SyncedAudioFeed,
+    pub(super) buffering: Option<(u64, u64)>,
+    pub(super) overflow_notice: bool,
+}
 
 impl PlaybackController {
     pub(super) fn new(initial_volume: u8) -> Self {
@@ -288,6 +380,11 @@ impl PlaybackController {
             click_task: None,
             player: None,
             player_start: None,
+            timeshift: None,
+            delayed_pipeline: false,
+            next_ingest_id: 0,
+            #[cfg(test)]
+            timeshift_tuning_override: None,
             retiring: vec![],
             url: String::new(),
             candidates: VecDeque::new(),
@@ -314,6 +411,94 @@ impl PlaybackController {
             url: &self.url,
             source_kind: self.source_kind,
         }
+    }
+
+    pub(super) fn is_live_radio_kind(&self) -> bool {
+        matches!(
+            self.source_kind,
+            SourceKind::Catalog | SourceKind::Ephemeral
+        )
+    }
+
+    pub(super) fn is_live_radio_active(&self) -> bool {
+        self.is_live_radio_kind()
+            && !self.url.is_empty()
+            && (self.player.is_some()
+                || self.player_start.is_some()
+                || self.timeshift.is_some()
+                || self.reconnect_due.is_some())
+    }
+
+    pub(super) fn timeshift_active(&self) -> bool {
+        self.timeshift.is_some() || self.delayed_pipeline
+    }
+
+    pub(super) fn synced_audio_state(&self) -> Option<SyncedAudioState> {
+        let ts = self.timeshift.as_ref()?;
+        let feed = ts.feed(self.generation)?;
+        let buffering = ts.buffering_progress();
+        let overflow_notice = ts.pause_overflowed || ts.overflow_resumed_notice;
+        Some(SyncedAudioState {
+            feed,
+            buffering,
+            overflow_notice,
+        })
+    }
+
+    pub(super) fn enter_delayed_sync(&mut self, session: &mut Session) -> Result<()> {
+        if !self.is_live_radio_active() || self.timeshift.is_some() {
+            return Ok(());
+        }
+        self.delayed_pipeline = true;
+        self.reconnect_due = None;
+        self.retire_player(session);
+        session.status.title.clear();
+        self.start_url(session)?;
+        let delay = session.config.settings.subtitles.sync_delay_secs;
+        session.status.message = crate::t!("playback_sync_entering", "delay" => delay);
+        Ok(())
+    }
+
+    pub(super) fn exit_delayed_sync(&mut self, session: &mut Session) -> Result<()> {
+        self.delayed_pipeline = false;
+        if self.timeshift.is_none() {
+            return Ok(());
+        }
+        self.reconnect_due = None;
+        self.retire_player(session);
+        session.status.title.clear();
+        self.start_url(session)?;
+        session.status.message = crate::t!("playback_sync_exiting").into();
+        Ok(())
+    }
+
+    pub(super) fn update_sync_delay(&mut self, delay_secs: u8) {
+        if let Some(ts) = self.timeshift.as_mut() {
+            ts.delay_secs = delay_secs;
+            #[cfg(test)]
+            if self.timeshift_tuning_override.is_some() {
+                return;
+            }
+            ts.tuning.delay_frames = timeshift::secs_to_frames(u64::from(delay_secs));
+        }
+    }
+
+    fn effective_timeshift_tuning(&self, session: &Session) -> timeshift::TimeshiftTuning {
+        #[cfg(test)]
+        if let Some(tuning) = self.timeshift_tuning_override {
+            return tuning;
+        }
+        timeshift::TimeshiftTuning::from_delay_secs(
+            session.config.settings.subtitles.sync_delay_secs,
+        )
+    }
+
+    fn should_use_timeshift(&self, session: &Session) -> bool {
+        self.is_live_radio_kind()
+            && (self.delayed_pipeline
+                || (session.config.settings.subtitles.sync
+                    == crate::config::SubtitleSyncMode::Delayed
+                    && session.subtitles.snapshot.enabled))
     }
 
     pub(super) fn set_sleep(&mut self, session: &mut Session, value: &str) -> Result<()> {
@@ -647,6 +832,7 @@ impl PlaybackController {
         self.generation = self.generation.wrapping_add(1);
         session.subtitles.clear();
         self.refresh_task = None;
+        self.delayed_pipeline = false;
         recording.stop_recording(session, None)?;
         self.retire_player(session);
         self.tried.clear();
@@ -686,6 +872,9 @@ impl PlaybackController {
     }
 
     fn start_url(&mut self, session: &mut Session) -> Result<()> {
+        if self.should_use_timeshift(session) {
+            return self.start_timeshift_url(session);
+        }
         self.loaded = false;
         self.seek = EpisodeSeek::from_position(self.episode.as_ref().map_or(0, |e| e.position_ms));
         let episode = matches!(
@@ -749,6 +938,330 @@ impl PlaybackController {
         } else {
             PlaybackState::Connecting
         };
+        Ok(())
+    }
+
+    fn start_timeshift_url(&mut self, session: &mut Session) -> Result<()> {
+        self.delayed_pipeline = true;
+        self.loaded = false;
+        self.seek = EpisodeSeek::Idle;
+        session.artwork.cancel();
+        let artwork_done = session.artwork.completion();
+        self.volume.reset_player();
+        let requested_volume = self.volume.requested();
+        session.config.settings.volume = requested_volume;
+        let stationuuid = session
+            .status
+            .station
+            .as_ref()
+            .map(|station| station.stationuuid.clone())
+            .unwrap_or_default();
+        self.next_ingest_id = self.next_ingest_id.wrapping_add(1).max(1);
+        let ingest_id = self.next_ingest_id;
+        let delay_secs = session.config.settings.subtitles.sync_delay_secs;
+        let tuning = self.effective_timeshift_tuning(session);
+        let url = self.url.clone();
+        let config = session.config.clone();
+
+        let (ingest, ring, phase) = if session.background_media {
+            let task = Background::start("radio-timeshift-start", move |cancel| {
+                super::artwork::wait_for_handoff(
+                    artwork_done.as_deref(),
+                    super::artwork::handoff_deadline(&config),
+                    &cancel,
+                )?;
+                timeshift::TimeshiftIngest::start(&config, &url, &stationuuid, tuning)
+            })?;
+            (None, None, TimeshiftPhase::StartingIngest(task))
+        } else {
+            let ingest = timeshift::TimeshiftIngest::start(&config, &url, &stationuuid, tuning)?;
+            let ring = ingest.ring();
+            (Some(ingest), Some(ring), TimeshiftPhase::Connecting)
+        };
+
+        self.timeshift = Some(TimeshiftSession {
+            ingest_id,
+            timeline_epoch: 1,
+            tuning,
+            delay_secs,
+            origin_frame: 0,
+            playback_frame: Arc::new(AtomicU64::new(0)),
+            ingest,
+            ring,
+            feeder: None,
+            phase,
+            pause_overflowed: false,
+            overflow_resumed_notice: false,
+        });
+        session.status.muted = false;
+        self.started = Instant::now();
+        self.confirmed = false;
+        session.status.message = crate::t!("playback_connecting").into();
+        session.status.playback_state = if self.reconnect_attempts > 0 {
+            PlaybackState::Reconnecting {
+                attempt: self.reconnect_attempts,
+            }
+        } else {
+            PlaybackState::Connecting
+        };
+        Ok(())
+    }
+
+    fn spawn_timeshift_player(&mut self, session: &mut Session) -> Result<()> {
+        let Some(ts) = self.timeshift.as_mut() else {
+            return Ok(());
+        };
+        let requested_volume = self.volume.requested();
+        session.config.settings.volume = requested_volume;
+        self.volume.reset_player();
+        if session.background_media {
+            let config = session.config.clone();
+            let task = Background::start("radio-rawaudio-player-start", move |cancel| {
+                Player::start_rawaudio(
+                    &config,
+                    &cancel,
+                    timeshift::PLAYBACK_RATE,
+                    timeshift::PLAYBACK_CHANNELS,
+                    timeshift::PLAYBACK_FORMAT,
+                )
+            })?;
+            ts.phase = TimeshiftPhase::StartingPlayer {
+                initial_volume: requested_volume,
+                task,
+            };
+        } else {
+            let (player, stdin) = Player::start_rawaudio(
+                &session.config,
+                &session.stop,
+                timeshift::PLAYBACK_RATE,
+                timeshift::PLAYBACK_CHANNELS,
+                timeshift::PLAYBACK_FORMAT,
+            )?;
+            let ring = ts.ring.as_ref().unwrap().clone();
+            ts.feeder = Some(timeshift::PlaybackFeeder::start(
+                ring,
+                ts.origin_frame,
+                stdin,
+            ));
+            ts.phase = TimeshiftPhase::Playing;
+            self.player = Some(player);
+            self.started = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn retire_only_mpv_and_feeder(&mut self, session: &mut Session) {
+        self.volume.reset_player();
+        let feeder = self.timeshift.as_mut().and_then(|ts| ts.feeder.take());
+        let player = self.player.take();
+        if let Some(feeder) = &feeder {
+            feeder.stop();
+        }
+        if feeder.is_some() || player.is_some() {
+            if session.background_media {
+                let lock = session._lock.clone();
+                if let Ok(task) = Background::start("radio-timeshift-swap", move |_| {
+                    let _lock = lock;
+                    drop(feeder);
+                    drop(player);
+                    Ok(())
+                }) {
+                    self.retiring.push(task);
+                }
+            } else {
+                drop(feeder);
+                drop(player);
+            }
+        }
+    }
+
+    fn jump_timeshift_to_live_delay(&mut self, session: &mut Session) -> Result<()> {
+        let Some(ring) = self
+            .timeshift
+            .as_ref()
+            .and_then(|ts| ts.ring.as_ref().cloned())
+        else {
+            return Ok(());
+        };
+        let (delay_frames, delay_secs) = {
+            let ts = self.timeshift.as_ref().unwrap();
+            (ts.tuning.delay_frames, ts.delay_secs)
+        };
+        self.retire_only_mpv_and_feeder(session);
+        let snap = ring.snapshot();
+        let new_origin = timeshift::align_down_decimation(
+            snap.written_frames
+                .saturating_sub(delay_frames)
+                .max(snap.oldest_frame),
+        );
+        if let Some(ts) = self.timeshift.as_mut() {
+            ts.origin_frame = new_origin;
+            ts.timeline_epoch = ts.timeline_epoch.wrapping_add(1);
+            ts.playback_frame.store(new_origin, Ordering::Release);
+            ts.pause_overflowed = false;
+            ts.overflow_resumed_notice = true;
+        }
+        let next_title = ring.title_at_frame(new_origin).unwrap_or_default();
+        if session.status.title != next_title {
+            session.artwork.cancel();
+            session.status.title = next_title;
+        }
+        self.confirmed = false;
+        session.status.playback_state = PlaybackState::Connecting;
+        session.status.message = crate::t!("playback_sync_overflow_resumed", "delay" => delay_secs);
+        self.spawn_timeshift_player(session)
+    }
+
+    fn tick_timeshift(
+        &mut self,
+        session: &mut Session,
+        recording: &mut RecordingController,
+    ) -> Result<()> {
+        if self.timeshift.is_none() {
+            return Ok(());
+        }
+        enum Action {
+            None,
+            IngestReady(timeshift::TimeshiftIngest),
+            IngestError(anyhow::Error),
+            StreamFailed(String),
+            StartPlayer,
+            PlayerReady(u8, Player, std::process::ChildStdin),
+            PlayerFailed(anyhow::Error),
+            PauseOverflowed(u8),
+            JumpToLiveDelay,
+        }
+        let playback_timeout = Duration::from_secs(session.config.settings.playback_timeout_secs);
+        let action = {
+            let ts = self.timeshift.as_mut().unwrap();
+            match &ts.phase {
+                TimeshiftPhase::StartingIngest(task) => match task.poll() {
+                    Some(Ok(ingest)) => Action::IngestReady(ingest),
+                    Some(Err(err)) => Action::IngestError(err),
+                    None => Action::None,
+                },
+                TimeshiftPhase::Connecting => {
+                    let snap = ts.ingest.as_ref().unwrap().snapshot();
+                    if snap.first_audio_at.is_some() {
+                        ts.phase = TimeshiftPhase::Prebuffering;
+                        Action::None
+                    } else if snap.eof {
+                        let detail = snap.error.unwrap_or_else(
+                            || crate::t!("playback_stream_ended", "reason" => "eof"),
+                        );
+                        Action::StreamFailed(detail)
+                    } else if ts.ingest.as_ref().unwrap().started_at().elapsed() > playback_timeout
+                    {
+                        Action::StreamFailed(crate::t!("playback_timeout").into())
+                    } else {
+                        Action::None
+                    }
+                }
+                TimeshiftPhase::Prebuffering => {
+                    let snap = ts.ingest.as_ref().unwrap().snapshot();
+                    let buffered = snap.written_frames.saturating_sub(ts.origin_frame);
+                    let done = (buffered / u64::from(timeshift::PLAYBACK_RATE))
+                        .min(u64::from(ts.delay_secs));
+                    session.status.message = crate::t!("playback_buffering_sync", "done" => done, "total" => ts.delay_secs);
+                    if buffered >= ts.tuning.delay_frames || (snap.eof && buffered > 0) {
+                        Action::StartPlayer
+                    } else if snap.eof {
+                        let detail = snap.error.unwrap_or_else(
+                            || crate::t!("playback_stream_ended", "reason" => "eof"),
+                        );
+                        Action::StreamFailed(detail)
+                    } else if snap
+                        .last_audio_at
+                        .is_some_and(|last| last.elapsed() > playback_timeout)
+                    {
+                        Action::StreamFailed(crate::t!("playback_timeout").into())
+                    } else {
+                        Action::None
+                    }
+                }
+                TimeshiftPhase::StartingPlayer {
+                    initial_volume,
+                    task,
+                } => match task.poll() {
+                    Some(Ok((player, stdin))) => {
+                        Action::PlayerReady(*initial_volume, player, stdin)
+                    }
+                    Some(Err(err)) => Action::PlayerFailed(err),
+                    None => Action::None,
+                },
+                TimeshiftPhase::Playing => {
+                    let overflowed = ts
+                        .feeder
+                        .as_ref()
+                        .is_some_and(timeshift::PlaybackFeeder::is_overflowed);
+                    if overflowed {
+                        if session.status.paused() {
+                            if !ts.pause_overflowed {
+                                ts.pause_overflowed = true;
+                                Action::PauseOverflowed(ts.delay_secs)
+                            } else {
+                                Action::None
+                            }
+                        } else {
+                            Action::JumpToLiveDelay
+                        }
+                    } else {
+                        Action::None
+                    }
+                }
+            }
+        };
+        match action {
+            Action::None => {}
+            Action::IngestReady(ingest) => {
+                if let Some(ts) = self.timeshift.as_mut() {
+                    ts.ring = Some(ingest.ring());
+                    ts.ingest = Some(ingest);
+                    ts.phase = TimeshiftPhase::Connecting;
+                }
+            }
+            Action::IngestError(error) => {
+                self.stream_failed(session, recording, &format!("{error:#}"))?;
+            }
+            Action::StreamFailed(reason) => {
+                self.stream_failed(session, recording, &reason)?;
+            }
+            Action::StartPlayer => {
+                if let Err(error) = self.spawn_timeshift_player(session) {
+                    self.player_failed(session, recording, error)?;
+                }
+            }
+            Action::PlayerReady(initial_volume, mut player, stdin) => {
+                let target = self.volume.requested();
+                if target != initial_volume {
+                    let id = player.set_volume(target)?;
+                    self.volume.sent(id, Instant::now());
+                }
+                if let Some(ts) = self.timeshift.as_mut() {
+                    let ring = ts.ring.as_ref().unwrap().clone();
+                    ts.feeder = Some(timeshift::PlaybackFeeder::start(
+                        ring,
+                        ts.origin_frame,
+                        stdin,
+                    ));
+                    ts.phase = TimeshiftPhase::Playing;
+                }
+                self.player = Some(player);
+                self.started = Instant::now();
+            }
+            Action::PlayerFailed(error) => {
+                self.player_failed(session, recording, error)?;
+            }
+            Action::PauseOverflowed(delay_secs) => {
+                session.status.message =
+                    crate::t!("playback_sync_overflow_paused", "delay" => delay_secs);
+            }
+            Action::JumpToLiveDelay => {
+                if let Err(error) = self.jump_timeshift_to_live_delay(session) {
+                    self.player_failed(session, recording, error)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -910,6 +1423,7 @@ impl PlaybackController {
                 self.player_failed(session, recording, error)?;
             }
         }
+        self.tick_timeshift(session, recording)?;
         if let Some(player) = self.player.as_mut() {
             let events = player.poll();
             match events {
@@ -1015,6 +1529,22 @@ impl PlaybackController {
                                         .save_preference("pref_volume", &reconciled.to_string())?;
                                 }
                             }
+                            Event::Position(Some(pos_ms)) if self.timeshift.is_some() => {
+                                if let Some(ts) = self.timeshift.as_ref() {
+                                    let abs_frame = ts.origin_frame.saturating_add(
+                                        pos_ms.saturating_mul(u64::from(timeshift::PLAYBACK_RATE))
+                                            / 1000,
+                                    );
+                                    ts.playback_frame.store(abs_frame, Ordering::Release);
+                                    if let Some(ring) = &ts.ring
+                                        && let Some(title) = ring.title_at_frame(abs_frame)
+                                        && session.status.title != title
+                                    {
+                                        session.artwork.cancel();
+                                        session.status.title = title;
+                                    }
+                                }
+                            }
                             Event::Loaded
                             | Event::Position(_)
                             | Event::Duration(_)
@@ -1033,9 +1563,30 @@ impl PlaybackController {
                                 self.reconnect_due = None;
                                 // A seek can emit playback-restart while mpv remains
                                 // paused. Only the pause property changes that state.
+                                let keep_overflow_notice =
+                                    self.timeshift.as_mut().is_some_and(|ts| {
+                                        std::mem::take(&mut ts.overflow_resumed_notice)
+                                    });
                                 if !self.confirmed || !session.status.paused() {
                                     session.status.playback_state = PlaybackState::Playing;
-                                    session.status.message = crate::t!("playback_playing").into();
+                                    if !keep_overflow_notice {
+                                        session.status.message =
+                                            crate::t!("playback_playing").into();
+                                    }
+                                }
+                                if let Some(ts) = self.timeshift.as_ref()
+                                    && let Some(ring) = &ts.ring
+                                {
+                                    let frame = ts
+                                        .playback_frame
+                                        .load(Ordering::Acquire)
+                                        .max(ts.origin_frame);
+                                    if let Some(title) = ring.title_at_frame(frame)
+                                        && session.status.title != title
+                                    {
+                                        session.artwork.cancel();
+                                        session.status.title = title;
+                                    }
                                 }
                                 if !self.confirmed {
                                     self.confirmed = true;
@@ -1082,6 +1633,22 @@ impl PlaybackController {
                             Event::Paused(paused) => {
                                 if paused && self.session_started {
                                     self.save_episode(session, false)?;
+                                }
+                                if let Some(ts) = self.timeshift.as_ref()
+                                    && let Some(feeder) = &ts.feeder
+                                {
+                                    feeder.set_paused(paused);
+                                }
+                                if !paused
+                                    && self
+                                        .timeshift
+                                        .as_ref()
+                                        .is_some_and(TimeshiftSession::is_pause_overflowed)
+                                {
+                                    if let Err(error) = self.jump_timeshift_to_live_delay(session) {
+                                        self.player_failed(session, recording, error)?;
+                                    }
+                                    break;
                                 }
                                 if self.confirmed {
                                     session.status.playback_state = if paused {
@@ -1194,6 +1761,20 @@ impl PlaybackController {
         if self.seek.resuming() {
             bail!(crate::podcast::error(crate::t!("podcast_no_seek")));
         }
+        if session.status.paused()
+            && self
+                .timeshift
+                .as_ref()
+                .is_some_and(TimeshiftSession::is_pause_overflowed)
+        {
+            return self.jump_timeshift_to_live_delay(session);
+        }
+        if !session.status.paused()
+            && let Some(ts) = self.timeshift.as_ref()
+            && let Some(feeder) = &ts.feeder
+        {
+            feeder.set_paused(true);
+        }
         self.save_episode(session, false)?;
         self.player
             .as_mut()
@@ -1247,6 +1828,21 @@ impl PlaybackController {
                 self.retiring.push(cleanup);
             }
         }
+        if let Some(timeshift) = self.timeshift.take() {
+            timeshift.cancel_background();
+            if session.background_media {
+                let lock = session._lock.clone();
+                if let Ok(task) = Background::start("radio-timeshift-stop", move |_| {
+                    let _lock = lock;
+                    drop(timeshift);
+                    Ok(())
+                }) {
+                    self.retiring.push(task);
+                }
+            } else {
+                drop(timeshift);
+            }
+        }
         if let Some(player) = self.player.take() {
             if session.background_media {
                 let lock = session._lock.clone();
@@ -1276,6 +1872,7 @@ impl PlaybackController {
         self.reconnect_window.clear();
         self.generation = self.generation.wrapping_add(1);
         self.refresh_task = None;
+        self.delayed_pipeline = false;
         self.retire_player(session);
         self.session_started = false;
         self.confirmed = false;

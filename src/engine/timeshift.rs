@@ -15,7 +15,6 @@ use std::{
 };
 
 pub(crate) const PLAYBACK_RATE: u32 = 48_000;
-pub(crate) const ASR_RATE: u32 = 16_000;
 pub(crate) const DECIMATION: u64 = 3;
 pub(crate) const PLAYBACK_CHANNELS: &str = "stereo";
 pub(crate) const PLAYBACK_FORMAT: &str = "s16le";
@@ -100,7 +99,6 @@ pub(crate) struct RingSnapshot {
     pub last_audio_at: Option<Instant>,
     pub eof: bool,
     pub error: Option<String>,
-    pub cancelled: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -129,17 +127,15 @@ struct RingState {
 }
 
 pub(crate) struct SharedRing {
-    ingest_id: u64,
     state: Mutex<RingState>,
     changed: Condvar,
 }
 
 impl SharedRing {
-    pub(crate) fn new(capacity_frames: u64, ingest_id: u64) -> Arc<Self> {
+    pub(crate) fn new(capacity_frames: u64) -> Arc<Self> {
         let capacity_frames = capacity_frames.max(1);
         let byte_len = (capacity_frames as usize).saturating_mul(BYTES_PER_FRAME);
         Arc::new(Self {
-            ingest_id,
             state: Mutex::new(RingState {
                 buf: vec![0u8; byte_len],
                 capacity_frames,
@@ -154,10 +150,6 @@ impl SharedRing {
             }),
             changed: Condvar::new(),
         })
-    }
-
-    pub(crate) fn ingest_id(&self) -> u64 {
-        self.ingest_id
     }
 
     /// Non-blocking write of complete 48kHz stereo `s16le` frames.
@@ -272,7 +264,6 @@ impl SharedRing {
             last_audio_at: state.last_audio_at,
             eof: state.eof,
             error: state.error.clone(),
-            cancelled: state.cancelled,
         }
     }
 
@@ -376,7 +367,7 @@ impl Downsampler {
         out.clear();
         let frames = bytes.len() / BYTES_PER_FRAME;
         out.reserve(frames / (DECIMATION as usize) + 1);
-        for chunk in bytes.chunks_exact(BYTES_PER_FRAME) {
+        for chunk in bytes.as_chunks::<BYTES_PER_FRAME>().0 {
             let left = i16::from_le_bytes([chunk[0], chunk[1]]) as f32;
             let right = i16::from_le_bytes([chunk[2], chunk[3]]) as f32;
             let mono = ((left + right) * 0.5) / 32768.0;
@@ -465,11 +456,10 @@ impl TimeshiftIngest {
         config: &Config,
         url: &str,
         stationuuid: &str,
-        ingest_id: u64,
         tuning: TimeshiftTuning,
     ) -> Result<Self> {
         let asiafm_patch = crate::player::asiafm::enabled(&config.settings, stationuuid, url);
-        let ring = SharedRing::new(tuning.ring_capacity_frames(), ingest_id);
+        let ring = SharedRing::new(tuning.ring_capacity_frames());
         let stop = Arc::new(AtomicBool::new(false));
         let mut command = Command::new(&config.settings.ffmpeg);
         command.args([
@@ -727,7 +717,7 @@ mod tests {
 
     #[test]
     fn ring_buffer_wraps_and_detects_overflow_without_blocking_writer() {
-        let ring = SharedRing::new(10, 1);
+        let ring = SharedRing::new(10);
         let stop = AtomicBool::new(false);
         // Write 8 frames with distinct stereo values.
         let mut first = Vec::new();
@@ -844,7 +834,7 @@ mod tests {
             None
         );
 
-        let ring = SharedRing::new(1000, 1);
+        let ring = SharedRing::new(1000);
         assert_eq!(ring.title_at_frame(0), None);
         ring.push_pcm(&vec![0u8; 100 * BYTES_PER_FRAME]);
         ring.push_title("Song A".into());
@@ -924,7 +914,7 @@ mod tests {
             pause_buffer_frames: secs_to_frames(5),
             pace_readrate: false,
         };
-        let ingest = TimeshiftIngest::start(&config, &server.url, "", 1, tuning).unwrap();
+        let ingest = TimeshiftIngest::start(&config, &server.url, "", tuning).unwrap();
         let ring = ingest.ring();
 
         // Wait for ingest to finish decoding all ~3s of audio while NO ASR reader touches the ring.

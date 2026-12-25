@@ -298,7 +298,10 @@ pub(super) enum Command {
     },
     Subtitles(String),
     SubtitleModel(String),
-    SubtitleSync(Option<crate::config::SubtitleSyncMode>),
+    SubtitleSync {
+        mode: Option<crate::config::SubtitleSyncMode>,
+        enable_subtitles: bool,
+    },
     SubtitleSyncDelay(u8),
     LocateEpisode {
         id: String,
@@ -524,15 +527,23 @@ pub(super) fn parse(
                 {
                     Ok(Parsed::Worker(Command::Subtitles(words[1].clone())))
                 }
-                Some("sync") if words.len() == 2 => Ok(Parsed::Worker(Command::SubtitleSync(None))),
+                Some("sync") if words.len() == 2 => Ok(Parsed::Worker(Command::SubtitleSync {
+                    mode: None,
+                    enable_subtitles: true,
+                })),
                 Some("sync") if words.len() == 3 => match words[2].as_str() {
-                    "delayed" | "on" => Ok(Parsed::Worker(Command::SubtitleSync(Some(
-                        crate::config::SubtitleSyncMode::Delayed,
-                    )))),
-                    "off" => Ok(Parsed::Worker(Command::SubtitleSync(Some(
-                        crate::config::SubtitleSyncMode::Off,
-                    )))),
-                    "toggle" => Ok(Parsed::Worker(Command::SubtitleSync(None))),
+                    "delayed" | "on" => Ok(Parsed::Worker(Command::SubtitleSync {
+                        mode: Some(crate::config::SubtitleSyncMode::Delayed),
+                        enable_subtitles: true,
+                    })),
+                    "off" => Ok(Parsed::Worker(Command::SubtitleSync {
+                        mode: Some(crate::config::SubtitleSyncMode::Off),
+                        enable_subtitles: false,
+                    })),
+                    "toggle" => Ok(Parsed::Worker(Command::SubtitleSync {
+                        mode: None,
+                        enable_subtitles: true,
+                    })),
                     _ => bail!(crate::t!("subtitle_usage")),
                 },
                 _ => bail!(crate::t!("subtitle_usage")),
@@ -573,7 +584,10 @@ pub(super) fn parse(
                     "delayed" => crate::config::SubtitleSyncMode::Delayed,
                     _ => bail!(crate::t!("command_usage_set")),
                 };
-                return Ok(Parsed::Worker(Command::SubtitleSync(Some(mode))));
+                return Ok(Parsed::Worker(Command::SubtitleSync {
+                    mode: Some(mode),
+                    enable_subtitles: false,
+                }));
             }
             "subtitles.sync_delay_secs" => {
                 let delay = words[2]
