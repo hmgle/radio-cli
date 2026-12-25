@@ -560,7 +560,8 @@ pub(crate) fn apply_page_translation(
     page: &mut TranscriptPage,
     query: &TranscriptQuery,
     stop: &Arc<AtomicBool>,
-    prepare_epoch: impl FnOnce() -> Result<i64>,
+    acquire_inference_and_prepare: impl FnOnce()
+        -> Result<(crate::translate::models::InferenceLock, i64)>,
     verify_before_commit: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     let mode = query.effective_translation_mode(config)?;
@@ -584,7 +585,7 @@ pub(crate) fn apply_page_translation(
         direction,
         query.translate,
         stop,
-        prepare_epoch,
+        acquire_inference_and_prepare,
         verify_before_commit,
     )?;
     page.translation_pack = result.pack.map(|p| p.as_str());
@@ -673,14 +674,19 @@ pub(crate) fn query_recording_transcript(
             query,
             stop,
             || {
+                crate::error::check_cancelled(stop)?;
                 validate_recording()?;
-                crate::translate::cache::prepare_item(
+                let inf_lock = crate::translate::models::acquire_inference(config)?;
+                crate::error::check_cancelled(stop)?;
+                validate_recording()?;
+                let epoch = crate::translate::cache::prepare_item(
                     config,
                     "recording",
                     &record.id,
                     &media_fp,
                     &sv,
-                )
+                )?;
+                Ok((inf_lock, epoch))
             },
             validate_recording,
         )?;

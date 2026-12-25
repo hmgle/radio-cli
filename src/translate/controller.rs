@@ -784,20 +784,29 @@ fn ensure_job_ready_for_inference(
     }
 
     if job.db_epoch.is_none() {
-        match crate::podcast::transcript::prepare_episode_translation_epoch(
+        match crate::podcast::transcript::prepare_episode_translation_epoch_nonblocking(
             &job.config,
             &job.episode,
             &job.source,
             &job.source_version,
             &job.media_fp,
             job.asr_active,
+            &job.cancel,
         ) {
             Ok(ep) => job.db_epoch = Some(ep),
             Err(err) => {
-                if !is_current_gen(state, job.job_gen, &job.cancel) {
+                if !is_current_gen(state, job.job_gen, &job.cancel)
+                    || err
+                        .downcast_ref::<DomainError>()
+                        .is_some_and(|e| e.code == ErrorCode::Cancelled)
+                {
                     return Err(PrepareWait::Preempted);
                 }
-                if is_sqlite_busy(&err) {
+                let is_busy = is_sqlite_busy(&err)
+                    || err
+                        .downcast_ref::<DomainError>()
+                        .is_some_and(|e| e.code == ErrorCode::SubtitleBusy);
+                if is_busy {
                     publish_if_current(state, job.job_gen, &job.cancel, |out| {
                         out.pack = Some(job.pack);
                         out.status = TranslationStatus::Busy;
@@ -807,7 +816,7 @@ fn ensure_job_ready_for_inference(
                         cond,
                         job.job_gen,
                         &job.cancel,
-                        Duration::from_millis(300),
+                        Duration::from_millis(200),
                     ) {
                         return Err(PrepareWait::Preempted);
                     }
@@ -1589,7 +1598,7 @@ pub fn translate_page_cues(
     direction: SubtitleTranslationDirection,
     allow_translate: bool,
     stop: &AtomicBool,
-    prepare_epoch: impl FnOnce() -> Result<i64>,
+    acquire_inference_and_prepare: impl FnOnce() -> Result<(models::InferenceLock, i64)>,
     mut verify_before_commit: impl FnMut() -> Result<()>,
 ) -> Result<PageTranslationResult> {
     let sample_texts: Vec<&str> = if all_sample_texts.is_empty() {
@@ -1668,8 +1677,7 @@ pub fn translate_page_cues(
 
     crate::error::check_cancelled(stop)?;
     let (paths, _res_lock) = models::resolve_model_paths(config, pack)?;
-    let _inf_lock = models::acquire_inference(config)?;
-    let db_epoch = prepare_epoch()?;
+    let (_inf_lock, db_epoch) = acquire_inference_and_prepare()?;
 
     let mut client = WorkerClient::new();
     for chunk in missing.chunks(BATCH_SIZE) {
@@ -2288,8 +2296,8 @@ for line in sys.stdin:
             .unwrap();
         let fp = cache::episode_media_fingerprint(&ep);
         let sv_b = detailed_b.source_version_tag();
-        let ep_b = crate::podcast::transcript::prepare_episode_translation_epoch(
-            &config, &ep, "import", &sv_b, &fp, false,
+        let ep_b = crate::podcast::transcript::prepare_episode_translation_epoch_nonblocking(
+            &config, &ep, "import", &sv_b, &fp, false, &stop,
         )
         .unwrap();
         let k_b1 = cue_key(1_000, 3_000, "Shared first English line.");
@@ -2672,15 +2680,17 @@ for line in sys.stdin:
             .unwrap();
         let fp_new_probe = cache::episode_media_fingerprint(&ep_new_probe);
         let sv_new_probe = det_probe.source_version_tag();
-        let epoch_probe = crate::podcast::transcript::prepare_episode_translation_epoch(
-            &config,
-            &ep_new_probe,
-            "import",
-            &sv_new_probe,
-            &fp_new_probe,
-            false,
-        )
-        .unwrap();
+        let epoch_probe =
+            crate::podcast::transcript::prepare_episode_translation_epoch_nonblocking(
+                &config,
+                &ep_new_probe,
+                "import",
+                &sv_new_probe,
+                &fp_new_probe,
+                false,
+                &stop,
+            )
+            .unwrap();
         let k_probe = cue_key(1_000, 2_000, "Hello from the new show.");
         assert!(
             cache::upsert_entries(
@@ -2791,13 +2801,14 @@ for line in sys.stdin:
         let fp_new = cache::episode_media_fingerprint(&new_ep);
         let sv_new_en = cache::source_version_tag("local-asr", Some("en"), "local-asr");
         assert!(
-            crate::podcast::transcript::prepare_episode_translation_epoch(
+            crate::podcast::transcript::prepare_episode_translation_epoch_nonblocking(
                 &sconfig,
                 &new_ep,
                 "local-asr",
                 &sv_new_en,
                 &fp_new,
                 false,
+                &stop,
             )
             .is_err(),
             "local-asr without disk file must be rejected when asr_active=false"
@@ -2881,28 +2892,148 @@ for line in sys.stdin:
         .unwrap();
         let sv_wrong_lang = cache::source_version_tag("local-asr", Some("zh"), "local-asr");
         assert!(
-            crate::podcast::transcript::prepare_episode_translation_epoch(
+            crate::podcast::transcript::prepare_episode_translation_epoch_nonblocking(
                 &sconfig,
                 &new_ep,
                 "local-asr",
                 &sv_wrong_lang,
                 &fp_new,
                 true,
+                &stop,
             )
             .is_err(),
             "old-media complete cache must not bypass current media partial source_version check"
         );
         assert!(
-            crate::podcast::transcript::prepare_episode_translation_epoch(
+            crate::podcast::transcript::prepare_episode_translation_epoch_nonblocking(
                 &sconfig,
                 &new_ep,
                 "local-asr",
                 &sv_new_en,
                 &fp_new,
                 false,
+                &stop,
             )
             .is_ok(),
             "matching current media partial must succeed even with old-media complete cache on disk"
+        );
+    }
+
+    #[test]
+    fn episode_lock_contention_keeps_tui_preemptable_and_cancel_side_effect_free() {
+        use fs2::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.translation.mode = SubtitleTranslationMode::Bilingual;
+        seed_sparse_pack(&config, PackId::EnZh);
+
+        let ep = crate::podcast::Episode {
+            id: "ep-lock-tui".into(),
+            url: "https://example.test/lock-tui.mp3".into(),
+            ..Default::default()
+        };
+        let ep_other = crate::podcast::Episode {
+            id: "ep-lock-other".into(),
+            url: "https://example.test/lock-other.mp3".into(),
+            ..Default::default()
+        };
+        let segs = vec![seg(1_000, 3_000, "Hello while episode lock is held.")];
+        seed_local_asr_cache(&config, &ep, "en", &segs);
+        seed_local_asr_cache(&config, &ep_other, "en", &segs);
+
+        // Pre-seed SQLite with a prior version so any unintended `prepare_item` write would bump epoch.
+        let fp = cache::episode_media_fingerprint(&ep);
+        let old_sv = cache::source_version_tag("local-asr", Some("zh"), "local-asr");
+        let old_epoch = cache::prepare_item(&config, "episode", &ep.id, &fp, &old_sv).unwrap();
+        let sentinel_key = cue_key(1_000, 3_000, "Sentinel");
+        assert!(
+            cache::upsert_entries(
+                &config,
+                "episode",
+                &ep.id,
+                &fp,
+                &old_sv,
+                old_epoch,
+                PackId::EnZh,
+                &[(sentinel_key.clone(), "保留".into())],
+            )
+            .unwrap()
+        );
+
+        // Hold exclusive per-episode transcript lock.
+        let lock_path = crate::podcast::transcript::path(&config, &ep).with_extension("lock");
+        let excl = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        excl.lock_exclusive().unwrap();
+
+        let hist = Arc::new(VecDeque::from(segs));
+        let mut ctrl = Controller::with_worker_factory_for_test(|| make_delayed_worker(10, "译"));
+        assert!(poll_until(
+            &mut ctrl,
+            &config,
+            1,
+            &ep,
+            &hist,
+            Some("local-asr"),
+            Some("en"),
+            Duration::from_secs(3),
+            |s| s.status == TranslationStatus::Busy
+        ));
+
+        // While episode lock is still held, switching to another episode and cancelling must be instant.
+        let t_switch = std::time::Instant::now();
+        assert!(poll_until(
+            &mut ctrl,
+            &config,
+            2,
+            &ep_other,
+            &hist,
+            Some("local-asr"),
+            Some("en"),
+            Duration::from_secs(3),
+            |s| s.status == TranslationStatus::Done
+        ));
+        assert!(t_switch.elapsed() < Duration::from_secs(2));
+
+        let t_drop = std::time::Instant::now();
+        drop(ctrl);
+        assert!(t_drop.elapsed() < Duration::from_millis(500));
+
+        // Locked & cancelled episode's SQLite state must be untouched (epoch unchanged, sentinel intact).
+        let kept =
+            cache::load_entries(&config, "episode", &ep.id, &fp, Some(&old_sv), PackId::EnZh)
+                .unwrap();
+        assert_eq!(kept.get(&sentinel_key).map(String::as_str), Some("保留"));
+
+        // Direct nonblocking call with cancel=true must also never mutate epoch even after unlock.
+        let _ = excl.unlock();
+        let cancelled = AtomicBool::new(true);
+        let new_sv = cache::source_version_tag("local-asr", Some("en"), "local-asr");
+        let err = crate::podcast::transcript::prepare_episode_translation_epoch_nonblocking(
+            &config,
+            &ep,
+            "local-asr",
+            &new_sv,
+            &fp,
+            false,
+            &cancelled,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<DomainError>().map(|e| e.code),
+            Some(ErrorCode::Cancelled)
+        );
+        let still_kept =
+            cache::load_entries(&config, "episode", &ep.id, &fp, Some(&old_sv), PackId::EnZh)
+                .unwrap();
+        assert_eq!(
+            still_kept.get(&sentinel_key).map(String::as_str),
+            Some("保留")
         );
     }
 }

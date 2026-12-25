@@ -46,7 +46,7 @@ pub(super) fn check(stop: &AtomicBool) -> Result<()> {
     );
     Ok(())
 }
-pub(super) fn path(config: &Config, episode: &Episode) -> PathBuf {
+pub(crate) fn path(config: &Config, episode: &Episode) -> PathBuf {
     // IDs normally are UUIDs; hash anyway so imported or corrupt IDs cannot escape.
     use sha2::{Digest, Sha256};
     let key = format!("{:x}", Sha256::digest(episode.id.as_bytes()));
@@ -507,23 +507,34 @@ fn verify_episode_transcript_source_locked(
     }
 }
 
-/// Verifies that the episode's current store media and on-disk transcript still
-/// match `(expected_source, expected_source_version)` under a short shared
-/// episode transcript lock (coordinating with `save_detailed_with_end`'s
-/// exclusive lock) before registering/obtaining the SQLite translation write
-/// epoch.
-///
-/// Never holds the lock across translation inference. Allows un-flushed
-/// in-memory progressive `"local-asr"` only when `allow_unflushed_asr` is true
-/// and no conflicting on-disk transcript/media exists.
-pub(crate) fn prepare_episode_translation_epoch(
+fn try_acquire_shared_lock(lock_file: &fs::File) -> Result<bool> {
+    match fs2::FileExt::try_lock_shared(lock_file) {
+        Ok(()) => Ok(true),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Non-blocking episode transcript verification and SQLite epoch preparation
+/// for TUI background workers. Returns `ErrorCode::SubtitleBusy` when another
+/// writer holds the episode transcript lock so the caller can report `Busy`
+/// and remain immediately preemptable, and checks `cancel` before any SQLite
+/// mutation so cancellation never advances `epoch`.
+pub(crate) fn prepare_episode_translation_epoch_nonblocking(
     config: &Config,
     episode: &Episode,
     expected_source: &str,
     expected_source_version: &str,
     media_fp: &str,
     allow_unflushed_asr: bool,
+    cancel: &AtomicBool,
 ) -> Result<i64> {
+    crate::error::check_cancelled(cancel)?;
     let p = path(config, episode);
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent)?;
@@ -534,8 +545,13 @@ pub(crate) fn prepare_episode_translation_epoch(
         .read(true)
         .write(true)
         .open(p.with_extension("lock"))?;
-    lock_file.lock_shared()?;
+    if !try_acquire_shared_lock(&lock_file)? {
+        anyhow::bail!(crate::error::DomainError::new(
+            crate::error::ErrorCode::SubtitleBusy
+        ));
+    }
     let res = (|| {
+        crate::error::check_cancelled(cancel)?;
         verify_episode_transcript_source_locked(
             config,
             episode,
@@ -543,6 +559,7 @@ pub(crate) fn prepare_episode_translation_epoch(
             expected_source_version,
             allow_unflushed_asr,
         )?;
+        crate::error::check_cancelled(cancel)?;
         crate::translate::cache::prepare_item(
             config,
             "episode",
@@ -553,6 +570,102 @@ pub(crate) fn prepare_episode_translation_epoch(
     })();
     let _ = fs2::FileExt::unlock(&lock_file);
     res
+}
+
+/// Acquires the global translation inference lock and registers the episode's
+/// SQLite write epoch without ever holding `translation-inference.lock` while
+/// waiting on the per-episode `<hash>.lock`, and without mutating SQLite on
+/// `Cancelled` or `TranslateBusy`.
+pub(crate) fn acquire_episode_translation_with_inference(
+    config: &Config,
+    store: &Store,
+    episode: &Episode,
+    expected_source: &str,
+    expected_source_version: &str,
+    media_fp: &str,
+    stop: &AtomicBool,
+) -> Result<(crate::translate::models::InferenceLock, i64)> {
+    let p = path(config, episode);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(p.with_extension("lock"))?;
+    loop {
+        // Phase 1: Wait cancellably for the per-episode shared lock WITHOUT
+        // holding the global inference lock and WITHOUT mutating SQLite.
+        loop {
+            crate::error::check_cancelled(stop)?;
+            if try_acquire_shared_lock(&lock_file)? {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let precheck = (|| {
+            crate::error::check_cancelled(stop)?;
+            let fresh = store.podcast_episode(&episode.id)?;
+            ensure!(
+                fresh.media() == episode.media(),
+                error(crate::t!("podcast_subtitle_changed"))
+            );
+            verify_episode_transcript_source_locked(
+                config,
+                &fresh,
+                expected_source,
+                expected_source_version,
+                false,
+            )
+        })();
+        let _ = fs2::FileExt::unlock(&lock_file);
+        precheck?;
+
+        // Phase 2: Acquire global inference lock; if busy, return immediately
+        // with zero SQLite side effects.
+        crate::error::check_cancelled(stop)?;
+        let inf_lock = crate::translate::models::acquire_inference(config)?;
+
+        // Phase 3: Non-blocking re-acquire of episode shared lock. If a writer
+        // raced in, release `inf_lock` immediately and return to Phase 1.
+        if !try_acquire_shared_lock(&lock_file)? {
+            drop(inf_lock);
+            continue;
+        }
+        let commit = (|| {
+            crate::error::check_cancelled(stop)?;
+            let fresh = store.podcast_episode(&episode.id)?;
+            ensure!(
+                fresh.media() == episode.media(),
+                error(crate::t!("podcast_subtitle_changed"))
+            );
+            verify_episode_transcript_source_locked(
+                config,
+                &fresh,
+                expected_source,
+                expected_source_version,
+                false,
+            )?;
+            crate::error::check_cancelled(stop)?;
+            crate::translate::cache::prepare_item(
+                config,
+                "episode",
+                &fresh.id,
+                media_fp,
+                expected_source_version,
+            )
+        })();
+        let _ = fs2::FileExt::unlock(&lock_file);
+        match commit {
+            Ok(epoch) => return Ok((inf_lock, epoch)),
+            Err(err) => {
+                drop(inf_lock);
+                return Err(err);
+            }
+        }
+    }
 }
 
 pub(crate) fn query_or_transcribe(
@@ -611,18 +724,14 @@ pub(crate) fn query_or_transcribe(
             query,
             stop,
             || {
-                let fresh = store.podcast_episode(&episode.id)?;
-                ensure!(
-                    fresh.media() == episode.media(),
-                    error(crate::t!("podcast_subtitle_changed"))
-                );
-                prepare_episode_translation_epoch(
+                acquire_episode_translation_with_inference(
                     config,
-                    &fresh,
+                    store,
+                    &episode,
                     loaded_source,
                     &expected_sv,
                     &media_fp,
-                    false,
+                    stop,
                 )
             },
             || {
