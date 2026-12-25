@@ -4,6 +4,7 @@ mod playback;
 mod queue;
 mod recording;
 mod status;
+pub(crate) mod timeshift;
 use playback::PlaybackController;
 use recording::RecordingController;
 pub use status::{PlaybackState, RecordingState};
