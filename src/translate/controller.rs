@@ -1186,10 +1186,11 @@ fn run_worker_loop(
                 let mut pairs = Vec::with_capacity(items.len());
                 let mut matched_keys = HashSet::with_capacity(items.len());
                 for item in items {
-                    let trimmed = item.text.trim();
-                    if req_keys.contains(item.key.as_str()) && !trimmed.is_empty() {
+                    if req_keys.contains(item.key.as_str())
+                        && let Some(cleaned) = super::clean_translation_text(&item.text)
+                    {
                         matched_keys.insert(item.key.clone());
-                        pairs.push((item.key, trimmed.to_owned()));
+                        pairs.push((item.key, cleaned));
                     }
                 }
                 if !pairs.is_empty() {
@@ -1686,9 +1687,9 @@ pub fn translate_page_cues(
         let req_keys: HashSet<&str> = chunk.iter().map(|c| c.key.as_str()).collect();
         let mut pairs = Vec::with_capacity(out.len());
         for item in out {
-            let trimmed = item.text.trim();
-            if req_keys.contains(item.key.as_str()) && !trimmed.is_empty() {
-                let cleaned = crate::clean_text(trimmed);
+            if req_keys.contains(item.key.as_str())
+                && let Some(cleaned) = super::clean_translation_text(&item.text)
+            {
                 page_translations.insert(item.key.clone(), cleaned.clone());
                 pairs.push((item.key, cleaned));
             }
@@ -3035,5 +3036,120 @@ for line in sys.stdin:
             still_kept.get(&sentinel_key).map(String::as_str),
             Some("保留")
         );
+    }
+
+    #[test]
+    fn control_char_only_translations_are_cleaned_rejected_and_filtered_from_dirty_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.translation.mode = SubtitleTranslationMode::Bilingual;
+        seed_sparse_pack(&config, PackId::EnZh);
+
+        let ep = crate::podcast::Episode {
+            id: "ep-ctrl-chars".into(),
+            url: "https://example.test/ctrl.mp3".into(),
+            ..Default::default()
+        };
+        let s1 = seg(1_000, 3_000, "Good first sentence.");
+        let s2 = seg(4_000, 6_000, "Bell second sentence.");
+        seed_local_asr_cache(&config, &ep, "en", &[s1.clone(), s2.clone()]);
+
+        let k1 = cue_key(s1.start_ms, s1.end_ms, &s1.text);
+        let k2 = cue_key(s2.start_ms, s2.end_ms, &s2.text);
+        let h_two = Arc::new(VecDeque::from([s1, s2]));
+
+        // Worker returns control-padded text for cue 1 and U+0007 only for cue 2.
+        let mut ctrl = Controller::with_worker_factory_for_test(|| {
+            WorkerClient::with_command_factory(|_| {
+                let mut cmd = std::process::Command::new("python3");
+                cmd.args([
+                    "-u",
+                    "-c",
+                    r#"
+import json, sys
+loaded = None
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "load":
+        loaded = req.get("pack_id")
+        print(json.dumps({"ok": True, "version": "1", "pack_id": loaded}), flush=True)
+    elif op == "translate":
+        out = [
+            {
+                "key": it["key"],
+                "text": (" \x07译:" + it["text"] + "\x07 ") if "Good" in it["text"] else "\x07",
+            }
+            for it in req.get("items", [])
+        ]
+        print(json.dumps({"ok": True, "version": "1", "pack_id": loaded, "req_id": req.get("req_id"), "items": out}), flush=True)
+    elif op == "shutdown":
+        print(json.dumps({"ok": True, "version": "1"}), flush=True)
+        break
+"#,
+                ]);
+                cmd
+            })
+        });
+        assert!(poll_until(
+            &mut ctrl,
+            &config,
+            1,
+            &ep,
+            &h_two,
+            Some("local-asr"),
+            Some("en"),
+            Duration::from_secs(3),
+            |s| matches!(s.status, TranslationStatus::Failed(_))
+        ));
+        assert_eq!(ctrl.snapshot.translated_count, 1);
+        assert_eq!(ctrl.snapshot.total_count, 2);
+        assert_eq!(
+            ctrl.snapshot.entries.get(&k1).map(|(_, t)| t),
+            Some("译:Good first sentence.".into())
+        );
+        assert!(ctrl.snapshot.entries.get(&k2).is_none());
+
+        // Inject pre-existing dirty control-only & control-padded rows directly into SQLite and verify
+        // both load_entries and load_entries_for_keys clean/filter them consistently.
+        let fp = cache::episode_media_fingerprint(&ep);
+        let sv = cache::source_version_tag("local-asr", Some("en"), "local-asr");
+        let conn = rusqlite::Connection::open(cache::db_path(&config)).unwrap();
+        let hash = format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(ep.id.as_bytes())
+        );
+        let model_version = models::lookup_spec(PackId::EnZh).version;
+        conn.execute(
+            "INSERT OR REPLACE INTO translation_entries
+             (item_kind, item_hash, media_fingerprint, pack_id, model_version, vocab_mode, cue_key, translated_text, updated_at)
+             VALUES ('episode', ?1, ?2, 'en-zh', ?3, 'full', ?4, ?5, 1)",
+            rusqlite::params![hash, fp, model_version, k2, "\u{0007}"],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE translation_entries SET translated_text = ?1 WHERE cue_key = ?2",
+            rusqlite::params![" \u{0007}清洗后译文\u{0007} ", k1],
+        )
+        .unwrap();
+        drop(conn);
+
+        let all_loaded =
+            cache::load_entries(&config, "episode", &ep.id, &fp, Some(&sv), PackId::EnZh).unwrap();
+        assert_eq!(all_loaded.get(&k1).map(String::as_str), Some("清洗后译文"));
+        assert!(!all_loaded.contains_key(&k2));
+
+        let by_keys = cache::load_entries_for_keys(
+            &config,
+            "episode",
+            &ep.id,
+            &fp,
+            Some(&sv),
+            PackId::EnZh,
+            &[k1.as_str(), k2.as_str()],
+        )
+        .unwrap();
+        assert_eq!(by_keys.get(&k1).map(String::as_str), Some("清洗后译文"));
+        assert!(!by_keys.contains_key(&k2));
     }
 }

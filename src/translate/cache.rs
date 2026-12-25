@@ -185,8 +185,10 @@ pub fn load_entries(
     let mut out = HashMap::new();
     for row in rows {
         let (k, v) = row?;
-        if !k.is_empty() && !v.trim().is_empty() {
-            out.insert(k, v);
+        if !k.is_empty()
+            && let Some(cleaned) = super::clean_translation_text(&v)
+        {
+            out.insert(k, cleaned);
         }
     }
     Ok(out)
@@ -271,8 +273,10 @@ pub fn load_entries_for_keys(
         })?;
         for row in rows {
             let (k, v) = row?;
-            if !k.is_empty() && !v.trim().is_empty() {
-                out.insert(k, v);
+            if !k.is_empty()
+                && let Some(cleaned) = super::clean_translation_text(&v)
+            {
+                out.insert(k, cleaned);
             }
         }
     }
@@ -372,10 +376,12 @@ pub fn upsert_entries(
              DO UPDATE SET translated_text = excluded.translated_text, updated_at = excluded.updated_at",
         )?;
         for (cue_key, translated) in entries {
-            let trimmed = translated.trim();
-            if cue_key.is_empty() || trimmed.is_empty() {
+            if cue_key.is_empty() {
                 continue;
             }
+            let Some(cleaned) = super::clean_translation_text(translated) else {
+                continue;
+            };
             stmt.execute(params![
                 item_kind,
                 hash,
@@ -384,7 +390,7 @@ pub fn upsert_entries(
                 model_version,
                 VOCAB_MODE_FULL,
                 cue_key,
-                trimmed,
+                cleaned,
                 now
             ])?;
         }

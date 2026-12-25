@@ -49,6 +49,20 @@ impl PackId {
     }
 }
 
+/// Strips control characters and trims surrounding whitespace, returning `None`
+/// when nothing displayable remains (e.g. control-only output such as `"\u{0007}"`).
+pub(crate) fn clean_translation_text(raw: &str) -> Option<String> {
+    let cleaned = crate::clean_text(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == cleaned.len() {
+        Some(cleaned)
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 /// Stable per-cue identity key derived from timing and normalized whitespace so
 /// incremental ASR updates or subtitle re-imports never map stale translations
 /// onto changed source text.
