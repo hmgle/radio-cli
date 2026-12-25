@@ -199,6 +199,7 @@ pub struct Controller {
     retiring: Vec<Background<bool>>,
     key: Option<(u64, String)>,
     synced_key: Option<(u64, u64, u64)>,
+    synced_exhausted: bool,
     synced_worker_status: Option<String>,
     pending_synced: Vec<Segment>,
     epoch: u64,
@@ -241,6 +242,7 @@ impl Controller {
     }
     pub fn retry(&mut self) {
         self.cancel();
+        self.synced_exhausted = false;
         if self.snapshot.failed {
             self.snapshot.failed = false;
             self.snapshot.revision += 1;
@@ -526,31 +528,37 @@ impl Controller {
         }
         if let Some(result) = finished {
             self.task = None;
-            let retry = match result {
-                Ok(retry) => retry,
-                Err(error) => {
-                    self.message(crate::t!("subtitle_failed", "detail" => crate::redact::urls(&format!("{error:#}"))));
-                    false
+            match result {
+                Ok(false) => {
+                    // Clean completion (e.g. exhausted ring EOF or explicit cancel):
+                    // do not mark failed or spin-restart the model on the same ring.
+                    self.synced_exhausted = true;
                 }
-            };
-            if retry && self.attempts < 3 {
-                let seconds = [1, 3, 7][self.attempts];
-                self.attempts += 1;
-                self.due = Some(Instant::now() + Duration::from_secs(seconds));
-                self.message(crate::t!("subtitle_retrying", "attempt" => self.attempts));
-            } else {
-                self.snapshot.failed = true;
-                self.snapshot.revision += 1;
-                if retry {
-                    self.message(
-                        crate::t!("subtitle_failed", "detail" => crate::t!("subtitle_connection")),
-                    );
+                Ok(true) => {
+                    if self.attempts < 3 {
+                        let seconds = [1, 3, 7][self.attempts];
+                        self.attempts += 1;
+                        self.due = Some(Instant::now() + Duration::from_secs(seconds));
+                        self.message(crate::t!("subtitle_retrying", "attempt" => self.attempts));
+                    } else {
+                        self.snapshot.failed = true;
+                        self.snapshot.revision += 1;
+                        self.message(
+                            crate::t!("subtitle_failed", "detail" => crate::t!("subtitle_connection")),
+                        );
+                    }
+                }
+                Err(error) => {
+                    self.snapshot.failed = true;
+                    self.snapshot.revision += 1;
+                    self.message(crate::t!("subtitle_failed", "detail" => crate::redact::urls(&format!("{error:#}"))));
                 }
             }
         }
         if self.task.is_none()
             && self.retiring.is_empty()
             && !self.snapshot.failed
+            && !self.synced_exhausted
             && self.due.is_none_or(|d| Instant::now() >= d)
         {
             self.due = None;
@@ -704,31 +712,37 @@ impl Controller {
         }
         if let Some(result) = finished {
             self.task = None;
-            let retry = match result {
-                Ok(retry) => retry,
-                Err(error) => {
-                    self.message(crate::t!("subtitle_failed", "detail" => crate::redact::urls(&format!("{error:#}"))));
-                    false
+            match result {
+                Ok(false) => {
+                    // Clean completion (e.g. exhausted ring EOF or explicit cancel):
+                    // do not mark failed or spin-restart the model on the same ring.
+                    self.synced_exhausted = true;
                 }
-            };
-            if retry && self.attempts < 3 {
-                let seconds = [1, 3, 7][self.attempts];
-                self.attempts += 1;
-                self.due = Some(Instant::now() + Duration::from_secs(seconds));
-                self.message(crate::t!("subtitle_retrying", "attempt" => self.attempts));
-            } else {
-                self.snapshot.failed = true;
-                self.snapshot.revision += 1;
-                if retry {
-                    self.message(
-                        crate::t!("subtitle_failed", "detail" => crate::t!("subtitle_connection")),
-                    );
+                Ok(true) => {
+                    if self.attempts < 3 {
+                        let seconds = [1, 3, 7][self.attempts];
+                        self.attempts += 1;
+                        self.due = Some(Instant::now() + Duration::from_secs(seconds));
+                        self.message(crate::t!("subtitle_retrying", "attempt" => self.attempts));
+                    } else {
+                        self.snapshot.failed = true;
+                        self.snapshot.revision += 1;
+                        self.message(
+                            crate::t!("subtitle_failed", "detail" => crate::t!("subtitle_connection")),
+                        );
+                    }
+                }
+                Err(error) => {
+                    self.snapshot.failed = true;
+                    self.snapshot.revision += 1;
+                    self.message(crate::t!("subtitle_failed", "detail" => crate::redact::urls(&format!("{error:#}"))));
                 }
             }
         }
         if self.task.is_none()
             && self.retiring.is_empty()
             && !self.snapshot.failed
+            && !self.synced_exhausted
             && self.due.is_none_or(|d| Instant::now() >= d)
         {
             self.due = None;
@@ -939,6 +953,7 @@ fn run_synced_with_worker(
     let mut decoding = None::<Instant>;
     let mut pump = None;
     let pump_stop = Arc::new(AtomicBool::new(false));
+    let ring_eof = Arc::new(AtomicBool::new(false));
     let result = (|| -> Result<bool> {
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -979,6 +994,7 @@ fn run_synced_with_worker(
                         let playback_frame = feed.playback_frame.clone();
                         let stop = pump_stop.clone();
                         let cancel_p = cancel.clone();
+                        let ring_eof_p = ring_eof.clone();
                         pump = Some(thread::spawn(move || {
                             use std::io::Write;
                             let mut cursor = align_down_decimation(
@@ -1002,6 +1018,18 @@ fn run_synced_with_worker(
                                     ReadResult::Data(frames) => {
                                         let aligned = align_down_decimation(frames as u64) as usize;
                                         if aligned == 0 {
+                                            // If the ring has reached EOF with only 1-2 trailing
+                                            // 48kHz frames remaining (< 1 16kHz sample), finish
+                                            // cleanly instead of spinning forever.
+                                            let snap = ring.snapshot();
+                                            if snap.eof
+                                                && cursor.saturating_add(frames as u64)
+                                                    >= snap.written_frames
+                                            {
+                                                ring_eof_p.store(true, Ordering::Release);
+                                                let _ = output.write_all(&[0u8; 12]);
+                                                break;
+                                            }
                                             thread::sleep(Duration::from_millis(5));
                                             continue;
                                         }
@@ -1025,7 +1053,12 @@ fn run_synced_with_worker(
                                         downsampler.reset();
                                     }
                                     ReadResult::Timeout => {}
-                                    ReadResult::Eof | ReadResult::Cancelled => {
+                                    ReadResult::Eof => {
+                                        ring_eof_p.store(true, Ordering::Release);
+                                        let _ = output.write_all(&[0u8; 12]);
+                                        break;
+                                    }
+                                    ReadResult::Cancelled => {
                                         let _ = output.write_all(&[0u8; 12]);
                                         break;
                                     }
@@ -1075,7 +1108,7 @@ fn run_synced_with_worker(
                     "gap" => send(&sender, Notice::Message(crate::t!("subtitle_gap").into())),
                     "done" => {
                         ensure!(ready, "speech worker finished before ready");
-                        return Ok(true);
+                        return Ok(!ring_eof.load(Ordering::Acquire));
                     }
                     _ => bail!("unexpected speech protocol event"),
                 }
@@ -2229,5 +2262,75 @@ mod tests {
         let revision = controller.snapshot.revision;
         controller.clear();
         assert_eq!(controller.snapshot.revision, revision);
+    }
+
+    #[test]
+    fn synced_ring_eof_with_unaligned_tail_frames_finishes_once_without_restart() {
+        use crate::engine::timeshift::{BYTES_PER_FRAME, SharedRing, SyncedAudioFeed};
+        use std::sync::atomic::AtomicUsize;
+
+        for tail_frames in [1usize, 2usize] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = crate::test_support::config(dir.path());
+            let stop = Arc::new(AtomicBool::new(false));
+            // 96 frames (32 samples at 16kHz) + 1 or 2 unaligned trailing 48kHz frames.
+            let ring = SharedRing::new(256);
+            ring.push_pcm(&vec![0u8; (96 + tail_frames) * BYTES_PER_FRAME]);
+            ring.finish(None);
+            let feed = SyncedAudioFeed {
+                generation: 1,
+                ingest_id: 1,
+                timeline_epoch: 1,
+                ring,
+                playback_frame: Arc::new(AtomicU64::new(0)),
+                origin_frame: 0,
+                delay_secs: 8,
+            };
+
+            let spawns = Arc::new(AtomicUsize::new(0));
+            let spawns_f = spawns.clone();
+            let mut controller = Controller::default();
+            controller.enabled(true);
+            controller.set_synced_worker_factory_for_test(move |epoch| {
+                spawns_f.fetch_add(1, Ordering::Relaxed);
+                let mut cmd = Command::new("sh");
+                cmd.args([
+                    "-c",
+                    &format!(
+                        "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; \
+                         cat >/dev/null; \
+                         printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"done\"}}\\n'"
+                    ),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+                cmd
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                controller.update_synced(&config, &feed, None, true, false, false, &stop);
+                if controller.synced_exhausted {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(
+                controller.synced_exhausted,
+                "tail_frames={tail_frames} must finish cleanly without spinning"
+            );
+            assert!(!controller.snapshot.failed);
+            // Further ticks on the same exhausted ring must NOT spawn another worker.
+            for _ in 0..10 {
+                controller.update_synced(&config, &feed, None, true, false, false, &stop);
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                spawns.load(Ordering::Relaxed),
+                1,
+                "exhausted ring must not restart speech worker"
+            );
+        }
     }
 }

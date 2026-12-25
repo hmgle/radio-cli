@@ -107,6 +107,73 @@ def read_framed_pcm(source, pcm, latest_sample, emit):
                 emit("gap")
 
 
+def segment_stream(pcm, vad, speech, emit, np):
+    """Accumulate contiguous PCM into exact WINDOW frames without mid-stream padding."""
+    expected = None
+    base = 0
+    pending = array.array("f")
+
+    def drain(max_end=None):
+        while not vad.empty():
+            item = vad.front
+            samples = item.samples.copy()
+            start = base + item.start
+            vad.pop()
+            if max_end is not None:
+                if start >= max_end:
+                    continue
+                if start + len(samples) > max_end:
+                    samples = samples[:max_end - start]
+            if not len(samples):
+                continue
+            # Bound an unexpected oversized VAD result too.
+            for cut in range(0, len(samples), 20 * RATE):
+                chunk = samples[cut:cut + 20 * RATE]
+                if speech.put(start + cut, chunk):
+                    emit("gap")
+
+    def feed_full_windows():
+        nonlocal pending
+        pos = 0
+        limit = len(pending) - (len(pending) % WINDOW)
+        while pos < limit:
+            vad.accept_waveform(pending[pos:pos + WINDOW])
+            pos += WINDOW
+            drain()
+        if pos:
+            pending = pending[pos:]
+
+    while True:
+        item = pcm.get()
+        if item is None:
+            break
+        start, samples = item
+        if not len(samples):
+            continue
+        if expected is None:
+            base = start
+        elif start != expected:
+            # Never stitch across a gap: flush already-fed speech, drop partial tail,
+            # reset VAD, and re-anchor at the exact post-gap absolute sample offset.
+            if pending:
+                pending = array.array("f")
+            vad.flush()
+            drain(expected)
+            vad.reset()
+            base = start
+            emit("gap")
+        pending.extend(samples)
+        expected = start + len(samples)
+        feed_full_windows()
+
+    if pending:
+        frame = np.pad(pending, (0, WINDOW - len(pending)))
+        vad.accept_waveform(frame)
+        pending = array.array("f")
+    vad.flush()
+    drain(expected)
+
+
 def read_pcm(source, pcm, origin, emit):
     """Skip corrupt frames while preserving the gap in absolute sample offsets."""
     offset = 0
@@ -256,40 +323,8 @@ def run(args):
             pcm.close()
 
     def segment():
-        expected = None
-        base = 0
-
-        def drain():
-            while not vad.empty():
-                item = vad.front
-                samples = item.samples.copy()
-                start = base + item.start
-                vad.pop()
-                # Bound an unexpected oversized VAD result too.
-                for cut in range(0, len(samples), 20 * RATE):
-                    chunk = samples[cut:cut + 20 * RATE]
-                    if speech.put(start + cut, chunk):
-                        emit("gap")
-
         try:
-            while True:
-                item = pcm.get()
-                if item is None:
-                    break
-                start, samples = item
-                if expected is None:
-                    base = start
-                elif start != expected:
-                    vad.reset()
-                    base = start
-                    emit("gap")
-                # Pad only a final partial window; retain its original timeline.
-                frame = np.pad(samples, (0, WINDOW - len(samples)))
-                vad.accept_waveform(frame)
-                expected = start + len(samples)
-                drain()
-            vad.flush()
-            drain()
+            segment_stream(pcm, vad, speech, emit, np)
         except Exception as exc:
             failures.append(str(exc))
         finally:

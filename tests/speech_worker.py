@@ -203,6 +203,152 @@ class Queues(unittest.TestCase):
         self.assertEqual(events, ["gap"])
         self.assertEqual(pcm.get()[0], 2000)
 
+    def test_segment_stream_accumulates_short_and_random_chunks_without_drift(self):
+        import random
+
+        class MockVad:
+            def __init__(self):
+                self.offset = 0
+                self.accepted = []
+                self.pending = []
+                self.resets = 0
+                self.flushes = 0
+
+            def accept_waveform(self, samples):
+                self.accepted.append(len(samples))
+                self.pending.append(types.SimpleNamespace(
+                    start=self.offset, samples=list(samples)))
+                self.offset += len(samples)
+
+            def flush(self):
+                self.flushes += 1
+
+            def reset(self):
+                self.resets += 1
+                self.offset = 0
+                self.pending.clear()
+
+            def empty(self):
+                return not self.pending
+
+            @property
+            def front(self):
+                return self.pending[0]
+
+            def pop(self):
+                return self.pending.pop(0)
+
+        np = types.SimpleNamespace(
+            pad=lambda samples, padding: list(samples) + [0.0] * padding[1]
+        )
+
+        # Compare identical 5000-sample audio split as 512, 384, 320, and random sizes.
+        total = 5000
+        rng = random.Random(42)
+        random_sizes = []
+        rem = total
+        while rem > 0:
+            sz = min(rem, rng.randint(1, 700))
+            random_sizes.append(sz)
+            rem -= sz
+
+        def run_with_sizes(sizes, start_offset=0):
+            pcm = worker.AudioQueue(100000)
+            pos = start_offset
+            for sz in sizes:
+                pcm.put(pos, [0.1] * sz)
+                pos += sz
+            pcm.close()
+            vad = MockVad()
+            speech = worker.AudioQueue(100000)
+            events = []
+            worker.segment_stream(pcm, vad, speech, events.append, np)
+            speech.close()
+            out = []
+            while True:
+                item = speech.get()
+                if item is None:
+                    break
+                out.append((item[0], len(item[1])))
+            return vad, out, events
+
+        def fixed_sizes(chunk_size):
+            sizes = [chunk_size] * (total // chunk_size)
+            if total % chunk_size:
+                sizes.append(total % chunk_size)
+            return sizes
+
+        ref_vad, ref_out, ref_events = run_with_sizes(fixed_sizes(512), 16000)
+        self.assertEqual(ref_events, [])
+        self.assertTrue(all(n == worker.WINDOW for n in ref_vad.accepted))
+        # Total speech samples emitted equals exact input count (tail pad clamped at EOF).
+        self.assertEqual(sum(n for _, n in ref_out), total)
+        self.assertEqual(ref_out[0][0], 16000)
+        self.assertEqual(ref_out[-1][0] + ref_out[-1][1], 16000 + total)
+
+        for sizes in [fixed_sizes(384), fixed_sizes(320), random_sizes]:
+            vad, out, events = run_with_sizes(sizes, 16000)
+            self.assertEqual(events, [])
+            self.assertEqual(vad.accepted, ref_vad.accepted)
+            self.assertEqual(out, ref_out)
+
+    def test_segment_stream_does_not_stitch_across_gap_and_resets_absolute_offset(self):
+        class MockVad:
+            def __init__(self):
+                self.offset = 0
+                self.pending = []
+                self.resets = 0
+
+            def accept_waveform(self, samples):
+                self.pending.append(types.SimpleNamespace(
+                    start=self.offset, samples=list(samples)))
+                self.offset += len(samples)
+
+            def flush(self):
+                pass
+
+            def reset(self):
+                self.resets += 1
+                self.offset = 0
+                self.pending.clear()
+
+            def empty(self):
+                return not self.pending
+
+            @property
+            def front(self):
+                return self.pending[0]
+
+            def pop(self):
+                return self.pending.pop(0)
+
+        np = types.SimpleNamespace(
+            pad=lambda samples, padding: list(samples) + [0.0] * padding[1]
+        )
+        pcm = worker.AudioQueue(100000)
+        # 512 + 200 samples before gap, then jump to 10000 with 600 samples.
+        pcm.put(1000, [0.1] * 512)
+        pcm.put(1512, [0.2] * 200)  # Partial tail right before gap must NOT stitch across gap.
+        pcm.put(10000, [0.3] * 600)
+        pcm.close()
+
+        vad = MockVad()
+        speech = worker.AudioQueue(100000)
+        events = []
+        worker.segment_stream(pcm, vad, speech, events.append, np)
+        speech.close()
+
+        out = []
+        while True:
+            item = speech.get()
+            if item is None:
+                break
+            out.append((item[0], len(item[1])))
+        self.assertEqual(events, ["gap"])
+        self.assertEqual(vad.resets, 1)
+        # Pre-gap full window [1000, 1512), then post-gap [10000, 10512) + EOF tail [10512, 10600).
+        self.assertEqual(out, [(1000, 512), (10000, 512), (10512, 88)])
+
 
 if __name__ == "__main__":
     unittest.main()
