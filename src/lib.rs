@@ -17,6 +17,7 @@ pub mod speech;
 pub mod store;
 mod territories;
 pub mod transcript;
+pub mod translate;
 pub mod tui;
 
 use unicode_segmentation::UnicodeSegmentation;

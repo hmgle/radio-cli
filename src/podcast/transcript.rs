@@ -46,7 +46,7 @@ pub(super) fn check(stop: &AtomicBool) -> Result<()> {
     );
     Ok(())
 }
-pub(super) fn path(config: &Config, episode: &Episode) -> PathBuf {
+pub(crate) fn path(config: &Config, episode: &Episode) -> PathBuf {
     // IDs normally are UUIDs; hash anyway so imported or corrupt IDs cannot escape.
     use sha2::{Digest, Sha256};
     let key = format!("{:x}", Sha256::digest(episode.id.as_bytes()));
@@ -84,50 +84,79 @@ fn normalize_language(lang: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
 }
 
-fn cached_detailed(
-    config: &Config,
-    episode: &Episode,
-) -> Result<Option<crate::transcript::TranscriptInput>> {
+pub(super) enum DiskCacheState {
+    Absent,
+    Matched(crate::transcript::TranscriptInput),
+    MediaMismatch,
+}
+
+fn inspect_cached_detailed(config: &Config, episode: &Episode) -> Result<DiskCacheState> {
     let p = path(config, episode);
     if !p.exists() {
-        return Ok(None);
+        return Ok(DiskCacheState::Absent);
     }
-    let mut c: Cache = serde_json::from_slice(&read(&p)?)?;
-    if c.version != 1 || c.media != episode.media() {
-        return Ok(None);
+    let raw = read(&p)?;
+    let mut c: Cache = serde_json::from_slice(&raw)?;
+    if c.version != 1 {
+        return Ok(DiskCacheState::Absent);
+    }
+    if c.media != episode.media() {
+        return Ok(DiskCacheState::MediaMismatch);
     }
     // Explicit imports and generated captions stay usable offline. Feed captions
     // are invalidated when their source disappears or changes.
     if c.source.starts_with("http") && !episode.transcripts.iter().any(|t| t.url == c.source) {
-        return Ok(None);
+        return Ok(DiskCacheState::Absent);
     }
     validate(&mut c.segments)?;
-    let (source, fallback_lang): (&'static str, Option<String>) = if c.source.starts_with("http") {
-        let lang = episode
-            .transcripts
-            .iter()
-            .find(|t| t.url == c.source)
-            .and_then(|t| t.language.clone());
-        ("feed", lang)
-    } else if c.source == "import" {
-        ("import", None)
-    } else {
-        ("local-asr", None)
-    };
+    let (source, fallback_lang, source_revision): (&'static str, Option<String>, Option<String>) =
+        if c.source.starts_with("http") {
+            let lang = episode
+                .transcripts
+                .iter()
+                .find(|t| t.url == c.source)
+                .and_then(|t| t.language.clone());
+            ("feed", lang, Some(c.source.clone()))
+        } else if c.source == "import" {
+            (
+                "import",
+                None,
+                Some(crate::translate::cache::sha256_hex(&raw)),
+            )
+        } else {
+            (
+                "local-asr",
+                crate::transcript::parse_asr_language(&c.source),
+                None,
+            )
+        };
     let end_ms = c
         .end_ms
         .or(episode.observed_duration_ms)
         .or(episode.duration_ms)
         .or_else(|| c.segments.last().map(|s| s.end_ms));
     let covered_ranges_ms = end_ms.map(|end| vec![[0, end]]).unwrap_or_default();
-    Ok(Some(crate::transcript::TranscriptInput {
-        source,
-        language: normalize_language(c.language.or(fallback_lang)),
-        coverage: "complete",
-        covered_ranges_ms,
-        end_ms,
-        segments: c.segments,
-    }))
+    Ok(DiskCacheState::Matched(
+        crate::transcript::TranscriptInput {
+            source,
+            language: normalize_language(c.language.or(fallback_lang)),
+            source_revision,
+            coverage: "complete",
+            covered_ranges_ms,
+            end_ms,
+            segments: c.segments,
+        },
+    ))
+}
+
+fn cached_detailed(
+    config: &Config,
+    episode: &Episode,
+) -> Result<Option<crate::transcript::TranscriptInput>> {
+    Ok(match inspect_cached_detailed(config, episode)? {
+        DiskCacheState::Matched(input) => Some(input),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +169,7 @@ pub(super) enum OverwritePolicy {
     PreserveAny,
 }
 
-pub(super) fn save(
+pub(crate) fn save(
     config: &Config,
     episode: &Episode,
     source: String,
@@ -210,6 +239,10 @@ pub(super) fn save_detailed_with_end(
         "local-asr"
     };
     let normalized_lang = normalize_language(language);
+    let source_revision = match normalized_source {
+        "feed" => Some(source.clone()),
+        _ => None,
+    };
     let data = serde_json::to_vec(&Cache {
         version: 1,
         media: episode.media(),
@@ -218,8 +251,16 @@ pub(super) fn save_detailed_with_end(
         end_ms: confirmed_end_ms,
         segments: segments.clone(),
     })?;
+    let source_revision = if normalized_source == "import" {
+        Some(crate::translate::cache::sha256_hex(&data))
+    } else {
+        source_revision
+    };
     ensure!(data.len() as u64 <= LIMIT, invalid());
     check(stop)?;
+    if policy == OverwritePolicy::Replace {
+        crate::translate::cache::invalidate_item(config, "episode", &episode.id)?;
+    }
     crate::files::write_atomic(&p, &data, None)?;
     let end_ms = confirmed_end_ms
         .or(episode.observed_duration_ms)
@@ -229,6 +270,7 @@ pub(super) fn save_detailed_with_end(
     Ok(crate::transcript::TranscriptInput {
         source: normalized_source,
         language: normalized_lang,
+        source_revision,
         coverage: "complete",
         covered_ranges_ms,
         end_ms,
@@ -378,6 +420,221 @@ pub(super) fn has_complete_or_imported(config: &Config, episode: &Episode) -> Re
     Ok(cached_detailed(config, episode)?.is_some())
 }
 
+fn current_episode(store: &Store, episode: &Episode) -> Result<Episode> {
+    let fresh = store.podcast_episode(&episode.id).map_err(|err| {
+        if Store::is_busy(&err) {
+            err
+        } else {
+            error(crate::t!("translate_source_changed"))
+        }
+    })?;
+    ensure!(
+        fresh.media() == episode.media(),
+        error(crate::t!("translate_source_changed"))
+    );
+    Ok(fresh)
+}
+
+fn translation_input(
+    config: &Config,
+    episode: &Episode,
+    confirmed_media: bool,
+    source: &str,
+    version: &str,
+    allow_unflushed_asr: bool,
+) -> Result<Option<crate::transcript::TranscriptInput>> {
+    let changed = || error(crate::t!("translate_source_changed"));
+    let input = match inspect_cached_detailed(config, episode)? {
+        DiskCacheState::Matched(input) => input,
+        state => {
+            // A previous enclosure can leave its files behind. Only the store
+            // can confirm which media is current in that case.
+            ensure!(source == "local-asr", changed());
+            ensure!(
+                confirmed_media || matches!(state, DiskCacheState::Absent),
+                changed()
+            );
+            match super::progressive::inspect_partial_detailed(config, episode)? {
+                DiskCacheState::Matched(input) => input,
+                state => {
+                    ensure!(
+                        confirmed_media || matches!(state, DiskCacheState::Absent),
+                        changed()
+                    );
+                    ensure!(allow_unflushed_asr, changed());
+                    return Ok(None);
+                }
+            }
+        }
+    };
+    ensure!(input.source_version_tag() == version, changed());
+    Ok(Some(input))
+}
+
+// CLI callers already have a store. The TUI opens its reader on the worker thread.
+fn translation_episode(
+    config: &Config,
+    store: Option<&Store>,
+    episode: &Episode,
+) -> Result<Option<Episode>> {
+    if let Some(store) = store {
+        return current_episode(store, episode).map(Some);
+    }
+    let db = config.data_dir.join("radio.db");
+    if !db.try_exists()? {
+        return Ok(None);
+    }
+    current_episode(&Store::open_reader(&db)?, episode).map(Some)
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct CaptionFiles {
+    complete: Option<crate::transcript::AudioFileStamp>,
+    partial: Option<crate::transcript::AudioFileStamp>,
+}
+
+impl CaptionFiles {
+    pub(crate) fn read(config: &Config, episode: &Episode) -> Result<Self> {
+        let file = path(config, episode);
+        Ok(Self {
+            complete: crate::transcript::stat_audio_file(&file)?,
+            partial: crate::transcript::stat_audio_file(&file.with_extension("partial.json"))?,
+        })
+    }
+
+    /// Appending another window or promoting a checkpoint is safe if the
+    /// original cues are still present. Never advance the stamp after verifying
+    /// only the first batch of a multi-batch page.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify<'a>(
+        &mut self,
+        config: &Config,
+        store: Option<&Store>,
+        episode: &Episode,
+        source: &str,
+        version: &str,
+        active: bool,
+        keys: impl Iterator<Item = (u64, &'a str)>,
+    ) -> Result<()> {
+        let fresh = translation_episode(config, store, episode)?;
+        let current = fresh.as_ref().unwrap_or(episode);
+        let files = Self::read(config, current)?;
+        if *self == files && current.transcripts == episode.transcripts {
+            return Ok(());
+        }
+        if let Some(input) =
+            translation_input(config, current, fresh.is_some(), source, version, active)?
+        {
+            // A running TUI can publish cues before the current window is
+            // committed. Only exempt those outside the checkpoint's coverage.
+            let ranges = &input.covered_ranges_ms;
+            let mut missing: std::collections::HashSet<_> = keys
+                .filter(|(ms, _)| {
+                    if !active || input.coverage == "complete" {
+                        return true;
+                    }
+                    let i = ranges.partition_point(|range| range[1] <= *ms);
+                    ranges.get(i).is_some_and(|range| range[0] <= *ms)
+                })
+                .map(|(_, key)| key)
+                .collect();
+            for cue in input.segments {
+                if missing.is_empty() {
+                    break;
+                }
+                missing.remove(
+                    crate::translate::cue_key(cue.start_ms, cue.end_ms, &cue.text).as_str(),
+                );
+            }
+            ensure!(
+                missing.is_empty(),
+                error(crate::t!("translate_source_changed"))
+            );
+        }
+        *self = files;
+        Ok(())
+    }
+}
+
+fn try_acquire_shared_lock(lock_file: &fs::File) -> Result<bool> {
+    match fs2::FileExt::try_lock_shared(lock_file) {
+        Ok(()) => Ok(true),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Verify under the shared transcript lock and acquire inference before
+/// changing the epoch. All guards drop on contention before either caller waits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_start_episode_translation(
+    config: &Config,
+    store: Option<&Store>,
+    episode: &Episode,
+    expected_source: &str,
+    expected_source_version: &str,
+    media_fp: &str,
+    allow_unflushed_asr: bool,
+    cancel: &AtomicBool,
+) -> Result<(crate::translate::models::InferenceLock, i64)> {
+    crate::error::check_cancelled(cancel)?;
+    let p = path(config, episode);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(p.with_extension("lock"))?;
+    if !try_acquire_shared_lock(&lock_file)? {
+        anyhow::bail!(DomainError::new(ErrorCode::SubtitleBusy));
+    }
+    // A feed refresh can remove a transcript URL without changing the audio.
+    let fresh = translation_episode(config, store, episode)?;
+    translation_input(
+        config,
+        fresh.as_ref().unwrap_or(episode),
+        fresh.is_some(),
+        expected_source,
+        expected_source_version,
+        allow_unflushed_asr,
+    )?;
+    crate::error::check_cancelled(cancel)?;
+    let inference = crate::translate::models::acquire_inference(config)?;
+    let epoch = crate::translate::cache::try_prepare_item(
+        config,
+        "episode",
+        &episode.id,
+        media_fp,
+        expected_source_version,
+        cancel,
+    )?;
+    Ok((inference, epoch))
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_episode_translation_epoch_nonblocking(
+    config: &Config,
+    episode: &Episode,
+    source: &str,
+    version: &str,
+    media_fp: &str,
+    active: bool,
+    cancel: &AtomicBool,
+) -> Result<i64> {
+    try_start_episode_translation(
+        config, None, episode, source, version, media_fp, active, cancel,
+    )
+    .map(|(_, epoch)| epoch)
+}
+
 pub(crate) fn query_or_transcribe(
     config: &Config,
     store: &Store,
@@ -386,7 +643,7 @@ pub(crate) fn query_or_transcribe(
     transcribe: bool,
     stop: &Arc<AtomicBool>,
 ) -> Result<crate::transcript::TranscriptPage> {
-    query.validate()?;
+    let mode = query.effective_translation_mode(config)?;
     let resolved_id = store.podcast_episode_id(id)?;
     let episode = store.podcast_episode(&resolved_id)?;
     let confirmed_past_eof = if transcribe {
@@ -394,8 +651,94 @@ pub(crate) fn query_or_transcribe(
     } else {
         false
     };
+    // Capture before loading so a replacement between read and stat is visible.
+    let mut files = query
+        .translate
+        .then(|| CaptionFiles::read(config, &episode))
+        .transpose()?;
     let loaded = load_detailed(config, &episode, stop)?;
-    crate::transcript::build_page_with_eof(episode.id, "episode", loaded, query, confirmed_past_eof)
+    let loaded_source = loaded.as_ref().map_or("episode", |l| l.source);
+    let sample_owned: Vec<String> = loaded
+        .as_ref()
+        .map(|l| l.segments.iter().take(80).map(|s| s.text.clone()).collect())
+        .unwrap_or_default();
+    let source_version = loaded
+        .as_ref()
+        .map(crate::transcript::TranscriptInput::source_version_tag);
+    let mut page = crate::transcript::build_page_with_eof(
+        episode.id.clone(),
+        "episode",
+        loaded,
+        query,
+        confirmed_past_eof,
+    )?;
+    if mode != crate::config::SubtitleTranslationMode::Off {
+        let media_fp = crate::translate::cache::episode_media_fingerprint(&episode);
+        let sv = source_version.unwrap_or_else(|| "episode:-:-".into());
+        let page_cue_keys: Vec<_> = page
+            .items
+            .iter()
+            .filter(|c| !crate::translate::should_skip_translation(&c.text))
+            .map(|c| {
+                (
+                    c.start_ms,
+                    crate::translate::cue_key(c.start_ms, c.end_ms, &c.text),
+                )
+            })
+            .collect();
+        let sample_refs: Vec<&str> = sample_owned.iter().map(String::as_str).collect();
+        crate::transcript::apply_page_translation(
+            config,
+            "episode",
+            &episode.id,
+            &media_fp,
+            &sv,
+            &sample_refs,
+            &mut page,
+            query,
+            stop,
+            || {
+                crate::translate::cache::retry_write(stop, || {
+                    loop {
+                        match try_start_episode_translation(
+                            config,
+                            Some(store),
+                            &episode,
+                            loaded_source,
+                            &sv,
+                            &media_fp,
+                            false,
+                            stop,
+                        ) {
+                            Err(err)
+                                if err
+                                    .downcast_ref::<DomainError>()
+                                    .is_some_and(|e| e.code == ErrorCode::SubtitleBusy) =>
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                            }
+                            result => break result,
+                        }
+                    }
+                })
+            },
+            || {
+                if let Some(files) = &mut files {
+                    files.verify(
+                        config,
+                        Some(store),
+                        &episode,
+                        loaded_source,
+                        &sv,
+                        false,
+                        page_cue_keys.iter().map(|(ms, k)| (*ms, k.as_str())),
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(page)
 }
 
 fn prepare_audio(
@@ -635,6 +978,95 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_feed_rejects_old_transcript_even_with_unchanged_audio() {
+        use crate::podcast::{Feed, Preview};
+        use crate::translate::{PackId, cache};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.language = "en".into();
+        let store = Store::open(&config.data_dir.join("radio.db")).unwrap();
+        let url = "https://example.test/feed.xml";
+        let captions = "https://example.test/a.vtt";
+        let mut preview = Preview {
+            feed: Feed {
+                url: url.into(),
+                title: "Show".into(),
+                ..Default::default()
+            },
+            episodes: vec![Episode {
+                guid: Some("unchanged".into()),
+                title: "Episode".into(),
+                url: "https://example.test/audio".into(),
+                transcripts: vec![Transcript {
+                    url: captions.into(),
+                    mime: "text/vtt".into(),
+                    language: Some("en".into()),
+                }],
+                ..Default::default()
+            }],
+        };
+        let feed = store.podcast_subscribe(&preview, url).unwrap();
+        let old = store.podcast_episodes(&feed.id).unwrap().remove(0);
+        let stop = AtomicBool::new(false);
+        let segs = parse(b"00:01.000 --> 00:02.000\nHello").unwrap();
+        save(&config, &old, captions.into(), segs.clone(), &stop).unwrap();
+        let feed_sv = cached_detailed(&config, &old)
+            .unwrap()
+            .unwrap()
+            .source_version_tag();
+        let fp = cache::episode_media_fingerprint(&old);
+        let prepare = |ep: &Episode, source, sv| {
+            prepare_episode_translation_epoch_nonblocking(
+                &config, ep, source, sv, &fp, false, &stop,
+            )
+        };
+        prepare(&old, "feed", &feed_sv).unwrap();
+        preview.episodes[0].transcripts.clear();
+        store
+            .podcast_refresh_merge(&feed, Some(preview.clone()))
+            .unwrap();
+        let fresh = current_episode(&store, &old).unwrap();
+        super::super::progressive::test_hooks::write_and_append_checkpoint(
+            &config,
+            &fresh,
+            &[(0, None, segs)],
+        )
+        .unwrap();
+        let sv = cache::source_version_tag("local-asr", Some("en"), "local-asr");
+        let epoch = prepare(&fresh, "local-asr", &sv).unwrap();
+        assert!(
+            cache::upsert_entries(
+                &config,
+                "episode",
+                &old.id,
+                &fp,
+                &sv,
+                epoch,
+                PackId::EnZh,
+                &[("key".into(), "你好".into())]
+            )
+            .unwrap()
+        );
+        for replacement in [None, Some("https://example.test/b.vtt")] {
+            if let Some(url) = replacement {
+                preview.episodes[0].transcripts.push(Transcript {
+                    url: url.into(),
+                    ..old.transcripts[0].clone()
+                });
+                store
+                    .podcast_refresh_merge(&feed, Some(preview.clone()))
+                    .unwrap();
+            }
+            assert!(prepare(&old, "feed", &feed_sv).is_err());
+            assert_eq!(prepare(&fresh, "local-asr", &sv).unwrap(), epoch);
+            let kept =
+                cache::load_entries(&config, "episode", &old.id, &fp, Some(&sv), PackId::EnZh)
+                    .unwrap();
+            assert_eq!(kept["key"], "你好");
+        }
+    }
+
+    #[test]
     fn parses_vtt_and_srt_with_identifiers_settings_markup_and_unicode() {
         let s = parse(b"\xef\xbb\xbfWEBVTT\r\n\r\ncue\r\n00:01.000 --> 00:03.500 align:start\r\n<v Alice>Hello &amp; welcome</v>\r\nagain\r\n\r\nNOTE ignored\r\n00:00.000 --> 00:01.000\r\nignore").unwrap();
         assert_eq!((s[0].start_ms, s[0].end_ms), (1000, 3500));
@@ -672,5 +1104,143 @@ mod tests {
         let partial = full.with_extension("partial.json");
         fs::write(&partial, b"{broken-partial").unwrap();
         assert!(load_detailed(&config, &episode, &stop).is_err());
+    }
+
+    #[test]
+    fn live_translation_checks_flushed_windows_and_allows_pending_cues() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.language = "en".into();
+        let episode = Episode {
+            id: "live".into(),
+            ..Default::default()
+        };
+        let mut files = CaptionFiles::read(&config, &episode).unwrap();
+        let sv = crate::translate::cache::source_version_tag("local-asr", Some("en"), "local-asr");
+        let first = crate::translate::cue_key(1000, 2000, "Hello");
+        let next = crate::translate::cue_key(16000, 17000, "Next");
+        let mut validate = || {
+            files.verify(
+                &config,
+                None,
+                &episode,
+                "local-asr",
+                &sv,
+                true,
+                [(1000, first.as_str()), (16000, next.as_str())].into_iter(),
+            )
+        };
+        let segments = parse(b"00:01.000 --> 00:02.000\nHello").unwrap();
+        let path = super::super::progressive::test_hooks::write_and_append_checkpoint(
+            &config,
+            &episode,
+            &[(0, None, segments)],
+        )
+        .unwrap();
+        validate().unwrap();
+        // The next cue is now covered but the recognizer changed its text.
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        let updated = parse(b"00:16.000 --> 00:17.000\nChanged").unwrap();
+        writeln!(file, "{}", serde_json::json!([1, null, updated])).unwrap();
+        assert!(validate().is_err());
+    }
+
+    #[test]
+    fn progressive_and_complete_asr_share_language_and_translation_source_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.language = "en".into();
+        let episode = Episode {
+            id: "prog-sync-ep".into(),
+            url: "https://example.test/ep.mp3".into(),
+            ..Default::default()
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let seg = Segment {
+            epoch: 0,
+            start_ms: 1_000,
+            end_ms: 3_000,
+            text: "Hello from progressive captions.".into(),
+        };
+
+        // 1. Progressive TUI update carries the normalized ASR language.
+        let asr_lang =
+            crate::transcript::parse_asr_language(&crate::transcript::asr_source_key(&config));
+        assert_eq!(asr_lang.as_deref(), Some("en"));
+        let captions = super::super::progressive::Captions::new_with_language(
+            episode.clone(),
+            asr_lang.clone(),
+        );
+        let update = captions.take(true).unwrap();
+        let mut speech_ctrl = crate::speech::Controller::default();
+        speech_ctrl.enabled(true);
+        speech_ctrl.publish_episode(
+            1,
+            &episode,
+            super::super::progressive::CaptionUpdate {
+                reset: true,
+                language: update.language,
+                segments: vec![seg.clone()],
+            },
+        );
+        let (prog_src, prog_lang, prog_rev) = speech_ctrl.episode_metadata();
+        assert_eq!(prog_src, Some("local-asr"));
+        assert_eq!(prog_lang, Some("en"));
+        assert_eq!(prog_rev, None);
+        let prog_sv = crate::translate::cache::source_version_tag(
+            prog_src.unwrap(),
+            prog_lang,
+            prog_rev.unwrap_or(prog_src.unwrap()),
+        );
+
+        // 2. Store a translation cached under the progressive source_version.
+        let fp = crate::translate::cache::episode_media_fingerprint(&episode);
+        let epoch =
+            crate::translate::cache::prepare_item(&config, "episode", &episode.id, &fp, &prog_sv)
+                .unwrap();
+        let key = crate::translate::cue_key(seg.start_ms, seg.end_ms, &seg.text);
+        assert!(
+            crate::translate::cache::upsert_entries(
+                &config,
+                "episode",
+                &episode.id,
+                &fp,
+                &prog_sv,
+                epoch,
+                crate::translate::PackId::EnZh,
+                &[(key.clone(), "渐进字幕译文".into())],
+            )
+            .unwrap()
+        );
+
+        // 3. Complete ASR promotion & reload must produce the exact same source_version and hit SQLite cache.
+        save_detailed_with_end(
+            &config,
+            &episode,
+            "local-asr".into(),
+            Some(config.settings.subtitles.language.clone()),
+            Some(5_000),
+            vec![seg],
+            OverwritePolicy::PreserveAny,
+            &stop,
+        )
+        .unwrap();
+        let complete = load_detailed(&config, &episode, &stop).unwrap().unwrap();
+        assert_eq!(complete.source, "local-asr");
+        assert_eq!(complete.language.as_deref(), Some("en"));
+        assert_eq!(complete.source_version_tag(), prog_sv);
+
+        let hit = crate::translate::cache::load_entries_for_keys(
+            &config,
+            "episode",
+            &episode.id,
+            &fp,
+            Some(&complete.source_version_tag()),
+            crate::translate::PackId::EnZh,
+            &[key.as_str()],
+        )
+        .unwrap();
+        assert_eq!(hit.get(&key).map(String::as_str), Some("渐进字幕译文"));
     }
 }

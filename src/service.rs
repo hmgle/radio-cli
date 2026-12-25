@@ -181,6 +181,12 @@ fn delete_recording_in(
     if matches!(record.status.as_str(), "recording" | "finalizing") || record.recovery_pending {
         bail!(DomainError::new(ErrorCode::RecordingInUse));
     }
+    // Invalidate any cached recording translations BEFORE deleting media/index
+    // so a locked or unwritable translation cache fails atomically without
+    // leaving orphaned files or stale translation rows behind.
+    if let Some(cfg) = config {
+        crate::translate::cache::invalidate_item(cfg, "recording", id)?;
+    }
     if !index_only {
         for path in [
             std::path::PathBuf::from(&record.path),
@@ -198,7 +204,7 @@ fn delete_recording_in(
         }
     }
     if let Some(cfg) = config {
-        crate::transcript::remove_recording_cache(cfg, id);
+        crate::transcript::remove_recording_cache_files(cfg, id);
     }
     store.remove_recording_index(id)
 }

@@ -263,8 +263,14 @@ They are tied to the enclosure URL, declared size and duration, and supplied
 captions are also tied to their feed URL. Changed metadata invalidates a cache.
 A server replacing audio or inserting ads without changing those hints cannot
 be detected reliably: import matching captions or regenerate from the download.
-Files are limited to 10 MiB and 100,000 segments. Captions are not translated,
-and playback does not wait for recognition or fetches.
+Files are limited to 10 MiB and 100,000 segments. Optional offline EN↔ZH
+bilingual translation is available for podcast captions once a model pack is
+installed (see [Offline subtitle translation](configuration.md#offline-subtitle-translation));
+use `:subtitles translate [off|bilingual|translated|toggle|direction auto|en-zh|zh-en]`
+in the TUI. Translations are cached incrementally in
+`<data-dir>/translation/cache.sqlite3` (invalidated automatically when captions
+are re-imported), missing translations fall back to the original text, and
+playback never waits for recognition, translation, or fetches.
 
 ## OPML and configuration
 
@@ -314,13 +320,22 @@ radio podcast subtitles EPISODE_ID --transcribe
 radio podcast subtitles EPISODE_ID --file episode.vtt
 radio podcast transcript EPISODE_ID --from 00:00 --to 05:00 --limit 100 --json-v2
 radio podcast transcript EPISODE_ID --from 05:00 --to 10:00 --transcribe --json-v2
+radio podcast transcript EPISODE_ID --translation bilingual --translate --format srt
 ```
 
 `podcast transcript` reads bounded caption slices (text, SRT, VTT, or `--json-v2`)
 without modifying playback progress (`position_ms` or `completed`) or acquiring
 the playback `media.lock`, so it can run while the TUI is open. Pure reads never
-download audio or start ASR, and snapshot-read committed progressive windows
-without blocking on an active writer. With `--transcribe`, windowed ASR acquires
+download audio or start ASR (they still fetch declared RSS VTT/SRT captions
+when uncached locally), and snapshot-read committed progressive windows
+without blocking on an active writer. Pass `--translation off|bilingual|translated`
+and optional `--translation-direction auto|en-zh|zh-en` to read cached
+translations (default `off`, preserving the legacy JSON contract); add
+`--translate` to translate missing cues on **the requested page only** (bare
+`--translate` uses the configured non-off mode or `bilingual`, while
+`--translation off --translate` returns `usage_error`). Cache hits never
+require an installed model or inference lock, and missing translations fall
+back to the original text. With `--transcribe`, windowed ASR acquires
 the dedicated inference lock before probing remote HTTP range support (`206`
 with valid `Content-Range`), uses nonblocking per-episode writer locks
 (returning `subtitle_busy` on contention), never overwrites existing complete or

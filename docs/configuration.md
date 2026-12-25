@@ -417,6 +417,7 @@ model = "sensevoice-small-int8"
 language = "auto"
 threads = 0
 max_segment_secs = 8
+vad_profile = "standard"
 uv = "uv"
 # model_mirror = "https://mirror.example.com/radio-models/"
 ```
@@ -429,11 +430,13 @@ uv = "uv"
 | `model` | `"sensevoice-small-int8"` | This model, `"sensevoice-small-yue-int8"`, or `"qwen3-asr-0.6b-int8"`; must already be installed. |
 | `language` | `"auto"` | SenseVoice: `auto`, `zh`, `yue`, `en`, `ja`, `ko`; only `sensevoice-small-int8` follows this setting. Qwen3 requires `auto`. |
 | `threads` | `0` | Automatic: half the logical cores, limited to 1–4; explicit values: 1–32. |
-| `max_segment_secs` | `8` | VAD speech target, 2–20 seconds; a short trailing pause may be included. Delayed sync caps this to `clamp(sync_delay_secs - 2, 2, 5)` seconds (leaving headroom for trailing silence and inference) while respecting shorter explicit values. |
+| `max_segment_secs` | `8` | Speech segment duration target, 2–20 seconds. For offline SenseVoice transcription, Silero VAD keeps at least an 8-second context window and enforces shorter targets post-ASR via token timestamps (preserving intact text when timestamps are unavailable); live and delayed sync keep the latency/active-delay VAD budget (`clamp(sync_delay_secs - 2, 2, 5)` in delayed sync). |
+| `vad_profile` | `"standard"` | Silero VAD sensitivity preset: `"standard"` (`threshold=0.50`, `min_speech=250ms`) or `"high-recall"` (`threshold=0.30`, `min_speech=120ms`). High-recall applies only to the official `sensevoice-small-int8` model; other models always retain `"standard"`. |
 | `uv` | `"uv"` | Executable name/path used only by `setup`. |
 | `model_mirror` | unset | Optional model download base URL, with official fallback and fixed SHA-256 checks. |
 
 `:set subtitles.model ID` changes the session model and restarts recognition;
+`:set subtitles.vad_profile standard|high-recall` changes the session VAD sensitivity;
 `:subtitles toggle` changes the session switch; `:subtitles sync [delayed|off|toggle]`,
 `:set subtitles.sync off|delayed`, and `:set subtitles.sync_delay_secs 4-20` adjust
 delayed synchronization for the session. None of these commands rewrite your config.
@@ -480,6 +483,54 @@ Subtitle failure does not stop playback or recording. Recording adds its usual
 connection; some stations restrict listener connections. Track artwork probing
 yields while subtitles are enabled, including loading, retry waits and failures.
 
-Live recognition provides session-only transcription, without translation,
-recording transcription, export, or cloud recognition. ASR text can be wrong,
-especially over music or noise; model benchmarks are not guarantees for radio.
+Live recognition provides session-only transcription, without live radio
+translation, recording playback subtitles, export, or cloud recognition. ASR
+text can be wrong, especially over music or noise; model benchmarks are not
+guarantees for radio.
+
+## Offline subtitle translation
+
+Optional offline English↔Chinese bilingual subtitle translation is available for
+podcast TUI playback (RSS, imported, and complete/progressive ASR captions) and
+for `podcast transcript` / `recordings transcript` CLI queries and exports.
+Translation runs inside an isolated internal subprocess (`current_exe()`) using
+the pure-Rust [fxtranslate](https://crates.io/crates/fxtranslate) 0.5.0 engine
+(`portable` scalar backend with mmap model loading; no Python runtime required).
+Model installation is strictly explicit and never downloads automatically:
+
+```sh
+radio subtitles translate doctor
+radio subtitles translate models list
+radio subtitles translate models install en-zh
+radio subtitles translate models verify en-zh
+```
+
+Downloaded Mozilla Firefox Translations packs (`en-zh` and `zh-en`) are stored
+under `<data-dir>/translation/models/<pack>/` after dual SHA-256 verification
+(compressed `.zst` and bounded decompressed payload) and are shared by both TUI
+and CLI. Cached translations live in `<data-dir>/translation/cache.sqlite3`
+(WAL mode, keyed by hashed item identity, media fingerprint, pack, model
+version, vocabulary mode, and cue key) and are invalidated on subtitle
+re-import or recording removal. Pure read-only queries never create
+`translation/` or `cache.sqlite3`.
+
+```toml
+[subtitles.translation]
+mode = "off" # off | bilingual | translated
+direction = "auto" # auto | en-zh | zh-en
+# model_mirror = "https://mirror.example.com/radio-translate-models/"
+```
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `mode` | `"off"` | TUI podcast display mode (`"off"`, `"bilingual"`, or `"translated"`). CLI transcript commands still default to `"off"` unless `--translation` or `--translate` is passed. |
+| `direction` | `"auto"` | `"auto"` resolves from trusted transcript language metadata or conservative multi-cue sampling (rejecting Japanese, Korean, other non-English Latin scripts, and low-confidence text to fall back to the original); `"en-zh"` or `"zh-en"` forces a pack. |
+| `model_mirror` | unset | Optional HTTP(S) mirror base URL (no credentials, query, or fragment) for translation model packs, with official Hugging Face fallback and fixed SHA-256 verification. |
+
+In the TUI, use `:subtitles translate [off|bilingual|translated|toggle|direction auto|en-zh|zh-en]`,
+`:set subtitles.translation.mode ...`, or `:set subtitles.translation.direction ...`
+to adjust the active session without rewriting your config. Live radio
+translation and local recording TUI subtitle playback are not included in this
+version. Source for the embedded MPL-2.0 `fxtranslate 0.5.0` crate is available
+on crates.io and upstream; model licenses are listed by
+`radio subtitles translate models list`.

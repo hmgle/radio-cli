@@ -1,0 +1,73 @@
+[
+  {
+    "id": "en-zh",
+    "version": "3.0",
+    "architecture": "base-memory",
+    "source_language": "en",
+    "target_language": "zh-Hans",
+    "vocab_mode": "full",
+    "license": "MPL-2.0",
+    "license_url": "https://www.mozilla.org/en-US/MPL/2.0/",
+    "provenance": "Mozilla Firefox Translations base-memory en->zh-Hans 3.0 (XXNEO/firefox-translations-models-v2@cefc51395452)",
+    "files": [
+      {
+        "role": "model",
+        "path": "model.enzh.intgemm.alphas.bin",
+        "url": "https://huggingface.co/XXNEO/firefox-translations-models-v2/resolve/cefc51395452c9040c64ac25a9f0e31a2a8719ed/en_zh-Hans/model.enzh.intgemm.alphas.bin.zst",
+        "compressed_size": 32923790,
+        "compressed_sha256": "f0c96e546b0af7c1fe84647d450b1eba0b0591c167e1ead135b334e4b54f6e08",
+        "size": 43849787,
+        "sha256": "4e5accc141373565ddc8fa1565bceaa8d0c3482a82cab8131c719ebcc6c2157c"
+      },
+      {
+        "role": "srcvocab",
+        "path": "srcvocab.enzh.spm",
+        "url": "https://huggingface.co/XXNEO/firefox-translations-models-v2/resolve/cefc51395452c9040c64ac25a9f0e31a2a8719ed/en_zh-Hans/srcvocab.enzh.spm.zst",
+        "compressed_size": 348078,
+        "compressed_sha256": "ec495ad8f0c80ba4eae5ac3b9a8e2ccb4a3a7becb1992efcfea5f4653ffdece1",
+        "size": 806952,
+        "sha256": "bd9b65504acc6d9726dd281f7defc2adb7c2c22d0688fe2f84697de25197c8c5"
+      },
+      {
+        "role": "trgvocab",
+        "path": "trgvocab.enzh.spm",
+        "url": "https://huggingface.co/XXNEO/firefox-translations-models-v2/resolve/cefc51395452c9040c64ac25a9f0e31a2a8719ed/en_zh-Hans/trgvocab.enzh.spm.zst",
+        "compressed_size": 354994,
+        "compressed_sha256": "25c6c984a7556cb6478b9f1748ff68d8fd433c0e7d472bfdbd4d64a2dffa21f1",
+        "size": 772004,
+        "sha256": "aded6993c36e440284d11cec3f6b8aef9c0e43188a772d80be342a713adf223d"
+      }
+    ]
+  },
+  {
+    "id": "zh-en",
+    "version": "3.1",
+    "architecture": "base-memory",
+    "source_language": "zh-Hans",
+    "target_language": "en",
+    "vocab_mode": "full",
+    "license": "MPL-2.0",
+    "license_url": "https://www.mozilla.org/en-US/MPL/2.0/",
+    "provenance": "Mozilla Firefox Translations base-memory zh-Hans->en 3.1 (XXNEO/firefox-translations-models-v2@cefc51395452)",
+    "files": [
+      {
+        "role": "model",
+        "path": "model.zhen.intgemm.alphas.bin",
+        "url": "https://huggingface.co/XXNEO/firefox-translations-models-v2/resolve/cefc51395452c9040c64ac25a9f0e31a2a8719ed/zh-Hans_en/model.zhen.intgemm.alphas.bin.zst",
+        "compressed_size": 32186434,
+        "compressed_sha256": "37af47d465cd0bfdf5cf3c6452e860c6682519a7109f86c33cf5f332a3f4cfa4",
+        "size": 43977787,
+        "sha256": "5cd149601802fc8a18124a1c1306144dbbedc058630c4ddb2d53aa76fa9c7c06"
+      },
+      {
+        "role": "vocab",
+        "path": "vocab.zhen.spm",
+        "url": "https://huggingface.co/XXNEO/firefox-translations-models-v2/resolve/cefc51395452c9040c64ac25a9f0e31a2a8719ed/zh-Hans_en/vocab.zhen.spm.zst",
+        "compressed_size": 611595,
+        "compressed_sha256": "4f9c18c3665d995845a4e3ff71476a881a2c4257a5caf88a042237f4d1f14e58",
+        "size": 1359697,
+        "sha256": "dff594318ab7d8b7b60b844ab98ebe6b932ae8045fab15235404c787715965b3"
+      }
+    ]
+  }
+]

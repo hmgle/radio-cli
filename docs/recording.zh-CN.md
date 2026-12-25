@@ -67,6 +67,7 @@ radio-cli 在启动 FFmpeg 前用 ffprobe 探测实际音轨，不会盲信目�
 radio recordings list
 radio recordings info <ID>
 radio recordings transcript <ID> --from 00:00 --to 05:00 --transcribe
+radio recordings transcript <ID> --translation bilingual --translate --format srt
 radio recordings play <ID>
 radio recordings remove <ID>
 radio recordings remove <ID> --index-only
@@ -83,9 +84,14 @@ radio recordings open
 原路径替换文件后自动失效），确认越界至 EOF 时直接返回 `status: "uncovered"` 而不
 启动 ASR 或写入假覆盖范围，补齐至结尾后自动提升为完整缓存；活跃或待恢复录音返回
 `recording_in_use`。
+传入 `--translation off|bilingual|translated` 与可选 `--translation-direction auto|en-zh|zh-en`
+可读取已缓存译文（默认 `off`）；显式传入 `--translate` 时仅翻译当前请求页的缺译句段
+（持有共享 `RecordingLock`、校验磁盘音频指纹，对录制中、`finalizing` 或待恢复录音返回
+`recording_in_use`）。
 `recordings remove` 默认删除索引对应的媒体文件与 sidecar，`--index-only`
 保留媒体文件与 sidecar 仅删索引；两种模式均会清理 `data_dir` 下的全部派生录音字幕缓存
-（含完整与局部文件；录音处于录制、播放、转写或待恢复状态时返回 `recording_in_use`）。
+（含完整、局部文件与 `translation/cache.sqlite3` 中的录音译文缓存；录音处于录制、播放、
+转写、翻译或待恢复状态时返回 `recording_in_use`）。
 `recordings open` 使用平台文件管理器打开配置的录音目录。
 
 中断或失败的录音会保留 `.part` 文件和诊断状态。`radio recordings recover`（以及 TUI

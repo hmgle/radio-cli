@@ -1,4 +1,10 @@
 fn main() {
+    if let Some(arg1) = std::env::args_os().nth(1)
+        && arg1 == radio_cli::translate::INTERNAL_WORKER_ARG
+    {
+        let probe = std::env::args_os().nth(2).is_some_and(|a| a == "--probe");
+        std::process::exit(radio_cli::translate::run_internal_worker(probe));
+    }
     let json_v2 = std::env::args_os()
         .skip(1)
         .take_while(|s| s != "--")

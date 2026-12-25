@@ -51,84 +51,401 @@ impl DetailsCache {
     }
 }
 
+struct CachedCueLines {
+    segment: crate::speech::Segment,
+    key: String,
+    tr_rev: u64,
+    sep_lines: Vec<Line<'static>>,
+    lines: Vec<(bool, Line<'static>)>,
+}
+
 #[derive(Default)]
 pub(super) struct SubtitleCache {
     timeline: Option<(u64, String)>,
     history: std::sync::Arc<std::collections::VecDeque<crate::speech::Segment>>,
     width: u16,
-    lines: Vec<(usize, Line<'static>)>,
+    tr_mode: crate::config::SubtitleTranslationMode,
+    tr_revision: u64,
+    cues: Vec<CachedCueLines>,
     starts: Vec<usize>,
+    total_lines: usize,
     #[cfg(test)]
     pub wrapped: usize,
 }
 
+impl SubtitleCache {
+    fn cue_at(&self, line_idx: usize) -> Option<(usize, usize)> {
+        if self.starts.is_empty() || line_idx >= self.total_lines {
+            return None;
+        }
+        let i = self
+            .starts
+            .partition_point(|&st| st <= line_idx)
+            .saturating_sub(1);
+        Some((i, line_idx.saturating_sub(self.starts[i])))
+    }
+
+    fn visible_slice(&self, scroll: usize, height: usize) -> Vec<(usize, bool, Line<'static>)> {
+        if height == 0 || scroll >= self.total_lines || self.cues.is_empty() {
+            return Vec::new();
+        }
+        let start_cue = self
+            .starts
+            .partition_point(|&st| st <= scroll)
+            .saturating_sub(1);
+        let end_line = (scroll + height).min(self.total_lines);
+        let mut out = Vec::with_capacity(end_line - scroll);
+        for (i, cue) in self.cues.iter().enumerate().skip(start_cue) {
+            let base = self.starts[i];
+            if base >= end_line {
+                break;
+            }
+            let cue_total = cue.lines.len() + 1; // +1 trailing blank line
+            let rel_start = scroll.saturating_sub(base);
+            let rel_end = (end_line - base).min(cue_total);
+            for rel in rel_start..rel_end {
+                if let Some((is_tr, line)) = cue.lines.get(rel) {
+                    out.push((i, *is_tr, line.clone()));
+                } else {
+                    out.push((i, false, Line::raw("")));
+                }
+            }
+        }
+        out
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SubtitleHistoryCache {
+    timeline: Option<(u64, String)>,
     history: std::sync::Arc<std::collections::VecDeque<crate::speech::Segment>>,
     width: u16,
     locale: Option<crate::messages::Locale>,
-    lines: Vec<(Option<usize>, Line<'static>)>,
+    tr_mode: crate::config::SubtitleTranslationMode,
+    tr_revision: u64,
+    cues: Vec<CachedCueLines>,
     starts: Vec<usize>,
+    total_lines: usize,
+}
+
+fn format_cue_lines(
+    prefix: &str,
+    original: &str,
+    translated: Option<&str>,
+    mode: crate::config::SubtitleTranslationMode,
+    width: u16,
+) -> Vec<(bool, Line<'static>)> {
+    use crate::config::SubtitleTranslationMode;
+    let indent = " ".repeat(prefix.width().min(16));
+    match mode {
+        SubtitleTranslationMode::Off => {
+            let text = format!("{prefix}{original}");
+            subtitle_lines(&text, width)
+                .into_iter()
+                .map(|l| (false, l))
+                .collect()
+        }
+        SubtitleTranslationMode::Translated => {
+            let shown = translated
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(original);
+            let text = format!("{prefix}{shown}");
+            let is_tr = translated.is_some_and(|t| !t.trim().is_empty());
+            subtitle_lines(&text, width)
+                .into_iter()
+                .map(|l| (is_tr, l))
+                .collect()
+        }
+        SubtitleTranslationMode::Bilingual => {
+            let mut out: Vec<(bool, Line<'static>)> =
+                subtitle_lines(&format!("{prefix}{original}"), width)
+                    .into_iter()
+                    .map(|l| (false, l))
+                    .collect();
+            if let Some(tr) = translated
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && *t != original.trim())
+            {
+                out.extend(
+                    subtitle_lines(&format!("{indent}{tr}"), width)
+                        .into_iter()
+                        .map(|l| (true, l)),
+                );
+            }
+            out
+        }
+    }
+}
+
+fn subtitle_translation_badge(tr: &crate::translate::TranslationSnapshot) -> Option<String> {
+    use crate::{config::SubtitleTranslationMode, translate::TranslationStatus};
+    if tr.mode == SubtitleTranslationMode::Off {
+        return None;
+    }
+    match &tr.status {
+        TranslationStatus::Idle => None,
+        TranslationStatus::Loading => Some(
+            crate::t!("translate_status_loading", "pack" => tr.pack.map_or("auto", |p| p.label())),
+        ),
+        TranslationStatus::Translating => Some(crate::t!(
+            "translate_status_progress",
+            "pack" => tr.pack.map_or("auto", |p| p.label()),
+            "done" => tr.translated_count,
+            "total" => tr.total_count
+        )),
+        TranslationStatus::Done => Some(
+            crate::t!("translate_status_done", "pack" => tr.pack.map_or("auto", |p| p.label())),
+        ),
+        TranslationStatus::ModelMissing(pack) => {
+            Some(crate::t!("translate_status_model_missing", "id" => pack.as_str()))
+        }
+        TranslationStatus::Unsupported => Some(crate::t!("translate_status_unsupported").into()),
+        TranslationStatus::Busy => Some(crate::t!("translate_status_busy").into()),
+        TranslationStatus::Failed(detail) => {
+            Some(crate::t!("translate_status_failed", "detail" => detail))
+        }
+    }
+}
+
+fn subtitle_status_message(subtitles: &crate::speech::Snapshot) -> String {
+    match subtitle_translation_badge(&subtitles.translation) {
+        Some(badge) => format!("{} · {badge}", subtitles.message),
+        None => subtitles.message.clone(),
+    }
 }
 
 impl SubtitleHistoryCache {
+    fn cue_at(&self, line_idx: usize) -> Option<(usize, usize)> {
+        if self.starts.is_empty() || line_idx >= self.total_lines {
+            return None;
+        }
+        let i = self
+            .starts
+            .partition_point(|&st| st <= line_idx)
+            .saturating_sub(1);
+        Some((i, line_idx.saturating_sub(self.starts[i])))
+    }
+
+    fn visible_slice(
+        &self,
+        scroll: usize,
+        height: usize,
+    ) -> Vec<(Option<usize>, bool, Line<'static>)> {
+        if height == 0 || scroll >= self.total_lines || self.cues.is_empty() {
+            return Vec::new();
+        }
+        // `starts[i]` is the first content line of cue `i`; its separator (if any) sits right above it.
+        let mut start_cue = self
+            .starts
+            .partition_point(|&st| st <= scroll)
+            .saturating_sub(1);
+        while start_cue > 0
+            && self.starts[start_cue].saturating_sub(self.cues[start_cue].sep_lines.len()) > scroll
+        {
+            start_cue -= 1;
+        }
+        let end_line = (scroll + height).min(self.total_lines);
+        let mut out = Vec::with_capacity(end_line - scroll);
+        for (i, cue) in self.cues.iter().enumerate().skip(start_cue) {
+            let block_base = self.starts[i].saturating_sub(cue.sep_lines.len());
+            if block_base >= end_line {
+                break;
+            }
+            let sep_len = cue.sep_lines.len();
+            let block_len = sep_len + cue.lines.len();
+            let rel_start = scroll.saturating_sub(block_base);
+            let rel_end = (end_line - block_base).min(block_len);
+            for rel in rel_start..rel_end {
+                if rel < sep_len {
+                    out.push((None, false, cue.sep_lines[rel].clone()));
+                } else {
+                    let (is_tr, line) = &cue.lines[rel - sep_len];
+                    out.push((Some(i), *is_tr, line.clone()));
+                }
+            }
+        }
+        out
+    }
+
     fn sync(
         &mut self,
-        history: &std::sync::Arc<std::collections::VecDeque<crate::speech::Segment>>,
+        subtitles: &crate::speech::Snapshot,
         width: u16,
+        follow: bool,
+        scroll: &mut u16,
     ) {
+        let history = &subtitles.history;
+        let translation = &subtitles.translation;
         let locale = Some(crate::messages::locale());
-        let same_width = self.width == width && self.locale == locale;
-        if same_width && std::sync::Arc::ptr_eq(&self.history, history) {
+        let replaced = self.timeline != subtitles.timeline;
+        let same_layout = !replaced
+            && self.width == width
+            && self.locale == locale
+            && self.tr_mode == translation.mode;
+        let same_history = std::sync::Arc::ptr_eq(&self.history, history);
+        if same_layout
+            && same_history
+            && (translation.mode == crate::config::SubtitleTranslationMode::Off
+                || self.tr_revision == translation.revision)
+        {
             return;
         }
-        let shared = if same_width {
-            self.history
-                .iter()
-                .zip(history.iter())
-                .take_while(|(a, b)| a == b)
-                .count()
+
+        let reading = if !follow && !replaced {
+            self.cue_at(usize::from(*scroll))
+                .and_then(|(i, off)| self.history.get(i).cloned().map(|seg| (seg, off)))
         } else {
-            0
+            None
         };
-        if shared < self.starts.len() {
-            let cut = self.starts.get(shared).copied().unwrap_or(0);
-            self.lines.truncate(cut);
-            self.starts.truncate(shared);
-        }
-        self.width = width;
-        self.locale = locale;
-        self.history = std::sync::Arc::clone(history);
-        let mut epoch = shared
-            .checked_sub(1)
-            .and_then(|i| history.get(i))
-            .map(|s| s.epoch);
-        for (i, segment) in history.iter().enumerate().skip(shared) {
-            if epoch.is_some_and(|old| old != segment.epoch) {
-                self.lines.extend(
+
+        let use_tr = translation.mode != crate::config::SubtitleTranslationMode::Off;
+        let entries_guard = use_tr.then(|| translation.entries.read());
+        let mut first_dirty = history.len();
+
+        if same_layout && same_history && self.cues.len() == history.len() {
+            // Fast path: translation batch updated only a few cues; reuse precomputed keys in-place.
+            for (i, cue) in self.cues.iter_mut().enumerate() {
+                let (tr_rev, tr_text) = entries_guard
+                    .as_ref()
+                    .and_then(|g| g.get(&cue.key))
+                    .map_or((0, None), |(rev, txt)| (*rev, Some(txt.as_str())));
+                if cue.tr_rev == tr_rev {
+                    continue;
+                }
+                if i < first_dirty {
+                    first_dirty = i;
+                }
+                let prefix = format!(
+                    "[{}:{:02}–{}:{:02}] ",
+                    cue.segment.start_ms / 60000,
+                    cue.segment.start_ms / 1000 % 60,
+                    cue.segment.end_ms / 60000,
+                    cue.segment.end_ms / 1000 % 60,
+                );
+                cue.tr_rev = tr_rev;
+                cue.lines =
+                    format_cue_lines(&prefix, &cue.segment.text, tr_text, translation.mode, width);
+            }
+        } else {
+            let old_cues = std::mem::take(&mut self.cues);
+            let mut old_iter = old_cues.into_iter();
+            let mut next_cues = Vec::with_capacity(history.len());
+            let mut same_prefix = same_layout;
+            let mut prev_epoch: Option<u64> = None;
+
+            for (i, segment) in history.iter().enumerate() {
+                let prev = if same_layout { old_iter.next() } else { None };
+                let need_sep = prev_epoch.is_some_and(|old| old != segment.epoch);
+                prev_epoch = Some(segment.epoch);
+
+                let reused_key = prev
+                    .as_ref()
+                    .filter(|c| c.segment == *segment)
+                    .map(|c| c.key.clone());
+                let key = if use_tr {
+                    reused_key.unwrap_or_else(|| {
+                        crate::translate::cue_key(segment.start_ms, segment.end_ms, &segment.text)
+                    })
+                } else {
+                    reused_key.unwrap_or_default()
+                };
+                let (tr_rev, tr_text) = entries_guard
+                    .as_ref()
+                    .and_then(|g| g.get(&key))
+                    .map_or((0, None), |(rev, txt)| (*rev, Some(txt.as_str())));
+
+                if let Some(cached) = prev
+                    && cached.segment == *segment
+                    && cached.tr_rev == tr_rev
+                    && cached.sep_lines.is_empty() != need_sep
+                {
+                    next_cues.push(cached);
+                    continue;
+                }
+                if same_prefix {
+                    first_dirty = i;
+                    same_prefix = false;
+                }
+                let sep_lines = if need_sep {
                     wrapped_lines(
                         &format!("\n── {} ──", crate::t!("subtitle_interrupted")),
                         width,
                     )
-                    .into_iter()
-                    .map(|l| (None, l)),
+                } else {
+                    Vec::new()
+                };
+                let prefix = format!(
+                    "[{}:{:02}–{}:{:02}] ",
+                    segment.start_ms / 60000,
+                    segment.start_ms / 1000 % 60,
+                    segment.end_ms / 60000,
+                    segment.end_ms / 1000 % 60,
                 );
+                let lines =
+                    format_cue_lines(&prefix, &segment.text, tr_text, translation.mode, width);
+                next_cues.push(CachedCueLines {
+                    segment: segment.clone(),
+                    key,
+                    tr_rev,
+                    sep_lines,
+                    lines,
+                });
             }
-            epoch = Some(segment.epoch);
-            self.starts.push(self.lines.len());
-            let text = format!(
-                "[{}:{:02}–{}:{:02}] {}",
-                segment.start_ms / 60000,
-                segment.start_ms / 1000 % 60,
-                segment.end_ms / 60000,
-                segment.end_ms / 1000 % 60,
-                segment.text
-            );
-            self.lines.extend(
-                subtitle_lines(&text, width)
-                    .into_iter()
-                    .map(|l| (Some(i), l)),
-            );
+            if same_prefix && next_cues.len() < self.starts.len() {
+                first_dirty = next_cues.len();
+            }
+            if !same_layout {
+                first_dirty = 0;
+            }
+            self.cues = next_cues;
+        }
+        drop(entries_guard);
+
+        let rebuild_from = if same_layout {
+            first_dirty.min(self.starts.len())
+        } else {
+            0
+        };
+        let mut running = if rebuild_from == 0 {
+            0
+        } else {
+            self.starts[rebuild_from - 1] + self.cues[rebuild_from - 1].lines.len()
+        };
+        self.starts.truncate(rebuild_from);
+        for cue in self.cues.iter().skip(rebuild_from) {
+            running += cue.sep_lines.len();
+            self.starts.push(running);
+            running += cue.lines.len();
+        }
+        self.total_lines = running;
+        self.timeline = subtitles.timeline.clone();
+        self.width = width;
+        self.locale = locale;
+        self.tr_mode = translation.mode;
+        self.tr_revision = translation.revision;
+        self.history = std::sync::Arc::clone(history);
+
+        if let Some((cue, offset)) = reading {
+            let i = self
+                .history
+                .iter()
+                .position(|s| s == &cue)
+                .unwrap_or_else(|| {
+                    if subtitles.timed {
+                        self.history.partition_point(|s| s.start_ms < cue.start_ms)
+                    } else {
+                        self.history
+                            .iter()
+                            .position(|s| s.epoch == cue.epoch && s.start_ms >= cue.start_ms)
+                            .unwrap_or(self.history.len())
+                    }
+                    .min(self.history.len().saturating_sub(1))
+                });
+            if let Some(&from) = self.starts.get(i) {
+                let end = from + self.cues.get(i).map_or(1, |c| c.lines.len().max(1));
+                let anchored = from + offset.min(end.saturating_sub(from + 1));
+                *scroll = anchored.min(usize::from(u16::MAX)) as u16;
+            }
         }
     }
 }
@@ -193,10 +510,11 @@ fn render_subtitle_details(frame: &mut Frame, app: &mut App, view: &View) {
         return;
     }
     let title = view.status.station.as_ref().map_or("", |s| s.name.as_str());
+    let status_msg = subtitle_status_message(&view.subtitles);
     let heading = if title.is_empty() {
-        view.subtitles.message.clone()
+        status_msg
     } else {
-        format!("{}\n{}", crate::clean_text(title), view.subtitles.message)
+        format!("{}\n{}", crate::clean_text(title), status_msg)
     };
     let heading_lines = subtitle_lines(&heading, inner.width);
     let heading_height = heading_lines.len().min(3).min(usize::from(inner.height)) as u16;
@@ -213,18 +531,17 @@ fn render_subtitle_details(frame: &mut Frame, app: &mut App, view: &View) {
         ..inner
     };
     let mut cache = app.subtitle_cache.borrow_mut();
+    let tr = &view.subtitles.translation;
     let replaced = cache.timeline != view.subtitles.timeline;
-    if !std::sync::Arc::ptr_eq(&cache.history, &view.subtitles.history)
-        || cache.width != inner.width
-        || replaced
-    {
+    let same_history = std::sync::Arc::ptr_eq(&cache.history, &view.subtitles.history);
+    let tr_changed = cache.tr_mode != tr.mode
+        || (tr.mode != crate::config::SubtitleTranslationMode::Off
+            && cache.tr_revision != tr.revision);
+    if !same_history || cache.width != inner.width || replaced || tr_changed {
         let reading = if !app.subtitle_details_follow && !replaced {
-            cache.lines.get(app.subtitle_scroll).map(|(i, _)| {
-                (
-                    cache.history[*i].clone(),
-                    app.subtitle_scroll - cache.starts[*i],
-                )
-            })
+            cache
+                .cue_at(app.subtitle_scroll)
+                .and_then(|(i, off)| cache.history.get(i).cloned().map(|seg| (seg, off)))
         } else {
             None
         };
@@ -232,49 +549,129 @@ fn render_subtitle_details(frame: &mut Frame, app: &mut App, view: &View) {
             app.subtitle_details_follow = true;
             app.subtitle_scroll = 0;
         }
-        let shared = if cache.width == inner.width && !replaced {
-            cache
-                .history
-                .iter()
-                .zip(view.subtitles.history.iter())
-                .take_while(|(old, new)| old == new)
-                .count()
+        let same_layout = cache.width == inner.width && !replaced && cache.tr_mode == tr.mode;
+        let use_tr = tr.mode != crate::config::SubtitleTranslationMode::Off;
+        let entries_guard = use_tr.then(|| tr.entries.read());
+        let mut first_dirty = view.subtitles.history.len();
+
+        if same_layout && same_history && cache.cues.len() == view.subtitles.history.len() {
+            // Fast path: translation batch updated only a few cues; reuse precomputed keys in-place.
+            #[cfg(test)]
+            let mut wrapped_delta = 0usize;
+            for (i, cue) in cache.cues.iter_mut().enumerate() {
+                let (tr_rev, tr_text) = entries_guard
+                    .as_ref()
+                    .and_then(|g| g.get(&cue.key))
+                    .map_or((0, None), |(rev, txt)| (*rev, Some(txt.as_str())));
+                if cue.tr_rev == tr_rev {
+                    continue;
+                }
+                if i < first_dirty {
+                    first_dirty = i;
+                }
+                #[cfg(test)]
+                {
+                    wrapped_delta += 1;
+                }
+                let prefix = format!(
+                    "[{}:{:02}] ",
+                    cue.segment.start_ms / 60000,
+                    cue.segment.start_ms / 1000 % 60
+                );
+                cue.tr_rev = tr_rev;
+                cue.lines =
+                    format_cue_lines(&prefix, &cue.segment.text, tr_text, tr.mode, inner.width);
+            }
+            #[cfg(test)]
+            {
+                cache.wrapped += wrapped_delta;
+            }
+        } else {
+            let old_cues = std::mem::take(&mut cache.cues);
+            let mut old_iter = old_cues.into_iter();
+            let mut next_cues = Vec::with_capacity(view.subtitles.history.len());
+            let mut same_prefix = same_layout;
+
+            for (i, s) in view.subtitles.history.iter().enumerate() {
+                let prev = if same_layout { old_iter.next() } else { None };
+                let reused_key = prev
+                    .as_ref()
+                    .filter(|c| c.segment == *s)
+                    .map(|c| c.key.clone());
+                let key = if use_tr {
+                    reused_key
+                        .unwrap_or_else(|| crate::translate::cue_key(s.start_ms, s.end_ms, &s.text))
+                } else {
+                    reused_key.unwrap_or_default()
+                };
+                let (tr_rev, tr_text) = entries_guard
+                    .as_ref()
+                    .and_then(|g| g.get(&key))
+                    .map_or((0, None), |(rev, txt)| (*rev, Some(txt.as_str())));
+                if let Some(cached) = prev
+                    && cached.segment == *s
+                    && cached.tr_rev == tr_rev
+                {
+                    next_cues.push(cached);
+                    continue;
+                }
+                if same_prefix {
+                    first_dirty = i;
+                    same_prefix = false;
+                }
+                #[cfg(test)]
+                {
+                    cache.wrapped += 1;
+                }
+                let prefix = format!("[{}:{:02}] ", s.start_ms / 60000, s.start_ms / 1000 % 60);
+                let lines = format_cue_lines(&prefix, &s.text, tr_text, tr.mode, inner.width);
+                next_cues.push(CachedCueLines {
+                    segment: s.clone(),
+                    key,
+                    tr_rev,
+                    sep_lines: Vec::new(),
+                    lines,
+                });
+            }
+            if same_prefix && next_cues.len() < cache.starts.len() {
+                first_dirty = next_cues.len();
+            }
+            if !same_layout {
+                first_dirty = 0;
+            }
+            cache.cues = next_cues;
+        }
+        drop(entries_guard);
+
+        let rebuild_from = if same_layout {
+            first_dirty.min(cache.starts.len())
         } else {
             0
         };
-        let keep_lines = cache
-            .starts
-            .get(shared)
-            .copied()
-            .unwrap_or(cache.lines.len());
-        cache.lines.truncate(keep_lines);
-        cache.starts.truncate(shared);
+        let mut running = if rebuild_from == 0 {
+            0
+        } else {
+            cache.starts[rebuild_from - 1] + cache.cues[rebuild_from - 1].lines.len() + 1
+        };
+        {
+            let SubtitleCache { cues, starts, .. } = &mut *cache;
+            starts.truncate(rebuild_from);
+            for cue in cues.iter().skip(rebuild_from) {
+                starts.push(running);
+                running += cue.lines.len() + 1;
+            }
+        }
+        cache.total_lines = running;
         cache.history = view.subtitles.history.clone();
         cache.timeline = view.subtitles.timeline.clone();
         cache.width = inner.width;
-        for (i, s) in view.subtitles.history.iter().enumerate().skip(shared) {
-            #[cfg(test)]
-            {
-                cache.wrapped += 1;
-            }
-            let start = cache.lines.len();
-            cache.starts.push(start);
-            let text = format!(
-                "[{}:{:02}] {}",
-                s.start_ms / 60000,
-                s.start_ms / 1000 % 60,
-                s.text
-            );
-            cache.lines.extend(
-                subtitle_lines(&text, inner.width)
-                    .into_iter()
-                    .map(|l| (i, l)),
-            );
-            cache.lines.push((i, Line::raw("")));
-        }
+        cache.tr_mode = tr.mode;
+        cache.tr_revision = tr.revision;
+
         if let Some((cue, offset)) = reading {
             // Preserve the top cue and its wrapped-line offset when earlier
-            // cues arrive. Text edits fall back to the same audio position.
+            // cues arrive or receive translations. Text edits fall back to the
+            // same audio position.
             let i = cache
                 .history
                 .iter()
@@ -296,11 +693,11 @@ fn render_subtitle_details(frame: &mut Frame, app: &mut App, view: &View) {
                 .starts
                 .get(i + 1)
                 .copied()
-                .unwrap_or(cache.lines.len());
+                .unwrap_or(cache.total_lines);
             app.subtitle_scroll = from + offset.min(end.saturating_sub(from + 1));
         }
     }
-    if cache.lines.is_empty() {
+    if cache.total_lines == 0 {
         if !view.subtitles.timed {
             frame.render_widget(
                 Paragraph::new(crate::t!("subtitle_empty")).wrap(Wrap { trim: false }),
@@ -309,7 +706,7 @@ fn render_subtitle_details(frame: &mut Frame, app: &mut App, view: &View) {
         }
         return;
     }
-    let max_scroll = cache.lines.len().saturating_sub(usize::from(body.height));
+    let max_scroll = cache.total_lines.saturating_sub(usize::from(body.height));
     if app.subtitle_details_follow {
         if view.subtitles.timed {
             let index = subtitle_anchor(&view.subtitles);
@@ -327,18 +724,20 @@ fn render_subtitle_details(frame: &mut Frame, app: &mut App, view: &View) {
         app.subtitle_scroll = app.subtitle_scroll.min(max_scroll);
     }
     let lines = cache
-        .lines
-        .iter()
-        .skip(app.subtitle_scroll)
-        .take(usize::from(body.height))
-        .map(|(i, line)| {
+        .visible_slice(app.subtitle_scroll, usize::from(body.height))
+        .into_iter()
+        .map(|(i, is_tr, line)| {
             let current = if view.subtitles.timed {
-                view.subtitles.current.contains(i)
+                view.subtitles.current.contains(&i)
             } else {
-                *i + 1 == view.subtitles.history.len()
+                i + 1 == view.subtitles.history.len()
             };
-            line.clone().style(if current {
-                style(app.theme, Role::Focus).add_modifier(Modifier::BOLD)
+            line.style(if current {
+                if is_tr && tr.mode == crate::config::SubtitleTranslationMode::Bilingual {
+                    style(app.theme, Role::Focus)
+                } else {
+                    style(app.theme, Role::Focus).add_modifier(Modifier::BOLD)
+                }
             } else {
                 style(app.theme, Role::Muted)
             })
@@ -593,7 +992,7 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) {
         }
     }
     if subtitle_height > 0 {
-        let message = &view.subtitles.message;
+        let message = subtitle_status_message(&view.subtitles);
         let status = if subtitle_manual_reading(app, view) {
             let hint = crate::t!("subtitle_manual_hint");
             if view.subtitles.failed {
@@ -1504,7 +1903,12 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) {
         let inner = rect.width.saturating_sub(2);
         let (paragraph, extent) = if app.subtitle_history {
             let mut cache = app.subtitle_history_cache.borrow_mut();
-            cache.sync(&view.subtitles.history, inner);
+            cache.sync(
+                &view.subtitles,
+                inner,
+                app.subtitle_follow,
+                &mut app.help_scroll,
+            );
             let anchor = subtitle_anchor(&view.subtitles);
             if view.subtitles.timed
                 && app.subtitle_follow
@@ -1512,28 +1916,36 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) {
             {
                 app.help_scroll = start.saturating_sub(2).min(usize::from(u16::MAX)) as u16;
             }
-            if cache.lines.is_empty() {
+            if cache.total_lines == 0 {
                 scroll_lines(
                     wrapped_lines(crate::t!("subtitle_empty"), inner),
                     rect,
                     &mut app.help_scroll,
                 )
             } else {
-                let total = cache.lines.len();
+                let total = cache.total_lines;
                 let visible = usize::from(rect.height.saturating_sub(2));
                 let extent = ScrollExtent { total, visible };
                 let top = usize::from(app.help_scroll).min(extent.max());
                 app.help_scroll = top.min(usize::from(u16::MAX)) as u16;
                 let highlight = style(app.theme, Role::Focus).add_modifier(Modifier::BOLD);
-                let slice: Vec<Line<'static>> = cache.lines[top..(top + visible.max(1)).min(total)]
-                    .iter()
-                    .map(|(seg_idx, line)| {
+                let tr_highlight = style(app.theme, Role::Focus);
+                let tr_mode = view.subtitles.translation.mode;
+                let slice: Vec<Line<'static>> = cache
+                    .visible_slice(top, visible.max(1))
+                    .into_iter()
+                    .map(|(seg_idx, is_tr, line)| {
                         if view.subtitles.timed
                             && seg_idx.is_some_and(|i| view.subtitles.current.contains(&i))
                         {
-                            line.clone().style(highlight)
+                            if is_tr && tr_mode == crate::config::SubtitleTranslationMode::Bilingual
+                            {
+                                line.style(tr_highlight)
+                            } else {
+                                line.style(highlight)
+                            }
                         } else {
-                            line.clone()
+                            line
                         }
                     })
                     .collect();

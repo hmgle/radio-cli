@@ -356,12 +356,16 @@ help_commands = """
 :set mouse true|false\tCapture the mouse; false allows terminal selection
 The last 100 commands persist in command-history.json in the data directory
 :subtitles [on|off|toggle|sync [delayed|off|toggle]|history|clear|retry|panel|follow]\tControl subtitles and their Details view
+:subtitles translate [off|bilingual|translated|toggle|direction auto|en-zh|zh-en]\tControl podcast bilingual subtitle translation
 :subtitles transcribe|fetch|cancel\tPrepare or cancel captions for the playing episode
 :subtitles import FILE\tImport captions for the playing episode
 :podcast / :subtitles\tOpen the podcast action menu
 :set subtitles.model ID\tChange the session subtitle model
 :set subtitles.sync off|delayed\tSwitch live subtitle synchronization mode for this session
 :set subtitles.sync_delay_secs 4-20\tChange delayed sync playback buffer for this session
+:set subtitles.vad_profile standard|high-recall\tSet VAD sensitivity for official SenseVoice in this session
+:set subtitles.translation.mode off|bilingual|translated\tSet podcast subtitle translation mode for this session
+:set subtitles.translation.direction auto|en-zh|zh-en\tSet podcast subtitle translation direction for this session
 :doctor\tCheck media tools and directory permissions
 :focus sources|list|details|player|activity|map\t
 :quit / :q\tFinalize and quit
@@ -439,7 +443,7 @@ command_nothing_playing = "Nothing is playing"
 command_nothing_playing_uuid = "Nothing is playing; give a station UUID"
 command_unknown_help = "Unknown command: {word}"
 command_unknown = "Unknown TUI command; :help shows usage"
-command_usage_set = "Usage: set language en|zh-CN / set mouse true|false / set subtitles.model ID / set subtitles.sync off|delayed / set subtitles.sync_delay_secs 4-20"
+command_usage_set = "Usage: set language en|zh-CN / set mouse true|false / set subtitles.model ID / set subtitles.sync off|delayed / set subtitles.sync_delay_secs 4-20 / set subtitles.vad_profile standard|high-recall / set subtitles.translation.mode off|bilingual|translated / set subtitles.translation.direction auto|en-zh|zh-en"
 command_usage_volume = "Usage: volume <0–100>"
 command_usage_focus = "Usage: focus sources|list|details|player|activity|map"
 command_process_options = "TUI commands do not accept process-level options"
@@ -457,6 +461,20 @@ subtitle_space = "Not enough space for speech models: {available} bytes availabl
 subtitle_install_plan = "Installing {id}: estimated {bytes} remaining download bytes; reserving 64 MiB of free space"
 subtitle_busy = "Subtitle resources are in use by another operation"
 subtitle_failed = "Speech recognition failed: {detail}"
+translate_settings = "Invalid subtitle translation settings: mode must be off|bilingual|translated, direction must be auto|en-zh|zh-en, and model_mirror must be an HTTP(S) base URL without credentials, query, or fragment"
+translate_model = "Translation model pack unavailable: {id}; run radio subtitles translate models install {id}"
+translate_integrity = "Translation model pack is missing or damaged ({id}): {path}; run radio subtitles translate models install {id}"
+translate_space = "Not enough space for translation models: {available} bytes available; {required} bytes required including reserve"
+translate_busy = "Translation resources are in use by another operation"
+translate_failed = "Subtitle translation failed: {detail}"
+translate_status_loading = "Translating {pack} (loading)"
+translate_status_progress = "Translating {pack} ({done}/{total})"
+translate_status_done = "Translated {pack}"
+translate_status_model_missing = "Translation model {id} missing (run: radio subtitles translate models install {id})"
+translate_status_unsupported = "Translation skipped (language unsupported or low confidence)"
+translate_status_busy = "Translation waiting (inference busy)"
+translate_source_changed = "The audio or subtitles changed. Reload the subtitles and try again."
+translate_status_failed = "Translation failed ({detail})"
 subtitle_install_progress = "Downloading {file}: {done}/{total} bytes"
 subtitle_off = "Subtitles off"
 subtitle_waiting = "Waiting for playback"
@@ -469,7 +487,7 @@ subtitle_local = "Live subtitles do not support local recordings"
 subtitle_history = "Subtitle history · capture time"
 subtitle_empty = "No speech recognized yet"
 subtitle_interrupted = "Capture interrupted"
-subtitle_usage = "Usage: :subtitles [on|off|toggle|sync [delayed|off|toggle]|history|clear|retry|panel|follow|fetch|transcribe|cancel] or :subtitles import FILE"
+subtitle_usage = "Usage: :subtitles [on|off|toggle|sync [delayed|off|toggle]|translate [off|bilingual|translated|toggle|direction auto|en-zh|zh-en]|history|clear|retry|panel|follow|fetch|transcribe|cancel] or :subtitles import FILE"
 subtitle_decoding = "Recognizing speech · delayed subtitles"
 subtitle_connection = "Subtitle connection ended; use :subtitles retry"
 playback_buffering_sync = "Buffering synchronized audio ({done}s/{total}s)…"

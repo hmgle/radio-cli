@@ -298,6 +298,9 @@ pub(super) enum Command {
     },
     Subtitles(String),
     SubtitleModel(String),
+    SubtitleVadProfile(crate::config::SubtitleVadProfile),
+    SubtitleTranslationMode(Option<crate::config::SubtitleTranslationMode>),
+    SubtitleTranslationDirection(crate::config::SubtitleTranslationDirection),
     SubtitleSync {
         mode: Option<crate::config::SubtitleSyncMode>,
         enable_subtitles: bool,
@@ -385,12 +388,27 @@ pub(super) const COMPLETIONS: &[&str] = &[
     "subtitles follow",
     "subtitles clear",
     "subtitles retry",
+    "subtitles translate toggle",
+    "subtitles translate off",
+    "subtitles translate bilingual",
+    "subtitles translate translated",
+    "subtitles translate direction auto",
+    "subtitles translate direction en-zh",
+    "subtitles translate direction zh-en",
     "set subtitles.model sensevoice-small-int8",
     "set subtitles.model sensevoice-small-yue-int8",
     "set subtitles.model qwen3-asr-0.6b-int8",
     "set subtitles.sync off",
     "set subtitles.sync delayed",
     "set subtitles.sync_delay_secs 8",
+    "set subtitles.vad_profile standard",
+    "set subtitles.vad_profile high-recall",
+    "set subtitles.translation.mode off",
+    "set subtitles.translation.mode bilingual",
+    "set subtitles.translation.mode translated",
+    "set subtitles.translation.direction auto",
+    "set subtitles.translation.direction en-zh",
+    "set subtitles.translation.direction zh-en",
     "sync",
     "refresh",
     "sync-cancel",
@@ -546,6 +564,33 @@ pub(super) fn parse(
                     })),
                     _ => bail!(crate::t!("subtitle_usage")),
                 },
+                Some("translate") if words.len() == 2 => {
+                    Ok(Parsed::Worker(Command::SubtitleTranslationMode(None)))
+                }
+                Some("translate") if words.len() == 3 => match words[2].as_str() {
+                    "off" => Ok(Parsed::Worker(Command::SubtitleTranslationMode(Some(
+                        crate::config::SubtitleTranslationMode::Off,
+                    )))),
+                    "bilingual" => Ok(Parsed::Worker(Command::SubtitleTranslationMode(Some(
+                        crate::config::SubtitleTranslationMode::Bilingual,
+                    )))),
+                    "translated" => Ok(Parsed::Worker(Command::SubtitleTranslationMode(Some(
+                        crate::config::SubtitleTranslationMode::Translated,
+                    )))),
+                    "toggle" => Ok(Parsed::Worker(Command::SubtitleTranslationMode(None))),
+                    _ => bail!(crate::t!("subtitle_usage")),
+                },
+                Some("translate")
+                    if words.len() == 4 && matches!(words[2].as_str(), "direction" | "dir") =>
+                {
+                    let dir = match words[3].as_str() {
+                        "auto" => crate::config::SubtitleTranslationDirection::Auto,
+                        "en-zh" => crate::config::SubtitleTranslationDirection::EnZh,
+                        "zh-en" => crate::config::SubtitleTranslationDirection::ZhEn,
+                        _ => bail!(crate::t!("subtitle_usage")),
+                    };
+                    Ok(Parsed::Worker(Command::SubtitleTranslationDirection(dir)))
+                }
                 _ => bail!(crate::t!("subtitle_usage")),
             };
         }
@@ -596,6 +641,32 @@ pub(super) fn parse(
                     .filter(|n| (4..=20).contains(n))
                     .ok_or_else(|| anyhow::anyhow!(crate::t!("command_usage_set")))?;
                 return Ok(Parsed::Worker(Command::SubtitleSyncDelay(delay)));
+            }
+            "subtitles.vad_profile" => {
+                let profile = match words[2].as_str() {
+                    "standard" => crate::config::SubtitleVadProfile::Standard,
+                    "high-recall" => crate::config::SubtitleVadProfile::HighRecall,
+                    _ => bail!(crate::t!("command_usage_set")),
+                };
+                return Ok(Parsed::Worker(Command::SubtitleVadProfile(profile)));
+            }
+            "subtitles.translation.mode" => {
+                let mode = match words[2].as_str() {
+                    "off" => crate::config::SubtitleTranslationMode::Off,
+                    "bilingual" => crate::config::SubtitleTranslationMode::Bilingual,
+                    "translated" => crate::config::SubtitleTranslationMode::Translated,
+                    _ => bail!(crate::t!("command_usage_set")),
+                };
+                return Ok(Parsed::Worker(Command::SubtitleTranslationMode(Some(mode))));
+            }
+            "subtitles.translation.direction" => {
+                let dir = match words[2].as_str() {
+                    "auto" => crate::config::SubtitleTranslationDirection::Auto,
+                    "en-zh" => crate::config::SubtitleTranslationDirection::EnZh,
+                    "zh-en" => crate::config::SubtitleTranslationDirection::ZhEn,
+                    _ => bail!(crate::t!("command_usage_set")),
+                };
+                return Ok(Parsed::Worker(Command::SubtitleTranslationDirection(dir)));
             }
             "language" if matches!(words[2].as_str(), "en" | "zh-CN") => {
                 return Ok(Parsed::Worker(Command::SetLanguage(words[2].clone())));

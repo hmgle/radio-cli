@@ -106,6 +106,7 @@ pub struct Engine {
 pub(crate) struct Session {
     persistence: Option<persistence::Writer>,
     pub subtitles: crate::speech::Controller,
+    pub translation: crate::translate::Controller,
     pub(crate) artwork: artwork::Controller,
     pub config: Config,
     pub store: Store,
@@ -297,6 +298,7 @@ impl Engine {
             session: Session {
                 persistence: None,
                 subtitles: crate::speech::Controller::default(),
+                translation: crate::translate::Controller::default(),
                 artwork: artwork::Controller::default(),
                 config,
                 store,
@@ -679,8 +681,33 @@ impl Engine {
                     .subtitles
                     .publish_episode(generation, episode, update);
             }
+            let (source, lang, source_rev) = self.session.subtitles.episode_metadata();
+            let source_owned = source;
+            let lang_owned = lang.map(str::to_owned);
+            let rev_owned = source_rev.map(str::to_owned);
+            let asr_active = self.podcast_runtime.is_transcribing_episode(&episode.id);
+            self.session.translation.update_episode(
+                &self.session.config,
+                generation,
+                episode,
+                self.session.subtitles.snapshot.enabled,
+                &self.session.subtitles.snapshot.history,
+                source_owned,
+                lang_owned.as_deref(),
+                rev_owned.as_deref(),
+                asr_active,
+            );
+            self.session
+                .subtitles
+                .sync_translation(&self.session.translation.snapshot);
             return;
         }
+        self.session
+            .translation
+            .clear_for_non_podcast(&self.session.config);
+        self.session
+            .subtitles
+            .sync_translation(&self.session.translation.snapshot);
         if let Some(state) = self.playback.synced_audio_state() {
             let session = &mut self.session;
             session.subtitles.update_synced(
@@ -730,6 +757,52 @@ impl Engine {
         self.session.subtitles.retry();
         self.session.subtitles.clear();
         Ok(())
+    }
+
+    pub fn set_subtitle_vad_profile(
+        &mut self,
+        profile: crate::config::SubtitleVadProfile,
+    ) -> Result<()> {
+        let mut settings = self.session.config.settings.subtitles.clone();
+        settings.vad_profile = profile;
+        settings.validate()?;
+        self.session.config.settings.subtitles = settings;
+        self.session.subtitles.retry();
+        Ok(())
+    }
+
+    pub fn set_subtitle_translation_mode(
+        &mut self,
+        mode: Option<crate::config::SubtitleTranslationMode>,
+    ) {
+        let next = mode.unwrap_or(
+            match self.session.config.settings.subtitles.translation.mode {
+                crate::config::SubtitleTranslationMode::Off => {
+                    crate::config::SubtitleTranslationMode::Bilingual
+                }
+                _ => crate::config::SubtitleTranslationMode::Off,
+            },
+        );
+        self.session.config.settings.subtitles.translation.mode = next;
+        if next == crate::config::SubtitleTranslationMode::Off {
+            self.session.translation.cancel();
+            self.session.translation.snapshot.mode = next;
+            self.session
+                .subtitles
+                .sync_translation(&self.session.translation.snapshot);
+        }
+    }
+
+    pub fn set_subtitle_translation_direction(
+        &mut self,
+        direction: crate::config::SubtitleTranslationDirection,
+    ) {
+        self.session.config.settings.subtitles.translation.direction = direction;
+        self.session.translation.cancel();
+        self.session.translation.snapshot.direction = direction;
+        self.session
+            .subtitles
+            .sync_translation(&self.session.translation.snapshot);
     }
 
     pub fn set_subtitle_sync(
@@ -1002,6 +1075,7 @@ impl Engine {
         self.podcast_runtime = Default::default();
         let mut failure = self.stop_playback().err();
         self.session.subtitles.enabled(false);
+        self.session.translation.cancel();
         self.playback.click_task = None;
         self.session.diagnostics = None;
         self.session.library_task = None;

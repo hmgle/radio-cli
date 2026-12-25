@@ -27,6 +27,7 @@ const CACHE_LIMIT: usize = 10 * 1024 * 1024;
 
 pub(crate) struct Captions {
     pub episode: Episode,
+    language: Option<String>,
     position: AtomicU64,
     pending: Mutex<PendingCaptions>,
 }
@@ -38,17 +39,24 @@ struct PendingCaptions {
 }
 pub(crate) struct CaptionUpdate {
     pub reset: bool,
+    pub language: Option<String>,
     pub segments: Vec<Segment>,
 }
 impl Captions {
+    #[cfg(test)]
     pub fn new(episode: Episode) -> Self {
+        Self::new_with_language(episode, None)
+    }
+    pub fn new_with_language(episode: Episode, language: Option<String>) -> Self {
         Self {
             position: AtomicU64::new(episode.position_ms),
             episode,
+            language: language.clone(),
             pending: Mutex::new(PendingCaptions {
                 history: vec![],
                 update: Some(CaptionUpdate {
                     reset: true,
+                    language,
                     segments: vec![],
                 }),
             }),
@@ -65,6 +73,7 @@ impl Captions {
             pending.update = None;
             Some(CaptionUpdate {
                 reset: true,
+                language: self.language.clone(),
                 segments: pending.history.clone(),
             })
         } else {
@@ -76,6 +85,7 @@ impl Captions {
         pending.history = segments.to_vec();
         pending.update = Some(CaptionUpdate {
             reset: true,
+            language: self.language.clone(),
             segments: segments.to_vec(),
         });
     }
@@ -90,6 +100,7 @@ impl Captions {
             .update
             .get_or_insert_with(|| CaptionUpdate {
                 reset: false,
+                language: self.language.clone(),
                 segments: vec![],
             })
             .segments
@@ -182,17 +193,22 @@ fn path(config: &Config, episode: &Episode) -> PathBuf {
 fn source(config: &Config) -> String {
     asr_source_key(config)
 }
+#[cfg(test)]
 fn read(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
     read_for_source(config, episode, None)
 }
 
-fn read_for_source(
+fn inspect_partial(
     config: &Config,
     episode: &Episode,
     expected_source: Option<&str>,
-) -> Result<Option<Partial>> {
+) -> Result<Option<Result<Partial, ()>>> {
     // Lock-free atomic snapshot read: writers only replace via atomic rename or
     // append newline-terminated records, and torn trailing lines are ignored.
+    // Returns:
+    // - Ok(None): absent, unsupported version, or non-matching expected_source
+    // - Ok(Some(Err(()))): file exists with a different `episode.media()`
+    // - Ok(Some(Ok(partial))): validated partial matching `episode.media()`
     let path = path(config, episode);
     if !path.exists() {
         return Ok(None);
@@ -203,8 +219,11 @@ fn read_for_source(
         .next()
         .transpose()?
         .ok_or_else(|| error(crate::t!("podcast_subtitle_invalid")))?;
-    if !matches!(partial.version, 1 | 2) || partial.media != episode.media() {
+    if !matches!(partial.version, 1 | 2) {
         return Ok(None);
+    }
+    if partial.media != episode.media() {
+        return Ok(Some(Err(())));
     }
     if expected_source.is_some_and(|expected| partial.source != expected) {
         return Ok(None);
@@ -237,33 +256,59 @@ fn read_for_source(
         error(crate::t!("podcast_subtitle_invalid"))
     );
     transcript::validate(&mut partial.segments)?;
-    Ok(Some(partial))
+    Ok(Some(Ok(partial)))
+}
+
+fn read_for_source(
+    config: &Config,
+    episode: &Episode,
+    expected_source: Option<&str>,
+) -> Result<Option<Partial>> {
+    Ok(match inspect_partial(config, episode, expected_source)? {
+        Some(Ok(partial)) => Some(partial),
+        _ => None,
+    })
 }
 #[cfg(test)]
 pub(super) fn load_partial(config: &Config, episode: &Episode) -> Result<Option<Vec<Segment>>> {
     Ok(read(config, episode)?.map(|p| p.segments))
 }
 
-pub(super) fn load_partial_detailed(
+pub(super) fn inspect_partial_detailed(
     config: &Config,
     episode: &Episode,
-) -> Result<Option<crate::transcript::TranscriptInput>> {
-    let Some(partial) = read(config, episode)? else {
-        return Ok(None);
+) -> Result<transcript::DiskCacheState> {
+    let partial = match inspect_partial(config, episode, None)? {
+        None => return Ok(transcript::DiskCacheState::Absent),
+        Some(Err(())) => return Ok(transcript::DiskCacheState::MediaMismatch),
+        Some(Ok(partial)) => partial,
     };
     // Only use confirmed EOF (`partial.end_ms`), never an unverified RSS
     // duration hint, so partial coverage is neither truncated nor falsely
     // promoted to `no_speech` on open-ended queries.
     let end_ms = partial.end_ms;
     let covered_ranges_ms = window_ranges_ms(&partial.windows, end_ms);
-    Ok(Some(crate::transcript::TranscriptInput {
-        source: "local-asr",
-        language: parse_asr_language(&partial.source),
-        coverage: "partial",
-        covered_ranges_ms,
-        end_ms,
-        segments: partial.segments,
-    }))
+    Ok(transcript::DiskCacheState::Matched(
+        crate::transcript::TranscriptInput {
+            source: "local-asr",
+            language: parse_asr_language(&partial.source),
+            source_revision: None,
+            coverage: "partial",
+            covered_ranges_ms,
+            end_ms,
+            segments: partial.segments,
+        },
+    ))
+}
+
+pub(super) fn load_partial_detailed(
+    config: &Config,
+    episode: &Episode,
+) -> Result<Option<crate::transcript::TranscriptInput>> {
+    Ok(match inspect_partial_detailed(config, episode)? {
+        transcript::DiskCacheState::Matched(input) => Some(input),
+        _ => None,
+    })
 }
 fn save(config: &Config, episode: &Episode, partial: &Partial) -> Result<()> {
     let path = path(config, episode);
@@ -547,7 +592,11 @@ fn generate_range_with_decoder(
             }
             break;
         };
-        let audio = verified.audio;
+        let mut audio = verified.audio;
+        audio.clip_ms = Some((
+            origin.saturating_sub(audio.start_ms),
+            (origin + WINDOW).saturating_sub(audio.start_ms),
+        ));
         let chunk_end = start.saturating_add(audio.duration_ms);
         if reconcile_end_ms(
             &mut partial.end_ms,
@@ -730,7 +779,11 @@ fn generate_with_decoder(
             past_eof_window = Some(past_eof_window.map_or(index, |prev| prev.min(index)));
             continue;
         };
-        let audio = verified.audio;
+        let mut audio = verified.audio;
+        audio.clip_ms = Some((
+            origin.saturating_sub(audio.start_ms),
+            (origin + WINDOW).saturating_sub(audio.start_ms),
+        ));
         let chunk_end = start.saturating_add(audio.duration_ms);
         if reconcile_end_ms(
             &mut partial.end_ms,

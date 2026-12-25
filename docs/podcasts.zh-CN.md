@@ -205,7 +205,11 @@ Alt+左/右仅改变播放时间，保留现有的跟随或手动阅读模式。
 缓存绑定音频附件 URL、声明大小和时长，源提供的字幕还绑定其字幕 URL。
 这些信息变化后缓存失效。若服务端在不改变这些信息的情况下替换音频或插入广告，
 无法可靠检测，需要导入匹配字幕或对下载音频重新转写。
-字幕文件上限为 10 MiB、100,000 个句段。不提供翻译，播放不等待识别或字幕请求。
+字幕文件上限为 10 MiB、100,000 个句段。安装离线翻译模型后，播客字幕支持可选英↔中
+双语翻译（见[离线字幕翻译](configuration.zh-CN.md#离线字幕翻译)）；TUI 中可用
+`:subtitles translate [off|bilingual|translated|toggle|direction auto|en-zh|zh-en]`
+切换。译文增量缓存在 `<data-dir>/translation/cache.sqlite3`（重新导入字幕时自动失效），
+缺译时自动回退原文，且播放绝不等待识别、翻译或字幕请求。
 
 ## OPML 与配置
 
@@ -242,12 +246,18 @@ radio podcast subtitles EPISODE_ID --transcribe
 radio podcast subtitles EPISODE_ID --file episode.vtt
 radio podcast transcript EPISODE_ID --from 00:00 --to 05:00 --limit 100 --json-v2
 radio podcast transcript EPISODE_ID --from 05:00 --to 10:00 --transcribe --json-v2
+radio podcast transcript EPISODE_ID --translation bilingual --translate --format srt
 ```
 
 `podcast transcript` 按时间窗与分页读取有界字幕片段（支持文本、SRT、VTT 或 `--json-v2`），
 不修改播放进度（`position_ms`、`completed`），也不占用播放 `media.lock`，可在 TUI 运行期间
-安全调用。纯读取不会触发音频下载或本地 ASR，且无锁快照读取已提交的增量窗口而不被活跃写者
-阻塞。显式传入 `--transcribe` 时，分段转写会先获取独立推理并发锁再探测远端 HTTP Range
+安全调用。纯读取不会触发音频下载或本地 ASR（本地无字幕缓存时仍会按需抓取 RSS 声明的字幕
+链接），且无锁快照读取已提交的增量窗口而不被活跃写者阻塞。传入
+`--translation off|bilingual|translated` 与可选 `--translation-direction auto|en-zh|zh-en`
+可读取已缓存译文（省略时默认 `off`，保持原有 JSON 结构）；显式传入 `--translate` 才会对
+**当前请求页**的缺译句段执行离线翻译推理（单独 `--translate` 采用配置中的非关闭模式或默认
+`bilingual`；`--translation off --translate` 返回 `usage_error`）。译文缓存命中无需已安装
+模型或推理锁，缺译回退原文。显式传入 `--transcribe` 时，分段转写会先获取独立推理并发锁再探测远端 HTTP Range
 （校验 `206` 与有效 `Content-Range`），对同集写者使用非阻塞锁（冲突返回 `subtitle_busy`），
 绝不覆盖已有完整或并发导入字幕；远端不支持 Range 定位时返回 `remote_seek_unsupported`，
 不会静默下载整集。如需通过整集连续解码显式重建已有的 `local-asr` 完整字幕缓存（同时仍保留

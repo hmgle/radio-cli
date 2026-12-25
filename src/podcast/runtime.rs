@@ -81,6 +81,9 @@ impl Runtime {
     pub(crate) fn subtitle_target(&self) -> Option<&str> {
         self.subtitle_episode.as_deref()
     }
+    pub(crate) fn is_transcribing_episode(&self, id: &str) -> bool {
+        self.subtitle_job.is_some() && self.subtitle_episode.as_deref() == Some(id)
+    }
     pub(crate) fn follow_captions(&mut self, episode: Option<&Episode>) {
         if let (Some(captions), Some(episode)) = (&self.captions, episode) {
             captions.follow(episode);
@@ -158,7 +161,12 @@ impl Runtime {
                 {
                     episode.position_ms = player.position_ms;
                 }
-                Some(Arc::new(super::progressive::Captions::new(episode)))
+                let asr_lang = crate::transcript::parse_asr_language(
+                    &crate::transcript::asr_source_key(config),
+                );
+                Some(Arc::new(super::progressive::Captions::new_with_language(
+                    episode, asr_lang,
+                )))
             } else {
                 None
             };

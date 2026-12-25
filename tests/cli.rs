@@ -2285,7 +2285,7 @@ fn decoupled_offline_asr_guards_concurrency_remote_seeking_and_recording_lifecyc
     fs::create_dir_all(&partial_dir).unwrap();
     let partial_file = partial_dir.join(format!("{partial_key}.partial.json"));
     let source_key = format!(
-        "{}:{}:{}:v2",
+        "{}:{}:{}:v3",
         cfg.settings.subtitles.model,
         cfg.settings.subtitles.language,
         cfg.settings.subtitles.max_segment_secs
@@ -2589,4 +2589,1728 @@ fn until_stops_slow_buffering_stream_at_wall_clock_deadline_as_complete() {
     assert_eq!(j["data"][0]["status"], "complete");
     assert!(j["data"][0]["requested_until"].is_string());
     assert!(j["data"][0]["requested_duration_ms"].is_null());
+}
+
+fn write_mock_translate_worker(dir: &std::path::Path) -> std::path::PathBuf {
+    let script = dir.join("mock-translate-worker.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+if [ "$1" = "--probe" ]; then
+  printf '{"ok":true,"version":"1","backend":"mock","simd_compiled":false,"vocab_mode":"full"}\n'
+  exit 0
+fi
+exec python3 -u -c '
+import json, sys
+loaded_pack = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "probe":
+        print(json.dumps({"ok": True, "version": "1", "backend": "mock", "simd_compiled": False, "vocab_mode": "full"}), flush=True)
+    elif op == "load":
+        loaded_pack = req.get("pack_id")
+        print(json.dumps({"ok": True, "version": "1", "pack_id": loaded_pack}), flush=True)
+    elif op == "translate":
+        out = [{"key": it["key"], "text": "译:" + it["text"]} for it in req.get("items", [])]
+        print(json.dumps({"ok": True, "version": "1", "pack_id": loaded_pack, "req_id": req.get("req_id"), "items": out}), flush=True)
+    elif op == "unload":
+        loaded_pack = None
+        print(json.dumps({"ok": True, "version": "1"}), flush=True)
+    elif op == "shutdown":
+        print(json.dumps({"ok": True, "version": "1"}), flush=True)
+        break
+    else:
+        print(json.dumps({"ok": False, "error": f"unknown op {op}"}), flush=True)
+'
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+    }
+    script
+}
+
+fn seed_sparse_translation_pack(data_dir: &std::path::Path, pack: &str) {
+    let spec = radio_cli::translate::models::lookup_spec_str(pack).unwrap();
+    let pack_dir = data_dir.join("translation/models").join(&spec.id);
+    fs::create_dir_all(&pack_dir).unwrap();
+    for f in &spec.files {
+        let p = pack_dir.join(&f.path);
+        let file = fs::File::create(&p).unwrap();
+        file.set_len(f.size).unwrap();
+    }
+}
+
+#[test]
+fn subtitles_translate_management_doctor_and_hidden_worker() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Built-in hidden current_exe() worker must probe cleanly without creating translation/.
+    let doc_out = radio(dir.path())
+        .args(["--json-v2", "subtitles", "translate", "doctor"])
+        .output()
+        .unwrap();
+    assert!(
+        doc_out.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&doc_out.stderr),
+        String::from_utf8_lossy(&doc_out.stdout)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc["ok"], true);
+    let doc_obj = doc["data"].as_object().unwrap();
+    let doc_keys: std::collections::BTreeSet<&str> = doc_obj.keys().map(String::as_str).collect();
+    assert_eq!(
+        doc_keys,
+        std::collections::BTreeSet::from([
+            "backend",
+            "models",
+            "ready",
+            "simd_compiled",
+            "vocab_mode",
+            "worker_ok",
+        ])
+    );
+    assert_eq!(doc_obj["ready"], false);
+    assert_eq!(doc_obj["worker_ok"], true);
+    assert_eq!(doc_obj["backend"], "scalar");
+    assert_eq!(doc_obj["simd_compiled"], false);
+    assert_eq!(doc_obj["vocab_mode"], "full");
+    let models_map = doc_obj["models"].as_object().unwrap();
+    assert_eq!(models_map.len(), 2);
+    assert_eq!(models_map["en-zh"], false);
+    assert_eq!(models_map["zh-en"], false);
+    assert!(!dir.path().join("translation").exists());
+
+    // Listing models is pure-read and exposes exact documented schema for en-zh and zh-en.
+    let list_out = radio(dir.path())
+        .args(["--json-v2", "subtitles", "translate", "models", "list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let packs = list["data"].as_array().unwrap();
+    assert_eq!(packs.len(), 2);
+    let expected_list_keys = std::collections::BTreeSet::from([
+        "architecture",
+        "download_bytes",
+        "id",
+        "installed_bytes",
+        "license",
+        "license_url",
+        "present",
+        "provenance",
+        "source_language",
+        "target_language",
+        "version",
+        "vocab_mode",
+    ]);
+    for (idx, (id, src, trg)) in [("en-zh", "en", "zh-Hans"), ("zh-en", "zh-Hans", "en")]
+        .into_iter()
+        .enumerate()
+    {
+        let obj = packs[idx].as_object().unwrap();
+        let keys: std::collections::BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+        assert_eq!(keys, expected_list_keys);
+        assert_eq!(obj["id"], id);
+        assert_eq!(obj["source_language"], src);
+        assert_eq!(obj["target_language"], trg);
+        assert_eq!(obj["vocab_mode"], "full");
+        assert!(obj["version"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(obj["architecture"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(obj["download_bytes"].as_u64().is_some_and(|n| n > 0));
+        assert!(obj["installed_bytes"].as_u64().is_some_and(|n| n > 0));
+        assert!(obj["license"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            obj["license_url"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("http"))
+        );
+        assert!(obj["provenance"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(obj["present"], false);
+    }
+    assert!(!dir.path().join("translation").exists());
+
+    // Remove contract returns exact {id, removed}.
+    let rm_absent = radio(dir.path())
+        .args([
+            "--json-v2",
+            "subtitles",
+            "translate",
+            "models",
+            "remove",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(rm_absent.status.success());
+    let rm_j: serde_json::Value = serde_json::from_slice(&rm_absent.stdout).unwrap();
+    let rm_obj = rm_j["data"].as_object().unwrap();
+    assert_eq!(
+        rm_obj
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from(["id", "removed"])
+    );
+    assert_eq!(rm_obj["id"], "en-zh");
+    assert_eq!(rm_obj["removed"], false);
+
+    // Seed sparse pack and confirm doctor reports ready=true & remove reports removed=true.
+    seed_sparse_translation_pack(dir.path(), "en-zh");
+    let doc_ready = radio(dir.path())
+        .args(["--json-v2", "subtitles", "translate", "doctor"])
+        .output()
+        .unwrap();
+    assert!(doc_ready.status.success());
+    let doc_ready_j: serde_json::Value = serde_json::from_slice(&doc_ready.stdout).unwrap();
+    assert_eq!(doc_ready_j["data"]["ready"], true);
+    assert_eq!(doc_ready_j["data"]["models"]["en-zh"], true);
+    assert_eq!(doc_ready_j["data"]["models"]["zh-en"], false);
+    let rm_present = radio(dir.path())
+        .args([
+            "--json-v2",
+            "subtitles",
+            "translate",
+            "models",
+            "remove",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(rm_present.status.success());
+    let rm_present_j: serde_json::Value = serde_json::from_slice(&rm_present.stdout).unwrap();
+    assert_eq!(rm_present_j["data"]["id"], "en-zh");
+    assert_eq!(rm_present_j["data"]["removed"], true);
+
+    // Error codes for verify missing & remove invalid pack.
+    for (args, code) in [
+        (
+            vec!["subtitles", "translate", "models", "verify", "en-zh"],
+            "translate_integrity",
+        ),
+        (
+            vec!["subtitles", "translate", "models", "remove", "../outside"],
+            "translate_model",
+        ),
+    ] {
+        let out = radio(dir.path())
+            .arg("--json-v2")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["ok"], false);
+        assert_eq!(j["error"]["code"], code);
+    }
+
+    // Hidden internal worker flag must never leak into --help output.
+    for args in [vec!["--help"], vec!["subtitles", "--help"]] {
+        let out = radio(dir.path()).args(args).output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains("__radio-internal-translate-worker"),
+            "hidden flag leaked in help: {text}"
+        );
+    }
+}
+
+#[test]
+fn podcast_and_recording_transcript_bilingual_page_only_cache_locks_and_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = write_mock_translate_worker(dir.path());
+
+    // Serve a minimal RSS feed with one episode so podcast subscribe + import work offline.
+    let feed = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Bilingual Test Show</title>
+<item>
+  <title>Episode One</title>
+  <guid>ep-bilingual-1</guid>
+  <enclosure url="http://127.0.0.1/ep1.mp3" length="1234" type="audio/mpeg"/>
+</item>
+</channel></rss>"#;
+    let server = support::Server::new(move |_req, stream| {
+        support::response(stream, 200, "application/rss+xml", feed.as_bytes());
+    });
+
+    let sub = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "add",
+            &format!("{}/feed.xml", server.url),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sub.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sub.stderr)
+    );
+    let sub_json: serde_json::Value = serde_json::from_slice(&sub.stdout).unwrap();
+    let feed_id = sub_json["data"]["id"].as_str().unwrap().to_owned();
+    let eps = radio(dir.path())
+        .args(["--json-v2", "podcast", "episodes", &feed_id])
+        .output()
+        .unwrap();
+    assert!(
+        eps.status.success(),
+        "{}",
+        String::from_utf8_lossy(&eps.stdout)
+    );
+    let eps_json: serde_json::Value = serde_json::from_slice(&eps.stdout).unwrap();
+    let first_item = &eps_json["data"]["items"][0];
+    let ep_id = first_item["id"]
+        .as_str()
+        .or_else(|| first_item["episode"]["id"].as_str())
+        .unwrap()
+        .to_owned();
+
+    let vtt1 = dir.path().join("ep1.vtt");
+    fs::write(
+        &vtt1,
+        "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello from the first English sentence.\n\n00:00:04.000 --> 00:00:06.000\nThis is the second English sentence.\n\n00:00:07.000 --> 00:00:09.000\nAnd here is the third English sentence.\n",
+    )
+    .unwrap();
+    let imp = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "subtitles",
+            &ep_id,
+            "--file",
+            vtt1.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        imp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imp.stderr)
+    );
+
+    // 1. Default query (--translation omitted) preserves exact legacy JSON schema.
+    let legacy = radio(dir.path())
+        .args(["--json-v2", "podcast", "transcript", &ep_id, "--limit", "1"])
+        .output()
+        .unwrap();
+    assert!(legacy.status.success());
+    let legacy_j: serde_json::Value = serde_json::from_slice(&legacy.stdout).unwrap();
+    let legacy_data = legacy_j["data"].as_object().unwrap();
+    assert!(!legacy_data.contains_key("translation_mode"));
+    assert!(!legacy_data.contains_key("translation_pack"));
+    assert!(!legacy_data.contains_key("translation_status"));
+    assert!(
+        !legacy_data["items"][0]
+            .as_object()
+            .unwrap()
+            .contains_key("translation")
+    );
+
+    // 2. --translation off --translate returns usage_error (exit 2).
+    let conflict = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_id,
+            "--translation",
+            "off",
+            "--translate",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+    let conflict_j: serde_json::Value = serde_json::from_slice(&conflict.stdout).unwrap();
+    assert_eq!(conflict_j["error"]["code"], "usage_error");
+
+    // 3. Read-only bilingual query without --translate and without model succeeds, falls back to original, and does not create DB.
+    let ro = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_id,
+            "--translation",
+            "bilingual",
+            "--limit",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(ro.status.success());
+    let ro_j: serde_json::Value = serde_json::from_slice(&ro.stdout).unwrap();
+    assert_eq!(ro_j["data"]["translation_mode"], "bilingual");
+    assert_eq!(ro_j["data"]["translation_pack"], "en-zh");
+    assert_eq!(ro_j["data"]["translation_status"], "untranslated");
+    assert!(!dir.path().join("translation/cache.sqlite3").exists());
+
+    // 4. Bare --translate translates ONLY page 1 (limit=1), defaults to bilingual, and persists to SQLite.
+    seed_sparse_translation_pack(dir.path(), "en-zh");
+    let tr_p1 = radio(dir.path())
+        .env("RADIO_TRANSLATE_WORKER", &worker)
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_id,
+            "--limit",
+            "1",
+            "--translate",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tr_p1.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&tr_p1.stderr),
+        String::from_utf8_lossy(&tr_p1.stdout)
+    );
+    let tr_p1_j: serde_json::Value = serde_json::from_slice(&tr_p1.stdout).unwrap();
+    assert_eq!(tr_p1_j["data"]["translation_mode"], "bilingual");
+    assert_eq!(tr_p1_j["data"]["translation_pack"], "en-zh");
+    assert_eq!(tr_p1_j["data"]["translation_status"], "complete");
+    assert_eq!(tr_p1_j["data"]["total"], 3);
+    assert_eq!(tr_p1_j["data"]["has_more"], true);
+    assert_eq!(
+        tr_p1_j["data"]["items"][0]["translation"],
+        "译:Hello from the first English sentence."
+    );
+    assert!(dir.path().join("translation/cache.sqlite3").exists());
+
+    // Page 2 must NOT have been translated by the page-1 request.
+    let p2_ro = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_id,
+            "--offset",
+            "1",
+            "--limit",
+            "1",
+            "--translation",
+            "bilingual",
+        ])
+        .output()
+        .unwrap();
+    assert!(p2_ro.status.success());
+    let p2_j: serde_json::Value = serde_json::from_slice(&p2_ro.stdout).unwrap();
+    assert_eq!(p2_j["data"]["translation_status"], "untranslated");
+    assert!(p2_j["data"]["items"][0].get("translation").is_none());
+
+    // 5. Cache hit for page 1 works even after removing the model files and holding the inference lock!
+    fs::remove_dir_all(dir.path().join("translation/models")).unwrap();
+    let cfg = radio_cli::config::Config::load(
+        Some(std::path::Path::new("/dev/null")),
+        Some(dir.path()),
+        None,
+    )
+    .unwrap();
+    let _held_inf = radio_cli::translate::models::acquire_inference(&cfg).unwrap();
+    let hit_text = radio(dir.path())
+        .args([
+            "podcast",
+            "transcript",
+            &ep_id,
+            "--limit",
+            "1",
+            "--translation",
+            "bilingual",
+            "--format",
+            "srt",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        hit_text.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&hit_text.stderr)
+    );
+    let srt = String::from_utf8_lossy(&hit_text.stdout);
+    assert!(
+        srt.contains(
+            "Hello from the first English sentence.\n译:Hello from the first English sentence."
+        ),
+        "unexpected bilingual SRT:\n{srt}"
+    );
+    drop(_held_inf);
+
+    // 6. Re-importing subtitles invalidates the episode's cached translations.
+    let vtt2 = dir.path().join("ep1-new.vtt");
+    fs::write(
+        &vtt2,
+        "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello from the first English sentence.\n",
+    )
+    .unwrap();
+    let reimp = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "subtitles",
+            &ep_id,
+            "--file",
+            vtt2.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(reimp.status.success());
+    let after_reimp = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_id,
+            "--translation",
+            "bilingual",
+        ])
+        .output()
+        .unwrap();
+    assert!(after_reimp.status.success());
+    let after_reimp_j: serde_json::Value = serde_json::from_slice(&after_reimp.stdout).unwrap();
+    assert_eq!(after_reimp_j["data"]["translation_status"], "untranslated");
+
+    // 7. Recording transcript: RecordingLock blocks --translate, normal --translate caches, and recordings remove invalidates cache.
+    seed_sparse_translation_pack(dir.path(), "en-zh");
+    let store = Store::open(&dir.path().join("radio.db")).unwrap();
+    let audio = dir.path().join("rec-bi.mp3");
+    fs::write(&audio, b"fake-mp3-bytes").unwrap();
+    let rec_id = "rec-bilingual-1";
+    let rec = radio_cli::model::Recording {
+        id: rec_id.into(),
+        stationuuid: "st-bi".into(),
+        station_name: "BiRadio".into(),
+        track: None,
+        source_url_resolved: "https://example.test/live".into(),
+        started_at: "2026-12-25T00:00:00+00:00".into(),
+        stopped_at: Some("2026-12-25T00:01:00+00:00".into()),
+        media_duration_ms: Some(10_000),
+        codec: "mp3".into(),
+        container: "mp3".into(),
+        path: audio.to_string_lossy().into(),
+        size_bytes: 14,
+        status: "complete".into(),
+        requested_duration_ms: None,
+        requested_until: None,
+        final_path: None,
+        reconnects: 0,
+        recovery_pending: false,
+        error: None,
+    };
+    store.save_recording(&rec).unwrap();
+    let key = format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(rec_id.as_bytes())
+    );
+    let tr_dir = dir.path().join("recordings/transcripts");
+    fs::create_dir_all(&tr_dir).unwrap();
+    fs::write(
+        tr_dir.join(format!("{key}.json")),
+        serde_json::json!({
+            "version": 1,
+            "path": rec.path,
+            "size_bytes": rec.size_bytes,
+            "source": "sensevoice-small-int8:auto:8:v3",
+            "segments": [
+                {"epoch": 0, "start_ms": 1000, "end_ms": 3000, "text": "Good morning everyone today."}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Exclusive RecordingLock prevents --translate with recording_in_use.
+    let excl = radio_cli::recorder::RecordingLock::try_acquire(&cfg.runtime_dir, rec_id)
+        .unwrap()
+        .unwrap();
+    let locked = radio(dir.path())
+        .env("RADIO_TRANSLATE_WORKER", &worker)
+        .args([
+            "--json-v2",
+            "recordings",
+            "transcript",
+            rec_id,
+            "--translate",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(locked.status.code(), Some(1));
+    let locked_j: serde_json::Value = serde_json::from_slice(&locked.stdout).unwrap();
+    assert_eq!(locked_j["error"]["code"], "recording_in_use");
+    drop(excl);
+
+    // Unlocking allows --translate and caches the translated cue.
+    let rec_tr = radio(dir.path())
+        .env("RADIO_TRANSLATE_WORKER", &worker)
+        .args([
+            "--json-v2",
+            "recordings",
+            "transcript",
+            rec_id,
+            "--translation",
+            "translated",
+            "--translate",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec_tr.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&rec_tr.stderr),
+        String::from_utf8_lossy(&rec_tr.stdout)
+    );
+    let rec_tr_j: serde_json::Value = serde_json::from_slice(&rec_tr.stdout).unwrap();
+    assert_eq!(rec_tr_j["data"]["translation_mode"], "translated");
+    assert_eq!(rec_tr_j["data"]["translation_status"], "complete");
+    assert_eq!(
+        rec_tr_j["data"]["items"][0]["translation"],
+        "译:Good morning everyone today."
+    );
+
+    // Deleting the recording invalidates its cached translations in SQLite.
+    let del = radio(dir.path())
+        .args(["--json-v2", "recordings", "remove", rec_id])
+        .output()
+        .unwrap();
+    assert!(del.status.success());
+    let conn = rusqlite::Connection::open(dir.path().join("translation/cache.sqlite3")).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM translation_entries WHERE item_kind = 'recording'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "recordings remove must purge recording translation rows"
+    );
+}
+
+#[test]
+fn recording_backfill_preserves_cached_translations_and_reimport_rejects_stale_translate() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = write_mock_translate_worker(dir.path());
+    seed_sparse_translation_pack(dir.path(), "en-zh");
+
+    // --- P2-1: Recording window backfill [0,15s) must NOT invalidate [15,30s) translations ---
+    let store = Store::open(&dir.path().join("radio.db")).unwrap();
+    let audio = dir.path().join("rec-backfill.mp3");
+    fs::write(&audio, b"stable-audio-bytes-for-backfill").unwrap();
+    let rec_id = "rec-backfill-1";
+    let rec = radio_cli::model::Recording {
+        id: rec_id.into(),
+        stationuuid: "st-bf".into(),
+        station_name: "BackfillRadio".into(),
+        track: None,
+        source_url_resolved: "https://example.test/live".into(),
+        started_at: "2026-12-25T00:00:00+00:00".into(),
+        stopped_at: Some("2026-12-25T00:00:38+00:00".into()),
+        media_duration_ms: Some(38_000),
+        codec: "mp3".into(),
+        container: "mp3".into(),
+        path: audio.to_string_lossy().into(),
+        size_bytes: 31,
+        status: "complete".into(),
+        requested_duration_ms: None,
+        requested_until: None,
+        final_path: None,
+        reconnects: 0,
+        recovery_pending: false,
+        error: None,
+    };
+    store.save_recording(&rec).unwrap();
+
+    let key = format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(rec_id.as_bytes())
+    );
+    let tr_dir = dir.path().join("recordings/transcripts");
+    fs::create_dir_all(&tr_dir).unwrap();
+    let partial_path = tr_dir.join(format!("{key}.partial.json"));
+    // Step 1: Window 1 ([15, 30s)) is transcribed.
+    fs::write(
+        &partial_path,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "version": 2,
+                "path": rec.path,
+                "size_bytes": rec.size_bytes,
+                "source": "sensevoice-small-int8:en:8:v3",
+                "windows": [1],
+                "end_ms": 38_000,
+                "segments": [
+                    {"epoch": 0, "start_ms": 16_000, "end_ms": 19_000, "text": "Second window English cue."}
+                ]
+            })
+        ),
+    )
+    .unwrap();
+    let tr1 = radio(dir.path())
+        .env("RADIO_TRANSLATE_WORKER", &worker)
+        .args([
+            "--json-v2",
+            "recordings",
+            "transcript",
+            rec_id,
+            "--from",
+            "15",
+            "--to",
+            "30",
+            "--translation",
+            "bilingual",
+            "--translation-direction",
+            "en-zh",
+            "--translate",
+            "--limit",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tr1.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&tr1.stderr),
+        String::from_utf8_lossy(&tr1.stdout)
+    );
+    let tr1_j: serde_json::Value = serde_json::from_slice(&tr1.stdout).unwrap();
+    assert_eq!(tr1_j["data"]["translation_status"], "complete");
+
+    // Step 2: Backfill window 0 ([0, 15s)) — prepending an earlier cue MUST keep [15,30s) complete!
+    let mut partial_file = fs::OpenOptions::new()
+        .append(true)
+        .open(&partial_path)
+        .unwrap();
+    writeln!(
+        partial_file,
+        "{}",
+        serde_json::json!([0, 38_000, [
+            {"epoch": 0, "start_ms": 1_000, "end_ms": 4_000, "text": "Earlier prepended English cue."}
+        ]])
+    )
+    .unwrap();
+    drop(partial_file);
+
+    let hit_after_backfill = radio(dir.path())
+        .args([
+            "--json-v2",
+            "recordings",
+            "transcript",
+            rec_id,
+            "--from",
+            "15",
+            "--to",
+            "30",
+            "--translation",
+            "bilingual",
+            "--translation-direction",
+            "en-zh",
+            "--limit",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(hit_after_backfill.status.success());
+    let bf_j: serde_json::Value = serde_json::from_slice(&hit_after_backfill.stdout).unwrap();
+    assert_eq!(
+        bf_j["data"]["translation_status"], "complete",
+        "backfilling earlier window must not invalidate unchanged 15-30s cue: {bf_j}"
+    );
+    assert_eq!(
+        bf_j["data"]["items"][0]["translation"],
+        "译:Second window English cue."
+    );
+
+    // Step 3: Promoting partial -> complete cache must ALSO preserve the cached 15-30s translation.
+    fs::write(
+        tr_dir.join(format!("{key}.json")),
+        serde_json::json!({
+            "version": 1,
+            "path": rec.path,
+            "size_bytes": rec.size_bytes,
+            "source": "sensevoice-small-int8:en:8:v3",
+            "language": "en",
+            "end_ms": 38_000,
+            "segments": [
+                {"epoch": 0, "start_ms": 1_000, "end_ms": 4_000, "text": "Earlier prepended English cue."},
+                {"epoch": 0, "start_ms": 16_000, "end_ms": 19_000, "text": "Second window English cue."}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = fs::remove_file(&partial_path);
+    let hit_after_promote = radio(dir.path())
+        .args([
+            "--json-v2",
+            "recordings",
+            "transcript",
+            rec_id,
+            "--from",
+            "15",
+            "--to",
+            "30",
+            "--translation",
+            "bilingual",
+            "--translation-direction",
+            "en-zh",
+            "--limit",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(hit_after_promote.status.success());
+    let prom_j: serde_json::Value = serde_json::from_slice(&hit_after_promote.stdout).unwrap();
+    assert_eq!(prom_j["data"]["translation_status"], "complete");
+
+    // --- P2-2: Concurrent --file re-import (same cue 1, changed cue 2) rejects stale --translate ---
+    let feed = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Race Test Show</title>
+<item>
+  <title>Race Episode</title>
+  <guid>ep-race-1</guid>
+  <enclosure url="http://127.0.0.1/race.mp3" length="1234" type="audio/mpeg"/>
+</item>
+</channel></rss>"#;
+    let server = support::Server::new(move |_req, stream| {
+        support::response(stream, 200, "application/rss+xml", feed.as_bytes());
+    });
+    let sub = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "add",
+            &format!("{}/feed.xml", server.url),
+        ])
+        .output()
+        .unwrap();
+    assert!(sub.status.success());
+    let feed_id = serde_json::from_slice::<serde_json::Value>(&sub.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let eps = radio(dir.path())
+        .args(["--json-v2", "podcast", "episodes", &feed_id])
+        .output()
+        .unwrap();
+    let ep_id = serde_json::from_slice::<serde_json::Value>(&eps.stdout).unwrap()["data"]["items"]
+        [0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let vtt_old = dir.path().join("old.vtt");
+    fs::write(
+        &vtt_old,
+        "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nShared first English cue.\n\n00:00:04.000 --> 00:00:06.000\nOld second English cue.\n",
+    )
+    .unwrap();
+    let vtt_new = dir.path().join("new.vtt");
+    fs::write(
+        &vtt_new,
+        "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nShared first English cue.\n\n00:00:04.000 --> 00:00:06.000\nReplaced second English cue.\n",
+    )
+    .unwrap();
+    let imp1 = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "subtitles",
+            &ep_id,
+            "--file",
+            vtt_old.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(imp1.status.success());
+
+    // Synchronized mock worker: signals when `translate` starts, waits for release file.
+    let started_flag = dir.path().join("worker-started");
+    let release_flag = dir.path().join("worker-release");
+    let gated_worker = dir.path().join("gated-worker.sh");
+    fs::write(
+        &gated_worker,
+        format!(
+            r#"#!/bin/sh
+exec python3 -u -c '
+import json, os, sys, time
+loaded_pack = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "load":
+        loaded_pack = req.get("pack_id")
+        print(json.dumps({{"ok": True, "version": "1", "pack_id": loaded_pack}}), flush=True)
+    elif op == "translate":
+        open({started:?}, "w").close()
+        while not os.path.exists({release:?}):
+            time.sleep(0.02)
+        out = [{{"key": it["key"], "text": "译:" + it["text"]}} for it in req.get("items", [])]
+        print(json.dumps({{"ok": True, "version": "1", "pack_id": loaded_pack, "req_id": req.get("req_id"), "items": out}}), flush=True)
+    elif op == "shutdown":
+        print(json.dumps({{"ok": True, "version": "1"}}), flush=True)
+        break
+'
+"#,
+            started = started_flag.to_str().unwrap(),
+            release = release_flag.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&gated_worker).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&gated_worker, perms).unwrap();
+    }
+
+    let child = radio(dir.path())
+        .env("RADIO_TRANSLATE_WORKER", &gated_worker)
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_id,
+            "--translation",
+            "bilingual",
+            "--translate",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !started_flag.exists() {
+        assert!(Instant::now() < deadline, "gated worker never started");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Re-import while translation is in flight (same cue 1, changed cue 2).
+    let imp2 = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "subtitles",
+            &ep_id,
+            "--file",
+            vtt_new.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(imp2.status.success());
+
+    // Release the stale translation worker; it MUST fail rather than returning exit 0 / complete!
+    fs::write(&release_flag, b"go").unwrap();
+    let stale_out = child.wait_with_output().unwrap();
+    assert!(
+        !stale_out.status.success(),
+        "stale translate must fail on concurrent re-import, got stdout: {}",
+        String::from_utf8_lossy(&stale_out.stdout)
+    );
+    let stale_j: serde_json::Value = serde_json::from_slice(&stale_out.stdout).unwrap();
+    assert_eq!(stale_j["ok"], false);
+
+    // Pure read on the new import must remain clean and untranslated (no stale leak).
+    let fresh_ro = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_id,
+            "--translation",
+            "bilingual",
+        ])
+        .output()
+        .unwrap();
+    assert!(fresh_ro.status.success());
+    let fresh_j: serde_json::Value = serde_json::from_slice(&fresh_ro.stdout).unwrap();
+    assert_eq!(fresh_j["data"]["translation_status"], "untranslated");
+    assert_eq!(
+        fresh_j["data"]["items"][1]["text"],
+        "Replaced second English cue."
+    );
+}
+
+#[test]
+fn podcast_translate_handles_partial_promotion_and_rejects_later_batch_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_sparse_translation_pack(dir.path(), "en-zh");
+
+    let feed_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Promo Show</title>
+<item><title>Ep Promo OK</title><guid>promo-ok</guid><enclosure url="http://127.0.0.1/promo-ok.mp3" length="1000" type="audio/mpeg"/></item>
+<item><title>Ep Promo Drift</title><guid>promo-drift</guid><enclosure url="http://127.0.0.1/promo-drift.mp3" length="1000" type="audio/mpeg"/></item>
+<item><title>Ep Promo Replace</title><guid>promo-replace</guid><enclosure url="http://127.0.0.1/promo-replace.mp3" length="1000" type="audio/mpeg"/></item>
+<item><title>Ep Partial</title><guid>partial</guid><enclosure url="http://127.0.0.1/partial.mp3" length="1000" type="audio/mpeg"/></item>
+</channel></rss>"#;
+    let feed_server = support::Server::new(move |_req, stream| {
+        support::response(stream, 200, "application/rss+xml", feed_xml.as_bytes());
+    });
+    let add = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "add",
+            &format!("{}/feed.xml", feed_server.url),
+        ])
+        .output()
+        .unwrap();
+    assert!(add.status.success());
+    let add_j: serde_json::Value = serde_json::from_slice(&add.stdout).unwrap();
+    let feed_id = add_j["data"]["id"].as_str().unwrap().to_owned();
+    let eps = radio(dir.path())
+        .args(["--json-v2", "podcast", "episodes", &feed_id])
+        .output()
+        .unwrap();
+    assert!(eps.status.success());
+    let eps_j: serde_json::Value = serde_json::from_slice(&eps.stdout).unwrap();
+    let items = eps_j["data"]["items"].as_array().unwrap();
+    let find_ep = |title: &str| {
+        items
+            .iter()
+            .find_map(|it| {
+                let ep = it.get("episode").unwrap_or(it);
+                (ep["title"] == title).then(|| ep["id"].as_str().unwrap().to_owned())
+            })
+            .unwrap()
+    };
+    let ep_ok = find_ep("Ep Promo OK");
+    let ep_drift = find_ep("Ep Promo Drift");
+    let ep_replace = find_ep("Ep Promo Replace");
+
+    let tr_dir = dir.path().join("podcasts/transcripts");
+    fs::create_dir_all(&tr_dir).unwrap();
+    let make_segs = |changed_last: bool| -> Vec<serde_json::Value> {
+        (0..6u64)
+            .map(|i| {
+                let text = if changed_last && i == 5 {
+                    "Altered sixth English sentence in batch two.".to_owned()
+                } else {
+                    format!("English sentence number {} on the show.", i + 1)
+                };
+                serde_json::json!({
+                    "epoch": 0,
+                    "start_ms": i * 2_000 + 500,
+                    "end_ms": i * 2_000 + 1_800,
+                    "text": text,
+                })
+            })
+            .collect()
+    };
+
+    let write_replacing_worker = |name: &str, ep_id: &str, next_json: &serde_json::Value| {
+        let hash = format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(ep_id.as_bytes())
+        );
+        let complete_path = tr_dir.join(format!("{hash}.json"));
+        let partial_path = tr_dir.join(format!("{hash}.partial.json"));
+        let next_path = tr_dir.join(format!("{hash}.next.json"));
+        fs::write(&next_path, serde_json::to_vec(next_json).unwrap()).unwrap();
+        let worker_path = dir.path().join(name);
+        fs::write(
+            &worker_path,
+            format!(
+                r#"#!/bin/sh
+exec python3 -u -c '
+import json, os, sys
+loaded_pack = None
+promoted = False
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "load":
+        loaded_pack = req.get("pack_id")
+        print(json.dumps({{"ok": True, "version": "1", "pack_id": loaded_pack}}), flush=True)
+    elif op == "translate":
+        if not promoted and os.path.exists({next_p:?}):
+            if {partial}:
+                os.replace({next_p:?}, {part_p:?})
+            else:
+                os.replace({next_p:?}, {comp_p:?})
+                if os.path.exists({part_p:?}):
+                    os.unlink({part_p:?})
+            promoted = True
+        out = [{{"key": it["key"], "text": "译:" + it["text"]}} for it in req.get("items", [])]
+        print(json.dumps({{"ok": True, "version": "1", "pack_id": loaded_pack, "req_id": req.get("req_id"), "items": out}}), flush=True)
+    elif op == "shutdown":
+        print(json.dumps({{"ok": True, "version": "1"}}), flush=True)
+        break
+'
+"#,
+                partial = u8::from(next_json.get("windows").is_some()),
+                next_p = next_path.to_str().unwrap(),
+                comp_p = complete_path.to_str().unwrap(),
+                part_p = partial_path.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&worker_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&worker_path, perms).unwrap();
+        }
+        worker_path
+    };
+
+    let seed_partial = |ep_id: &str, url: &str, segs: &[serde_json::Value]| {
+        let hash = format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(ep_id.as_bytes())
+        );
+        let partial = serde_json::json!({
+            "version": 2,
+            "media": {"url": url, "bytes": 1000, "duration_ms": null},
+            "source": "sensevoice-small-int8:en:8:v3",
+            "windows": [0],
+            "end_ms": null,
+            "segments": segs,
+        });
+        fs::write(
+            tr_dir.join(format!("{hash}.partial.json")),
+            format!("{}\n", partial),
+        )
+        .unwrap();
+    };
+
+    // Case 1: 6 cues (2 batches), clean same-source promotion during batch 1 -> succeeds on 1st try!
+    let segs_ok = make_segs(false);
+    seed_partial(&ep_ok, "http://127.0.0.1/promo-ok.mp3", &segs_ok);
+    let comp_ok = serde_json::json!({
+        "version": 1,
+        "media": {"url": "http://127.0.0.1/promo-ok.mp3", "bytes": 1000, "duration_ms": null},
+        "source": "local-asr",
+        "language": "en",
+        "end_ms": 16000,
+        "segments": segs_ok,
+    });
+    let w_ok = write_replacing_worker("worker-promo-ok.sh", &ep_ok, &comp_ok);
+    let r_ok = radio(dir.path())
+        .env("RADIO_TRANSLATE_WORKER", &w_ok)
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_ok,
+            "--translation",
+            "bilingual",
+            "--translate",
+            "--translation-direction",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r_ok.status.success(),
+        "clean partial->complete promotion must succeed on first attempt: stdout={} stderr={}",
+        String::from_utf8_lossy(&r_ok.stdout),
+        String::from_utf8_lossy(&r_ok.stderr)
+    );
+    let r_ok_j: serde_json::Value = serde_json::from_slice(&r_ok.stdout).unwrap();
+    assert_eq!(r_ok_j["data"]["translation_status"], "complete");
+    assert_eq!(r_ok_j["data"]["items"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        r_ok_j["data"]["items"][5]["translation"],
+        "译:English sentence number 6 on the show."
+    );
+    // Pure read on promoted complete transcript hits all 6 cached translations.
+    let ro_ok = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_ok,
+            "--translation",
+            "bilingual",
+            "--translation-direction",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(ro_ok.status.success());
+    let ro_ok_j: serde_json::Value = serde_json::from_slice(&ro_ok.stdout).unwrap();
+    assert_eq!(ro_ok_j["data"]["coverage"], "complete");
+    assert_eq!(ro_ok_j["data"]["translation_status"], "complete");
+
+    // Case 2: 6 cues (2 batches), promotion during batch 1 keeps batch 1 (cues 1-4) identical
+    // but alters cue 6 (batch 2) -> MUST reject rather than fast-pathing batch 2!
+    let segs_orig = make_segs(false);
+    let segs_drift = make_segs(true);
+    seed_partial(&ep_drift, "http://127.0.0.1/promo-drift.mp3", &segs_orig);
+    let comp_drift = serde_json::json!({
+        "version": 1,
+        "media": {"url": "http://127.0.0.1/promo-drift.mp3", "bytes": 1000, "duration_ms": null},
+        "source": "local-asr",
+        "language": "en",
+        "end_ms": 16000,
+        "segments": segs_drift,
+    });
+    let w_drift = write_replacing_worker("worker-promo-drift.sh", &ep_drift, &comp_drift);
+    let r_drift = radio(dir.path())
+        .env("RADIO_TRANSLATE_WORKER", &w_drift)
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_drift,
+            "--translation",
+            "bilingual",
+            "--translate",
+            "--translation-direction",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !r_drift.status.success(),
+        "promotion with altered batch-2 cue must be rejected, got: {}",
+        String::from_utf8_lossy(&r_drift.stdout)
+    );
+    let r_drift_j: serde_json::Value = serde_json::from_slice(&r_drift.stdout).unwrap();
+    assert_eq!(r_drift_j["ok"], false);
+    assert_eq!(r_drift_j["error"]["code"], "podcast_failed");
+
+    // Case 3: Concurrent replacement with a different source ("import") MUST still be rejected!
+    seed_partial(
+        &ep_replace,
+        "http://127.0.0.1/promo-replace.mp3",
+        &segs_orig,
+    );
+    let comp_replace = serde_json::json!({
+        "version": 1,
+        "media": {"url": "http://127.0.0.1/promo-replace.mp3", "bytes": 1000, "duration_ms": null},
+        "source": "import",
+        "language": null,
+        "end_ms": 16000,
+        "segments": segs_orig,
+    });
+    let w_replace = write_replacing_worker("worker-promo-replace.sh", &ep_replace, &comp_replace);
+    let r_replace = radio(dir.path())
+        .env("RADIO_TRANSLATE_WORKER", &w_replace)
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_replace,
+            "--translation",
+            "bilingual",
+            "--translate",
+            "--translation-direction",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(!r_replace.status.success());
+    let r_replace_j: serde_json::Value = serde_json::from_slice(&r_replace.stdout).unwrap();
+    assert_eq!(r_replace_j["ok"], false);
+    assert_eq!(r_replace_j["error"]["code"], "podcast_failed");
+
+    // A partial may be compacted or restarted without ever creating a complete file.
+    let ep = find_ep("Ep Partial");
+    let url = "http://127.0.0.1/partial.mp3";
+    for (language, drift, allowed) in [
+        ("zh", false, false),
+        ("en", true, false),
+        ("en", false, true),
+    ] {
+        seed_partial(&ep, url, &segs_orig);
+        let next = serde_json::json!({
+            "version": 2, "windows": [0, 1],
+            "media": {"url": url, "bytes": 1000, "duration_ms": null},
+            "source": format!("sensevoice-small-int8:{language}:8:v3"),
+            "end_ms": null, "segments": make_segs(drift),
+        });
+        let worker = write_replacing_worker("worker-partial.sh", &ep, &next);
+        let result = radio(dir.path())
+            .env("RADIO_TRANSLATE_WORKER", worker)
+            .args(["--lang", if drift { "zh-CN" } else { "en" }])
+            .args([
+                "--json-v2",
+                "podcast",
+                "transcript",
+                &ep,
+                "--translate",
+                "--translation-direction",
+                "en-zh",
+            ])
+            .output()
+            .unwrap();
+        let as_json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(result.status.success(), allowed, "{as_json}");
+        if allowed {
+            assert_eq!(as_json["data"]["translation_status"], "complete");
+        } else {
+            assert_eq!(as_json["error"]["code"], "podcast_failed");
+            let detail = as_json["error"]["params"]["detail"].as_str().unwrap();
+            assert!(
+                detail.contains(if drift {
+                    "重新加载字幕"
+                } else {
+                    "Reload the subtitles"
+                }),
+                "{detail}"
+            );
+            let db =
+                rusqlite::Connection::open(dir.path().join("translation/cache.sqlite3")).unwrap();
+            let written: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM translation_entries WHERE item_hash=?1",
+                    [radio_cli::translate::cache::item_hash(&ep)],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(written, 0);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn podcast_translate_episode_lock_sigint_and_busy_are_cancellable_and_side_effect_free() {
+    use fs2::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    seed_sparse_translation_pack(dir.path(), "en-zh");
+    let worker = write_mock_translate_worker(dir.path());
+
+    let feed_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Lock Show</title>
+<item><title>Ep Lock</title><guid>ep-lock</guid><enclosure url="http://127.0.0.1/ep-lock.mp3" length="1234" type="audio/mpeg"/></item>
+</channel></rss>"#;
+    let feed_server = support::Server::new(move |_req, stream| {
+        support::response(stream, 200, "application/rss+xml", feed_xml.as_bytes());
+    });
+    let add = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "add",
+            &format!("{}/feed.xml", feed_server.url),
+        ])
+        .output()
+        .unwrap();
+    assert!(add.status.success());
+    let feed_id = serde_json::from_slice::<serde_json::Value>(&add.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let eps = radio(dir.path())
+        .args(["--json-v2", "podcast", "episodes", &feed_id])
+        .output()
+        .unwrap();
+    let ep_id = serde_json::from_slice::<serde_json::Value>(&eps.stdout).unwrap()["data"]["items"]
+        [0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let vtt = dir.path().join("ep-lock.vtt");
+    fs::write(
+        &vtt,
+        "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello from the locked show.\n",
+    )
+    .unwrap();
+    let imp = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "subtitles",
+            &ep_id,
+            "--file",
+            vtt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(imp.status.success());
+
+    // Pre-seed SQLite with a sentinel row under an older source_version so we can verify
+    // neither SIGINT nor TranslateBusy purges cache or bumps epoch.
+    let cfg = radio_cli::config::Config::load(
+        Some(std::path::Path::new("/dev/null")),
+        Some(dir.path()),
+        None,
+    )
+    .unwrap();
+    let store = Store::open(&dir.path().join("radio.db")).unwrap();
+    let ep = store.podcast_episode(&ep_id).unwrap();
+    let fp = radio_cli::translate::cache::episode_media_fingerprint(&ep);
+    let sentinel_sv = radio_cli::translate::cache::source_version_tag("import", None, "sentinel");
+    let sentinel_epoch =
+        radio_cli::translate::cache::prepare_item(&cfg, "episode", &ep_id, &fp, &sentinel_sv)
+            .unwrap();
+    let sentinel_key = radio_cli::translate::cue_key(1_000, 2_000, "Sentinel");
+    assert!(
+        radio_cli::translate::cache::upsert_entries(
+            &cfg,
+            "episode",
+            &ep_id,
+            &fp,
+            &sentinel_sv,
+            sentinel_epoch,
+            radio_cli::translate::PackId::EnZh,
+            &[(sentinel_key.clone(), "哨兵".into())],
+        )
+        .unwrap()
+    );
+
+    // Part A: Hold exclusive episode transcript lock; CLI must NOT hold global inference lock
+    // and must exit promptly on SIGINT without touching SQLite.
+    let hash = format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(ep_id.as_bytes())
+    );
+    let lock_path = dir
+        .path()
+        .join("podcasts/transcripts")
+        .join(format!("{hash}.lock"));
+    let excl = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    excl.lock_exclusive().unwrap();
+
+    let cancel_while_locked = |episode_locked: bool| {
+        let mut child = radio(dir.path())
+            .env("RADIO_TRANSLATE_WORKER", &worker)
+            .args([
+                "--json-v2",
+                "podcast",
+                "transcript",
+                &ep_id,
+                "--translation",
+                "bilingual",
+                "--translate",
+                "--translation-direction",
+                "en-zh",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        // Give the CLI time to reach the contended lock.
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "CLI should be waiting on the contended lock"
+        );
+
+        if episode_locked {
+            let probe_inf = radio_cli::translate::models::acquire_inference(&cfg).expect(
+                "CLI must not hold translation-inference.lock while waiting on episode lock",
+            );
+            drop(probe_inf);
+        }
+
+        // SIGINT must interrupt either wait before the lock is released.
+        let pid = child.id().to_string();
+        let kill_status = Command::new("kill").args(["-INT", &pid]).status().unwrap();
+        assert!(kill_status.success());
+
+        let t_sig = Instant::now();
+        let out = loop {
+            if let Some(_status) = child.try_wait().unwrap() {
+                break child.wait_with_output().unwrap();
+            }
+            assert!(
+                t_sig.elapsed() < Duration::from_millis(800),
+                "CLI did not exit promptly after SIGINT while lock held"
+            );
+            thread::sleep(Duration::from_millis(15));
+        };
+        assert!(!out.status.success());
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["error"]["code"], "cancelled");
+
+        // SQLite sentinel row & epoch must be untouched after SIGINT.
+        let kept_after_sig = radio_cli::translate::cache::load_entries(
+            &cfg,
+            "episode",
+            &ep_id,
+            &fp,
+            Some(&sentinel_sv),
+            radio_cli::translate::PackId::EnZh,
+        )
+        .unwrap();
+        assert_eq!(
+            kept_after_sig.get(&sentinel_key).map(String::as_str),
+            Some("哨兵")
+        );
+    };
+    cancel_while_locked(true);
+    excl.unlock().unwrap();
+
+    // A blocked BEGIN IMMEDIATE must not resume with stale writes after Ctrl-C.
+    let writer = rusqlite::Connection::open(radio_cli::translate::cache::db_path(&cfg)).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    cancel_while_locked(false);
+    writer.execute_batch("ROLLBACK").unwrap();
+    let epoch: i64 = writer
+        .query_row(
+            "SELECT epoch FROM translation_items WHERE item_hash=?1",
+            [radio_cli::translate::cache::item_hash(&ep_id)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(epoch, sentinel_epoch);
+
+    // Part B: Release episode lock, hold global inference lock -> CLI returns translate_busy
+    // with ZERO SQLite side effects (sentinel row & epoch still untouched!).
+    let held_inf = radio_cli::translate::models::acquire_inference(&cfg).unwrap();
+    let busy = radio(dir.path())
+        .env("RADIO_TRANSLATE_WORKER", &worker)
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_id,
+            "--translation",
+            "bilingual",
+            "--translate",
+            "--translation-direction",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    drop(held_inf);
+    assert!(!busy.status.success());
+    let busy_j: serde_json::Value = serde_json::from_slice(&busy.stdout).unwrap();
+    assert_eq!(busy_j["error"]["code"], "translate_busy");
+
+    let kept_after_busy = radio_cli::translate::cache::load_entries(
+        &cfg,
+        "episode",
+        &ep_id,
+        &fp,
+        Some(&sentinel_sv),
+        radio_cli::translate::PackId::EnZh,
+    )
+    .unwrap();
+    assert_eq!(
+        kept_after_busy.get(&sentinel_key).map(String::as_str),
+        Some("哨兵")
+    );
+}
+
+#[test]
+fn cli_translate_rejects_control_char_only_output_and_preserves_partial_success() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_sparse_translation_pack(dir.path(), "en-zh");
+
+    let feed_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Ctrl Show</title>
+<item><title>Ep Single Ctrl</title><guid>ctrl-1</guid><enclosure url="http://127.0.0.1/ctrl-1.mp3" length="1234" type="audio/mpeg"/></item>
+<item><title>Ep Partial Ctrl</title><guid>ctrl-2</guid><enclosure url="http://127.0.0.1/ctrl-2.mp3" length="1234" type="audio/mpeg"/></item>
+</channel></rss>"#;
+    let feed_server = support::Server::new(move |_req, stream| {
+        support::response(stream, 200, "application/rss+xml", feed_xml.as_bytes());
+    });
+    let add = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "add",
+            &format!("{}/feed.xml", feed_server.url),
+        ])
+        .output()
+        .unwrap();
+    assert!(add.status.success());
+    let feed_id = serde_json::from_slice::<serde_json::Value>(&add.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let eps = radio(dir.path())
+        .args(["--json-v2", "podcast", "episodes", &feed_id])
+        .output()
+        .unwrap();
+    let eps_j: serde_json::Value = serde_json::from_slice(&eps.stdout).unwrap();
+    let items = eps_j["data"]["items"].as_array().unwrap();
+    let find_ep = |title: &str| {
+        items
+            .iter()
+            .find_map(|it| {
+                let ep = it.get("episode").unwrap_or(it);
+                (ep["title"] == title).then(|| ep["id"].as_str().unwrap().to_owned())
+            })
+            .unwrap()
+    };
+    let ep_single = find_ep("Ep Single Ctrl");
+    let ep_partial = find_ep("Ep Partial Ctrl");
+
+    let vtt1 = dir.path().join("single.vtt");
+    fs::write(
+        &vtt1,
+        "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello from the show.\n",
+    )
+    .unwrap();
+    let vtt2 = dir.path().join("partial.vtt");
+    fs::write(
+        &vtt2,
+        "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nGood first sentence.\n\n00:00:03.000 --> 00:00:04.000\nBell second sentence.\n",
+    )
+    .unwrap();
+    for (ep_id, vtt) in [(&ep_single, &vtt1), (&ep_partial, &vtt2)] {
+        let imp = radio(dir.path())
+            .args([
+                "--json-v2",
+                "podcast",
+                "subtitles",
+                ep_id,
+                "--file",
+                vtt.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(imp.status.success());
+    }
+
+    let ctrl_worker = dir.path().join("ctrl-worker.sh");
+    fs::write(
+        &ctrl_worker,
+        r#"#!/bin/sh
+exec python3 -u -c '
+import json, sys
+loaded = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "load":
+        loaded = req.get("pack_id")
+        print(json.dumps({"ok": True, "version": "1", "pack_id": loaded}), flush=True)
+    elif op == "translate":
+        out = []
+        for it in req.get("items", []):
+            if "Good" in it["text"]:
+                out.append({"key": it["key"], "text": " \x07译:" + it["text"] + "\x07 "})
+            else:
+                out.append({"key": it["key"], "text": "\x07"})
+        print(json.dumps({"ok": True, "version": "1", "pack_id": loaded, "req_id": req.get("req_id"), "items": out}), flush=True)
+    elif op == "shutdown":
+        print(json.dumps({"ok": True, "version": "1"}), flush=True)
+        break
+'
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&ctrl_worker).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&ctrl_worker, perms).unwrap();
+    }
+
+    // Case 1: Single cue returning only U+0007 -> untranslated (NEVER complete or "").
+    let r1 = radio(dir.path())
+        .env("RADIO_TRANSLATE_WORKER", &ctrl_worker)
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_single,
+            "--translation",
+            "bilingual",
+            "--translate",
+            "--translation-direction",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(r1.status.success());
+    let j1: serde_json::Value = serde_json::from_slice(&r1.stdout).unwrap();
+    assert_eq!(j1["data"]["translation_status"], "untranslated");
+    assert!(j1["data"]["items"][0].get("translation").is_none());
+
+    let ro1 = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_single,
+            "--translation",
+            "bilingual",
+            "--translation-direction",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(ro1.status.success());
+    let j1_ro: serde_json::Value = serde_json::from_slice(&ro1.stdout).unwrap();
+    assert_eq!(j1_ro["data"]["translation_status"], "untranslated");
+    assert!(j1_ro["data"]["items"][0].get("translation").is_none());
+
+    // Case 2: Partial batch (cue 1 cleaned non-empty, cue 2 U+0007) -> partial, cue 1 cached & cleaned, cue 2 absent.
+    let r2 = radio(dir.path())
+        .env("RADIO_TRANSLATE_WORKER", &ctrl_worker)
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_partial,
+            "--translation",
+            "bilingual",
+            "--translate",
+            "--translation-direction",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(r2.status.success());
+    let j2: serde_json::Value = serde_json::from_slice(&r2.stdout).unwrap();
+    assert_eq!(j2["data"]["translation_status"], "partial");
+    assert_eq!(
+        j2["data"]["items"][0]["translation"],
+        "译:Good first sentence."
+    );
+    assert!(j2["data"]["items"][1].get("translation").is_none());
+
+    let ro2 = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_partial,
+            "--translation",
+            "bilingual",
+            "--translation-direction",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(ro2.status.success());
+    let j2_ro: serde_json::Value = serde_json::from_slice(&ro2.stdout).unwrap();
+    assert_eq!(j2_ro["data"]["translation_status"], "partial");
+    assert_eq!(
+        j2_ro["data"]["items"][0]["translation"],
+        "译:Good first sentence."
+    );
+    assert!(j2_ro["data"]["items"][1].get("translation").is_none());
 }

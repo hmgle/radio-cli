@@ -40,6 +40,7 @@ pub struct Snapshot {
     pub timeline: Option<(u64, String)>,
     pub current: Vec<usize>,
     pub anchor: Option<usize>,
+    pub translation: crate::translate::TranslationSnapshot,
 }
 
 impl Default for Snapshot {
@@ -54,6 +55,7 @@ impl Default for Snapshot {
             timeline: None,
             current: vec![],
             anchor: None,
+            translation: crate::translate::TranslationSnapshot::default(),
         }
     }
 }
@@ -188,8 +190,11 @@ impl StatusMessage {
 
 struct EpisodeTask {
     key: (u64, crate::podcast::EpisodeMedia),
-    job: Option<Background<Option<Vec<Segment>>>>,
+    job: Option<Background<Option<crate::transcript::TranscriptInput>>>,
     incremental: bool,
+    source: Option<&'static str>,
+    language: Option<String>,
+    source_revision: Option<String>,
 }
 
 #[derive(Default)]
@@ -305,7 +310,7 @@ impl Controller {
             let config = config.clone();
             let episode = episode.clone();
             let job = Background::start("radio-episode-subtitles", move |stop| {
-                crate::podcast::transcript::load(&config, &episode, &stop)
+                crate::podcast::transcript::load_detailed(&config, &episode, &stop)
             });
             match job {
                 Ok(job) => {
@@ -313,6 +318,9 @@ impl Controller {
                         key,
                         job: Some(job),
                         incremental: false,
+                        source: None,
+                        language: None,
+                        source_revision: None,
                     })
                 }
                 Err(e) => {
@@ -327,10 +335,14 @@ impl Controller {
             .and_then(|e| e.job.as_ref())
             .and_then(|j| j.poll())
         {
-            self.episode.as_mut().unwrap().job = None;
+            let ep_task = self.episode.as_mut().unwrap();
+            ep_task.job = None;
             match result {
-                Ok(Some(segments)) => {
-                    self.snapshot.history = Arc::new(segments.into());
+                Ok(Some(loaded)) => {
+                    ep_task.source = Some(loaded.source);
+                    ep_task.language = loaded.language;
+                    ep_task.source_revision = loaded.source_revision;
+                    self.snapshot.history = Arc::new(loaded.segments.into());
                     self.message(crate::t!("podcast_subtitle_synced"));
                 }
                 Ok(None) => self.message(crate::t!("podcast_subtitle_missing")),
@@ -342,6 +354,24 @@ impl Controller {
             self.snapshot.revision += 1;
         }
         self.snapshot.seek(episode.position_ms, &mut self.intervals);
+    }
+
+    pub(crate) fn episode_metadata(&self) -> (Option<&'static str>, Option<&str>, Option<&str>) {
+        match &self.episode {
+            Some(ep) => (
+                ep.source,
+                ep.language.as_deref(),
+                ep.source_revision.as_deref(),
+            ),
+            None => (None, None, None),
+        }
+    }
+
+    pub(crate) fn sync_translation(&mut self, translation: &crate::translate::TranslationSnapshot) {
+        if self.snapshot.translation != *translation {
+            self.snapshot.translation = translation.clone();
+            self.snapshot.revision += 1;
+        }
     }
 
     pub(crate) fn publish_episode(
@@ -359,6 +389,9 @@ impl Controller {
             key: (generation, episode.media()),
             job: None,
             incremental: true,
+            source: Some("local-asr"),
+            language: update.language,
+            source_revision: None,
         });
         self.snapshot.timed = true;
         self.snapshot.failed = false;
@@ -951,6 +984,7 @@ fn worker_command_synced(config: &Config, epoch: u64, active_delay_secs: u8) -> 
         "language": settings.language,
         "threads": settings.effective_threads(),
         "max_segment_secs": settings.effective_sync_max_segment_secs_for(active_delay_secs),
+        "vad_profile": settings.effective_vad_profile().as_str(),
     });
     let mut command = Command::new(models::python(config));
     command
@@ -1137,7 +1171,7 @@ fn run_synced_with_worker(
                         );
                         if event.lag_ms <= max_lag_ms {
                             let text = crate::clean_text(&event.text);
-                            if !text.trim().is_empty() {
+                            if super::has_speech_content(&text) {
                                 send(
                                     &sender,
                                     Notice::Segment(Segment {
@@ -1209,7 +1243,18 @@ pub(super) fn worker_command_mode(
     chunks: bool,
 ) -> Command {
     let settings = &config.settings.subtitles;
-    let args = serde_json::json!({"epoch":epoch,"offline":offline,"chunks":chunks,"model":settings.model,"model_dir":models::model_dir(config, &settings.model),"vad":models::model_dir(config,"silero-vad").join("silero_vad.onnx"),"language":settings.language,"threads":settings.effective_threads(),"max_segment_secs":settings.max_segment_secs.min(if chunks { 8 } else { 20 })});
+    let args = serde_json::json!({
+        "epoch": epoch,
+        "offline": offline,
+        "chunks": chunks,
+        "model": settings.model,
+        "model_dir": models::model_dir(config, &settings.model),
+        "vad": models::model_dir(config, "silero-vad").join("silero_vad.onnx"),
+        "language": settings.language,
+        "threads": settings.effective_threads(),
+        "max_segment_secs": settings.max_segment_secs.min(if chunks { 8 } else { 20 }),
+        "vad_profile": settings.effective_vad_profile().as_str(),
+    });
     let mut command = Command::new(models::python(config));
     command
         .args([
@@ -1403,7 +1448,7 @@ fn run_processes_with_inference(
                         );
                         if event.lag_ms <= 30000 {
                             let text = crate::clean_text(&event.text);
-                            if !text.trim().is_empty() {
+                            if super::has_speech_content(&text) {
                                 let end_ms = if output.is_some() {
                                     event.end_ms.max(event.start_ms.saturating_add(1))
                                 } else {
@@ -1521,14 +1566,25 @@ mod tests {
         controller.episode = Some(EpisodeTask {
             key: (7, episode.media()),
             incremental: false,
+            source: None,
+            language: None,
+            source_revision: None,
             job: Some(
                 Background::start("old-caption-fetch", |_| {
-                    Ok(Some(vec![Segment {
-                        epoch: 0,
-                        start_ms: 0,
-                        end_ms: 1000,
-                        text: "old fetch".into(),
-                    }]))
+                    Ok(Some(crate::transcript::TranscriptInput {
+                        source: "feed",
+                        language: None,
+                        source_revision: None,
+                        coverage: "complete",
+                        covered_ranges_ms: vec![[0, 1000]],
+                        end_ms: Some(1000),
+                        segments: vec![Segment {
+                            epoch: 0,
+                            start_ms: 0,
+                            end_ms: 1000,
+                            text: "old fetch".into(),
+                        }],
+                    }))
                 })
                 .unwrap(),
             ),
@@ -1538,6 +1594,7 @@ mod tests {
             &episode,
             crate::podcast::progressive::CaptionUpdate {
                 reset: true,
+                language: Some("en".into()),
                 segments: vec![Segment {
                     epoch: 0,
                     start_ms: 61_000,
@@ -1545,6 +1602,10 @@ mod tests {
                     text: "incremental".into(),
                 }],
             },
+        );
+        assert_eq!(
+            controller.episode_metadata(),
+            (Some("local-asr"), Some("en"), None)
         );
         controller.update_episode(&config, 7, &episode, true);
         assert_eq!(controller.snapshot.history[0].text, "incremental");
@@ -1556,6 +1617,7 @@ mod tests {
             &episode,
             crate::podcast::progressive::CaptionUpdate {
                 reset: false,
+                language: Some("en".into()),
                 segments: vec![Segment {
                     epoch: 0,
                     start_ms: 60_000,
@@ -1582,6 +1644,7 @@ mod tests {
             &episode,
             crate::podcast::progressive::CaptionUpdate {
                 reset: false,
+                language: Some("en".into()),
                 segments: vec![],
             },
         );
