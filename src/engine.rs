@@ -768,12 +768,11 @@ impl Engine {
         settings.sync_delay_secs = delay_secs;
         settings.validate()?;
         self.session.config.settings.subtitles = settings;
-        self.session.status.message =
-            if let Some(active) = self.playback.update_sync_delay(delay_secs) {
-                crate::t!("subtitle_sync_delay_pending", "delay" => delay_secs, "active" => active)
-            } else {
-                crate::t!("subtitle_sync_delay_updated", "delay" => delay_secs)
-            };
+        self.session.status.message = if let Some(active) = self.playback.active_sync_delay() {
+            crate::t!("subtitle_sync_delay_pending", "delay" => delay_secs, "active" => active)
+        } else {
+            crate::t!("subtitle_sync_delay_updated", "delay" => delay_secs)
+        };
         Ok(())
     }
 
@@ -3160,6 +3159,9 @@ mod tests {
             let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
             if background {
                 engine.enable_background_media().unwrap();
+            } else {
+                // `Engine::new` leaves subtitles disabled until enabled explicitly.
+                engine.set_subtitles(true);
             }
             engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
                 delay_frames: timeshift::secs_to_frames(1),
@@ -3176,6 +3178,11 @@ mod tests {
             tick_until(&mut engine, Duration::from_secs(8), |e| {
                 e.status().playback_state == PlaybackState::Playing
             });
+            assert!(
+                engine.playback.timeshift_active()
+                    && engine.playback.synced_audio_state().is_some(),
+                "full-pipe retirement test must exercise timeshift pipeline (background={background})"
+            );
             // Give PlaybackFeeder enough time to stuff > 64 KiB into the unread OS pipe.
             std::thread::sleep(Duration::from_millis(120));
 
@@ -3194,7 +3201,7 @@ mod tests {
     }
 
     #[test]
-    fn delayed_sync_preserves_mute_pause_and_sleep_across_transitions_and_overflow() {
+    fn delayed_sync_preserves_mute_and_pause_across_transitions_and_overflow() {
         use crate::test_support::{Server, fake_mpv};
         use std::io::Write;
         use std::sync::atomic::Ordering;
@@ -3686,16 +3693,18 @@ mod tests {
         use std::io::Write;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let mp3_short = Arc::new(make_test_mp3(2));
+        let mp3_short = Arc::new(make_test_mp3(3));
         let mp3_long = Arc::new(make_test_mp3(8));
         let hits = Arc::new(AtomicUsize::new(0));
+        let close_first = Arc::new(AtomicBool::new(false));
         let hits_s = hits.clone();
+        let close_s = close_first.clone();
         let short_s = mp3_short.clone();
         let long_s = mp3_long.clone();
         let server = Server::new(move |_req, stream| {
             let n = hits_s.fetch_add(1, Ordering::Relaxed);
             if n == 0 {
-                // Connection 1: ICY stream with title, ends after 2s to trigger reconnect.
+                // Connection 1: ICY stream with title; hold open until test observes title.
                 let _ = stream.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nicy-metaint: 1024\r\nConnection: close\r\n\r\n",
                 );
@@ -3718,6 +3727,10 @@ mod tests {
                     } else if stream.write_all(&[0]).is_err() {
                         break;
                     }
+                }
+                let _ = stream.flush();
+                while !close_s.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(15));
                 }
             } else {
                 // Connection 2: plain non-ICY stream (no StreamTitle).
@@ -3761,6 +3774,7 @@ mod tests {
                 && e.status().title == "Old ICY Track"
         });
         let first_ingest = engine.playback.synced_audio_state().unwrap().feed.ingest_id;
+        close_first.store(true, Ordering::Release);
 
         // Wait for EOF -> Reconnecting -> new ingest on Connection 2 (non-ICY).
         tick_until(&mut engine, Duration::from_secs(10), |e| {

@@ -456,10 +456,9 @@ the active highlight). Entering delayed sync from direct live playback notifies
 and rebuffers once; turning subtitles off (`:subtitles off`) or changing models
 keeps the delayed playback pipeline uninterrupted, while explicitly exiting
 (`:subtitles sync off` or `:set subtitles.sync off`) reconnects to direct live
-playback. Changing `:set subtitles.sync_delay_secs N` while already playing keeps
-the active session's delay and ~60-second pause buffer unchanged and applies `N`
-on the next reconnect or station change (shrinking it during initial prebuffering
-applies immediately). Pausing buffers up to ~60 seconds of live audio and resumes
+playback. Changing `:set subtitles.sync_delay_secs N` while a delayed session is active
+keeps the active session's delay, VAD budget, and ~60-second pause buffer
+unchanged and applies `N` on the next reconnect or station change. Pausing buffers up to ~60 seconds of live audio and resumes
 from the pause point if unpaused in time; if the buffer overflows, radio-cli
 notifies you and jumps to the active delay behind live on resume, rebuilding the
 timeline and discarding stale captions. ICY `StreamTitle` updates are read from

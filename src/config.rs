@@ -149,11 +149,15 @@ impl SubtitleSettings {
     }
 
     /// Cap VAD segment length to leave headroom for trailing silence and
-    /// inference within `sync_delay_secs`, while still respecting shorter
-    /// explicit `max_segment_secs` values.
-    pub fn effective_sync_max_segment_secs(&self) -> u8 {
-        let budget = self.sync_delay_secs.saturating_sub(2).clamp(2, 5);
+    /// inference within `delay_secs`, while still respecting shorter explicit
+    /// `max_segment_secs` values.
+    pub fn effective_sync_max_segment_secs_for(&self, delay_secs: u8) -> u8 {
+        let budget = delay_secs.saturating_sub(2).clamp(2, 5);
         self.max_segment_secs.min(budget)
+    }
+
+    pub fn effective_sync_max_segment_secs(&self) -> u8 {
+        self.effective_sync_max_segment_secs_for(self.sync_delay_secs)
     }
 }
 

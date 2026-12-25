@@ -628,7 +628,6 @@ impl Controller {
                 if let Some(factory) = factory {
                     let command = factory(epoch);
                     return run_synced_with_worker(
-                        &config,
                         &feed_clone,
                         epoch,
                         &cancel,
@@ -762,37 +761,31 @@ impl Controller {
         }
         if let Some(result) = finished {
             self.task = None;
-            match result {
-                Ok(false) => {
-                    // Clean completion (e.g. exhausted ring EOF or explicit cancel):
-                    // do not mark failed or spin-restart the model on the same ring.
-                    self.synced_exhausted = true;
-                }
-                Ok(true) => {
-                    if self.attempts < 3 {
-                        let seconds = [1, 3, 7][self.attempts];
-                        self.attempts += 1;
-                        self.due = Some(Instant::now() + Duration::from_secs(seconds));
-                        self.message(crate::t!("subtitle_retrying", "attempt" => self.attempts));
-                    } else {
-                        self.snapshot.failed = true;
-                        self.snapshot.revision += 1;
-                        self.message(
-                            crate::t!("subtitle_failed", "detail" => crate::t!("subtitle_connection")),
-                        );
-                    }
-                }
+            let retry = match result {
+                Ok(retry) => retry,
                 Err(error) => {
-                    self.snapshot.failed = true;
-                    self.snapshot.revision += 1;
                     self.message(crate::t!("subtitle_failed", "detail" => crate::redact::urls(&format!("{error:#}"))));
+                    false
+                }
+            };
+            if retry && self.attempts < 3 {
+                let seconds = [1, 3, 7][self.attempts];
+                self.attempts += 1;
+                self.due = Some(Instant::now() + Duration::from_secs(seconds));
+                self.message(crate::t!("subtitle_retrying", "attempt" => self.attempts));
+            } else {
+                self.snapshot.failed = true;
+                self.snapshot.revision += 1;
+                if retry {
+                    self.message(
+                        crate::t!("subtitle_failed", "detail" => crate::t!("subtitle_connection")),
+                    );
                 }
             }
         }
         if self.task.is_none()
             && self.retiring.is_empty()
             && !self.snapshot.failed
-            && !self.synced_exhausted
             && self.due.is_none_or(|d| Instant::now() >= d)
         {
             self.due = None;
@@ -927,9 +920,8 @@ fn run_synced(
 ) -> Result<bool> {
     let inference = models::acquire_inference(config)?;
     let lock = prepare_runtime(config, cancel, Some(verification))?;
-    let command = worker_command_synced(config, epoch);
+    let command = worker_command_synced(config, epoch, feed.delay_secs);
     run_synced_with_worker(
-        config,
         feed,
         epoch,
         cancel,
@@ -940,9 +932,9 @@ fn run_synced(
     )
 }
 
-fn worker_command_synced(config: &Config, epoch: u64) -> Command {
+fn worker_command_synced(config: &Config, epoch: u64, active_delay_secs: u8) -> Command {
     let settings = &config.settings.subtitles;
-    let max_lag_ms = (u64::from(settings.sync_delay_secs) + 15).max(30) * 1000;
+    let max_lag_ms = (u64::from(active_delay_secs) + 15).max(30) * 1000;
     let args = serde_json::json!({
         "epoch": epoch,
         "offline": false,
@@ -954,7 +946,7 @@ fn worker_command_synced(config: &Config, epoch: u64) -> Command {
         "vad": models::model_dir(config, "silero-vad").join("silero_vad.onnx"),
         "language": settings.language,
         "threads": settings.effective_threads(),
-        "max_segment_secs": settings.effective_sync_max_segment_secs(),
+        "max_segment_secs": settings.effective_sync_max_segment_secs_for(active_delay_secs),
     });
     let mut command = Command::new(models::python(config));
     command
@@ -973,7 +965,6 @@ fn worker_command_synced(config: &Config, epoch: u64) -> Command {
 
 #[allow(clippy::too_many_arguments)]
 fn run_synced_with_worker(
-    config: &Config,
     feed: &crate::engine::timeshift::SyncedAudioFeed,
     epoch: u64,
     cancel: &Arc<AtomicBool>,
@@ -988,7 +979,7 @@ fn run_synced_with_worker(
     };
 
     let delay_secs = feed.delay_secs;
-    let max_lag_ms = (u64::from(config.settings.subtitles.sync_delay_secs) + 15).max(30) * 1000;
+    let max_lag_ms = (u64::from(delay_secs) + 15).max(30) * 1000;
     let worker = crate::process::spawn_owned(command)?;
     let mut children = OwnedChildren {
         worker,
@@ -2509,5 +2500,23 @@ mod tests {
         assert!(controller.snapshot.message.contains(expected_err));
         controller.update_synced(&config, &feed, None, true, false, true, &stop);
         assert!(controller.snapshot.message.contains(expected_err));
+    }
+
+    #[test]
+    fn worker_command_synced_uses_active_delay_not_pending_config_delay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.sync_delay_secs = 20;
+        config.settings.subtitles.max_segment_secs = 8;
+
+        let command = worker_command_synced(&config, 7, 4);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let payload: serde_json::Value = serde_json::from_str(args.last().unwrap()).unwrap();
+        assert_eq!(payload["framed"], true);
+        assert_eq!(payload["max_segment_secs"], 2);
+        assert_eq!(payload["max_lag_ms"], 30_000);
     }
 }

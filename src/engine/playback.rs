@@ -506,29 +506,11 @@ impl PlaybackController {
         Ok(())
     }
 
-    /// Returns `Some(active_delay_secs)` when the new delay cannot safely take
-    /// effect immediately on the active ring (already playing or would shrink
-    /// the pause buffer) and will instead apply on next reconnect or station
-    /// change. Returns `None` when applied immediately.
-    pub(super) fn update_sync_delay(&mut self, delay_secs: u8) -> Option<u8> {
-        let ts = self.timeshift.as_mut()?;
-        let can_apply_now = matches!(
-            ts.phase,
-            TimeshiftPhase::StartingIngest(_)
-                | TimeshiftPhase::Connecting
-                | TimeshiftPhase::Prebuffering
-        ) && delay_secs <= ts.delay_secs;
-        if can_apply_now {
-            ts.delay_secs = delay_secs;
-            #[cfg(test)]
-            if self.timeshift_tuning_override.is_some() {
-                return None;
-            }
-            ts.tuning.delay_frames = timeshift::secs_to_frames(u64::from(delay_secs));
-            None
-        } else {
-            Some(ts.delay_secs)
-        }
+    /// Any active delayed session keeps its current delay and ~60-second pause
+    /// buffer; a new `sync_delay_secs` takes effect on the next reconnect, mode
+    /// re-entry, or station change.
+    pub(super) fn active_sync_delay(&self) -> Option<u8> {
+        self.timeshift.as_ref().map(|ts| ts.delay_secs)
     }
 
     fn effective_timeshift_tuning(&self, session: &Session) -> timeshift::TimeshiftTuning {
