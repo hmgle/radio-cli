@@ -338,6 +338,8 @@ SHA-256 校验后才发布。`models verify ID` 校验，`models install ID` 安
 ```toml
 [subtitles]
 enabled = false
+sync = "off"
+sync_delay_secs = 8
 model = "sensevoice-small-int8"
 language = "auto"
 threads = 0
@@ -349,20 +351,36 @@ uv = "uv"
 | 配置项 | 默认值 | 行为 |
 | --- | --- | --- |
 | `enabled` | `false` | TUI 播放时启动直播识别或加载播客字幕。 |
+| `sync` | `"off"` | `"off"` 保持直连直播与独立采集连接；`"delayed"` 启用单路缓冲的直播字幕延迟同步。 |
+| `sync_delay_secs` | `8` | `sync = "delayed"` 时的额外播放缓冲秒数，范围 4–20 秒。 |
 | `model` | `"sensevoice-small-int8"` | 此模型、`"sensevoice-small-yue-int8"` 或 `"qwen3-asr-0.6b-int8"`，必须先安装。 |
 | `language` | `"auto"` | SenseVoice：`auto`、`zh`、`yue`、`en`、`ja`、`ko`；仅 `sensevoice-small-int8` 遵循此取值。Qwen3 仅接受 `auto`。 |
 | `threads` | `0` | 自动使用半数逻辑核心，限制在 1–4；显式值为 1–32。 |
-| `max_segment_secs` | `8` | VAD 语音目标段长，范围 2–20 秒，可能包含短暂的尾部停顿。 |
+| `max_segment_secs` | `8` | VAD 语音目标段长，范围 2–20 秒，可能包含短暂的尾部停顿；延迟同步模式下上限收紧为 5 秒，同时尊重更短的显式值。 |
 | `uv` | `"uv"` | 仅 `setup` 使用的可执行文件名或路径。 |
 | `model_mirror` | 未设置 | 可选模型下载基础 URL，失败回退官方源，仍执行固定 SHA-256 校验。 |
 
-`:set subtitles.model ID` 切换会话模型并重启识别；`:subtitles toggle` 切换开关。
+`:set subtitles.model ID` 切换会话模型并重启识别；`:subtitles toggle` 切换开关；
+`:subtitles sync [delayed|off|toggle]`、`:set subtitles.sync off|delayed` 和
+`:set subtitles.sync_delay_secs 4-20` 用于调整当前会话的延迟同步模式与缓冲秒数。
 这些命令不会改写配置文件。
 
-直播字幕通过独立 FFmpeg 连接读取当前播放 URL。音频不会等待识别，字幕时间范围
-表示采集位置，不是 mpv 播放位置。HLS、网络缓冲和暂停可能使两路处于不同直播位置。
+默认 `sync = "off"` 时，直播字幕通过独立 FFmpeg 连接读取当前播放 URL。音频不会等待识别，
+字幕时间范围表示采集位置，不是 mpv 播放位置。HLS、网络缓冲和暂停可能使两路处于不同直播位置。
 暂停会停止采集，恢复时重新接入直播，即使 mpv 正在回放缓冲的声音。
 静音不停止识别；历史中会标记重新连接的边界。
+
+开启 `sync = "delayed"` 后，播放引擎持有单路 FFmpeg 解码 48 kHz 立体声 PCM 并写入有界环形缓冲：
+mpv 在预缓冲满 `sync_delay_secs` 秒后开始播放（与 `playback_timeout_secs` 分开计时），
+ASR 则独立读取并降采样为 16 kHz 单声道，因此模型加载、推理锁、反压或崩溃都不会阻塞或中断音频。
+字幕随 mpv 的 `time-pos` 同步高亮（受 mpv 与 TUI 约百毫秒更新节奏限制，不承诺毫秒级无漂移；
+超时或迟到的字幕不会卡音频，也不会抢占当前高亮）。首次从直连进入同步会提示并重缓冲；
+关闭识别（`:subtitles off`）或切换模型会保留当前延迟播放管线而不跳回直播，显式退出
+（`:subtitles sync off` 或 `:set subtitles.sync off`）则会重连回直连直播。
+暂停提供约 60 秒有界时移缓冲，未溢出时从暂停点无缝续听，溢出时明确提示并在恢复后回到距直播
+`sync_delay_secs` 秒处重建时间轴且丢弃陈旧字幕。支持 ICY `StreamTitle` 的流会复用同一条
+FFmpeg 连接提取曲名、沿用既有清洗与 AsiaFM 处理并按播放进度延迟对齐；不支持可靠 ICY 更新的流
+（如 HLS）会清晰降级为电台名，不会提前显示或残留旧曲名。
 
 队列有固定上限，过载时跳过旧音频和字幕，不会无限积压；落后采集超过 30 秒的
 识别结果会丢弃。网络故障最多重试三次，分别等待 1、3、7 秒。
