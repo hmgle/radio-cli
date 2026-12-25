@@ -707,6 +707,28 @@ impl Engine {
         Ok(())
     }
 
+    pub fn set_subtitle_sync(
+        &mut self,
+        mode: Option<crate::config::SubtitleSyncMode>,
+    ) -> Result<()> {
+        let next = mode.unwrap_or(match self.session.config.settings.subtitles.sync {
+            crate::config::SubtitleSyncMode::Off => crate::config::SubtitleSyncMode::Delayed,
+            crate::config::SubtitleSyncMode::Delayed => crate::config::SubtitleSyncMode::Off,
+        });
+        self.session.config.settings.subtitles.sync = next;
+        Ok(())
+    }
+
+    pub fn set_subtitle_sync_delay(&mut self, delay_secs: u8) -> Result<()> {
+        let mut settings = self.session.config.settings.subtitles.clone();
+        settings.sync_delay_secs = delay_secs;
+        settings.validate()?;
+        self.session.config.settings.subtitles = settings;
+        self.session.status.message =
+            crate::t!("subtitle_sync_delay_updated", "delay" => delay_secs);
+        Ok(())
+    }
+
     fn artwork_tick(&mut self) {
         let request = (self.session.background_media
             && !self.session.subtitles.snapshot.enabled

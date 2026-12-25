@@ -727,6 +727,8 @@ pub(super) fn execute(
             _ => unreachable!(),
         },
         Command::SubtitleModel(id) => engine.set_subtitle_model(id)?,
+        Command::SubtitleSync(mode) => engine.set_subtitle_sync(mode)?,
+        Command::SubtitleSyncDelay(delay) => engine.set_subtitle_sync_delay(delay)?,
         Command::LocateEpisode { id, request, limit } => {
             if let Some(sender) = view.lock().unwrap().queries.clone() {
                 sender.locate_episode(id, request, limit);

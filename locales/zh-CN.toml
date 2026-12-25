@@ -354,11 +354,13 @@ help_commands = """
 :set language en|zh-CN\t切换界面语言
 :set mouse true|false\t鼠标捕获；false 可用终端选择文本
 命令历史持久保存最近 100 条（数据目录 command-history.json）
-:subtitles [on|off|toggle|history|clear|retry|panel|follow]\t控制直播字幕与会话历史
+:subtitles [on|off|toggle|sync [delayed|off|toggle]|history|clear|retry|panel|follow]\t控制直播字幕与会话历史
 :subtitles transcribe|fetch|cancel\t为当前播放单集准备字幕或取消任务
 :subtitles import 文件\t为当前播放单集导入字幕
 :podcast / :subtitles\t打开播客操作菜单
 :set subtitles.model ID\t切换会话字幕模型
+:set subtitles.sync off|delayed\t切换会话直播字幕同步模式
+:set subtitles.sync_delay_secs 4-20\t修改会话字幕延迟同步缓冲秒数
 :doctor\t检查音频依赖与目录权限
 :focus sources|list|details|player|activity|map\t
 :quit / :q\t收尾并退出
@@ -436,7 +438,7 @@ command_nothing_playing = "尚未播放"
 command_nothing_playing_uuid = "尚未播放；请指定电台 UUID"
 command_unknown_help = "未知命令: {word}"
 command_unknown = "未知 TUI 命令；:help 查看帮助"
-command_usage_set = "用法: set language en|zh-CN / set mouse true|false / set subtitles.model ID"
+command_usage_set = "用法: set language en|zh-CN / set mouse true|false / set subtitles.model ID / set subtitles.sync off|delayed / set subtitles.sync_delay_secs 4-20"
 command_usage_volume = "用法: volume <0–100>"
 command_usage_focus = "用法: focus sources|list|details|player|activity|map"
 command_process_options = "TUI 命令不接受进程级配置参数"
@@ -445,7 +447,7 @@ language_set = "界面语言已切换为 {language}"
 mouse_capture_on = "已开启鼠标捕获"
 mouse_capture_off = "已关闭鼠标捕获；可用终端选择文本"
 
-subtitle_settings = "字幕配置无效：请选择支持的模型与语言，threads 为 0–32，max_segment_secs 为 2–20；Qwen3 仅支持 auto 语言；model_mirror 必须是无查询参数和片段的 HTTP(S) 基础 URL"
+subtitle_settings = "字幕配置无效：请选择支持的模型与语言，threads 为 0–32，max_segment_secs 为 2–20，sync 为 off|delayed，sync_delay_secs 为 4–20；Qwen3 仅支持 auto 语言；model_mirror 必须是无查询参数和片段的 HTTP(S) 基础 URL"
 subtitle_model = "未知字幕模型：{id}"
 subtitle_integrity = "字幕模型缺失或损坏：{path}；请运行 radio subtitles models install {id}"
 subtitle_runtime = "字幕运行时不可用；请运行 radio subtitles setup，再运行 radio subtitles doctor"
@@ -466,9 +468,10 @@ subtitle_local = "直播字幕暂不支持本地录音"
 subtitle_history = "字幕历史 · 采集时间"
 subtitle_empty = "尚未识别到语音"
 subtitle_interrupted = "采集已中断"
-subtitle_usage = "用法：:subtitles [on|off|toggle|history|clear|retry|panel|follow|fetch|transcribe|cancel] 或 :subtitles import 文件"
+subtitle_usage = "用法：:subtitles [on|off|toggle|sync [delayed|off|toggle]|history|clear|retry|panel|follow|fetch|transcribe|cancel] 或 :subtitles import 文件"
 subtitle_decoding = "正在识别语音 · 字幕有延迟"
 subtitle_connection = "字幕连接已结束；可用 :subtitles retry 重试"
+subtitle_sync_delay_updated = "字幕同步延迟已设为 {delay} 秒"
 
 focus_map = "地图"
 source_explore = "地图探索"
