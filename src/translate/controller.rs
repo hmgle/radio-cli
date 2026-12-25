@@ -59,6 +59,10 @@ impl SharedTranslations {
         self.inner.read().unwrap().get(key).cloned()
     }
 
+    pub(crate) fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, (u64, String)>> {
+        self.inner.read().unwrap()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.inner.read().unwrap().is_empty()
     }
@@ -68,8 +72,8 @@ impl SharedTranslations {
         self.insert_batch(rev, &[(key, text)]);
     }
 
-    fn clear(&self) {
-        self.inner.write().unwrap().clear();
+    fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     fn insert_batch(&self, rev: u64, items: &[(String, String)]) -> usize {
@@ -112,6 +116,7 @@ impl PartialEq for TranslationSnapshot {
             && self.translated_count == other.translated_count
             && self.total_count == other.total_count
             && self.revision == other.revision
+            && self.entries.ptr_eq(&other.entries)
     }
 }
 
@@ -128,12 +133,14 @@ struct PreparedCue {
 
 struct ActiveJob {
     job_gen: u64,
+    cancel: Arc<AtomicBool>,
+    entries: SharedTranslations,
     episode_id: String,
     media_fp: String,
     source_version: String,
-    db_epoch: i64,
+    db_epoch: Option<i64>,
     pack: PackId,
-    paths: ModelPaths,
+    paths: Option<ModelPaths>,
     cues: Vec<PreparedCue>,
     known_keys: HashSet<String>,
     translated_keys: HashSet<String>,
@@ -144,6 +151,7 @@ struct ActiveJob {
     backfill_cursor: usize,
     last_anchor: Option<usize>,
     asr_active: bool,
+    terminal: bool,
     config: Config,
 }
 
@@ -154,7 +162,7 @@ impl ActiveJob {
         }
         // Fast path: check if only tail cues were appended (common progressive ASR case).
         let mut added_any = false;
-        let existing_guard = existing.inner.read().unwrap();
+        let existing_guard = existing.read();
         let all_append =
             self.cues.len() <= history.len()
                 && self.cues.iter().zip(history.iter()).all(|(a, b)| {
@@ -326,195 +334,734 @@ impl ActiveJob {
     }
 }
 
-struct SharedState {
-    job: Option<ActiveJob>,
-    shutdown: bool,
+struct PendingStart {
+    job_gen: u64,
+    cancel: Arc<AtomicBool>,
+    entries: SharedTranslations,
+    config: Config,
+    episode_id: String,
+    media_fp: String,
+    source_version: String,
+    direction: SubtitleTranslationDirection,
+    transcript_lang: Option<String>,
+    history: Arc<VecDeque<Segment>>,
+    asr_active: bool,
+}
+
+#[derive(Clone)]
+struct WorkerOutput {
+    job_gen: u64,
     status: TranslationStatus,
+    pack: Option<PackId>,
     translated_count: usize,
     total_count: usize,
     revision: u64,
-    pack: Option<PackId>,
-    entries: SharedTranslations,
 }
+
+impl WorkerOutput {
+    fn new(job_gen: u64, status: TranslationStatus, revision: u64) -> Self {
+        Self {
+            job_gen,
+            status,
+            pack: None,
+            translated_count: 0,
+            total_count: 0,
+            revision,
+        }
+    }
+}
+
+struct SharedState {
+    current_gen: u64,
+    pending_start: Option<PendingStart>,
+    pending_history: Option<(u64, Arc<VecDeque<Segment>>, bool)>,
+    asr_active: bool,
+    shutdown: bool,
+    output: WorkerOutput,
+}
+
+#[cfg(test)]
+type WorkerClientFactory = Box<dyn Fn() -> WorkerClient + Send + Sync>;
 
 struct WorkerRuntime {
     state: Arc<Mutex<SharedState>>,
     cond: Arc<Condvar>,
     position_ms: Arc<AtomicU64>,
-    cancel_current: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl WorkerRuntime {
-    fn start(entries: SharedTranslations) -> Self {
+    fn start(#[cfg(test)] client_factory: Option<Arc<WorkerClientFactory>>) -> Self {
         let state = Arc::new(Mutex::new(SharedState {
-            job: None,
+            current_gen: 0,
+            pending_start: None,
+            pending_history: None,
+            asr_active: false,
             shutdown: false,
-            status: TranslationStatus::Idle,
-            translated_count: 0,
-            total_count: 0,
-            revision: 0,
-            pack: None,
-            entries,
+            output: WorkerOutput::new(0, TranslationStatus::Idle, 0),
         }));
         let cond = Arc::new(Condvar::new());
         let position_ms = Arc::new(AtomicU64::new(0));
-        let cancel_current = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
 
         let st = state.clone();
         let cv = cond.clone();
         let pos = position_ms.clone();
-        let cancel = cancel_current.clone();
+        let done_signal = done.clone();
 
         let handle = thread::Builder::new()
             .name("radio-translate-coord".into())
-            .spawn(move || run_worker_loop(st, cv, pos, cancel))
+            .spawn(move || {
+                #[cfg(test)]
+                let client = client_factory
+                    .as_ref()
+                    .map_or_else(WorkerClient::new, |f| f());
+                #[cfg(not(test))]
+                let client = WorkerClient::new();
+                run_worker_loop(st, cv, pos, client);
+                let (lock, cvar) = &*done_signal;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            })
             .ok();
 
         Self {
             state,
             cond,
             position_ms,
-            cancel_current,
+            done,
             handle,
+        }
+    }
+
+    fn shutdown_bounded(&mut self, active_cancel: &AtomicBool) {
+        active_cancel.store(true, Ordering::Relaxed);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.shutdown = true;
+            st.pending_start = None;
+            st.pending_history = None;
+        }
+        self.cond.notify_all();
+        if let Some(handle) = self.handle.take() {
+            let (lock, cvar) = &*self.done;
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, Duration::from_millis(800), |finished| !*finished)
+                .unwrap();
+            if *guard {
+                drop(guard);
+                let _ = handle.join();
+            }
+            // If the worker is blocked in an uninterruptible OS/SQLite call past
+            // the bounded budget, detach so TUI/Engine shutdown never hangs.
         }
     }
 }
 
 impl Drop for WorkerRuntime {
     fn drop(&mut self) {
-        self.cancel_current.store(true, Ordering::Relaxed);
-        {
-            let mut st = self.state.lock().unwrap();
-            st.shutdown = true;
-            st.job = None;
+        let dummy = AtomicBool::new(true);
+        self.shutdown_bounded(&dummy);
+    }
+}
+
+fn is_current_gen(state: &Mutex<SharedState>, job_gen: u64, cancel: &AtomicBool) -> bool {
+    if cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    let st = state.lock().unwrap();
+    !st.shutdown && st.current_gen == job_gen
+}
+
+fn publish_if_current(
+    state: &Mutex<SharedState>,
+    job_gen: u64,
+    cancel: &AtomicBool,
+    update: impl FnOnce(&mut WorkerOutput),
+) -> bool {
+    if cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut st = state.lock().unwrap();
+    if st.shutdown || st.current_gen != job_gen {
+        return false;
+    }
+    st.output.job_gen = job_gen;
+    update(&mut st.output);
+    st.output.revision = st.output.revision.wrapping_add(1);
+    true
+}
+
+fn is_sqlite_busy(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(ffi, _))
+                if matches!(
+                    ffi.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    })
+}
+
+fn wait_or_preempt(
+    state: &Mutex<SharedState>,
+    cond: &Condvar,
+    job_gen: u64,
+    cancel: &AtomicBool,
+    dur: Duration,
+) -> bool {
+    let st = state.lock().unwrap();
+    if st.shutdown || st.current_gen != job_gen || cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    let (st, _) = cond.wait_timeout(st, dur).unwrap();
+    !st.shutdown && st.current_gen == job_gen && !cancel.load(Ordering::Relaxed)
+}
+
+enum PrepareOutcome {
+    Ready(Box<ActiveJob>),
+    Unsupported(Box<PendingStart>),
+    Terminal,
+    Preempted,
+}
+
+fn prepare_job_off_thread(
+    state: &Mutex<SharedState>,
+    cond: &Condvar,
+    start: PendingStart,
+) -> PrepareOutcome {
+    let job_gen = start.job_gen;
+    let cancel = start.cancel.clone();
+    if !is_current_gen(state, job_gen, &cancel) {
+        return PrepareOutcome::Preempted;
+    }
+
+    let cue_texts: Vec<&str> = start.history.iter().map(|s| s.text.as_str()).collect();
+    let pack = detect_direction(
+        &cue_texts,
+        start.direction,
+        start.transcript_lang.as_deref(),
+        &start.config.settings.subtitles.language,
+    );
+    let Some(pack) = pack else {
+        publish_if_current(state, job_gen, &cancel, |out| {
+            out.pack = None;
+            out.status = TranslationStatus::Unsupported;
+            out.translated_count = 0;
+            out.total_count = 0;
+        });
+        return PrepareOutcome::Unsupported(Box::new(start));
+    };
+
+    let mut cues = Vec::with_capacity(start.history.len());
+    let mut known_keys = HashSet::with_capacity(start.history.len());
+    let mut query_keys = Vec::with_capacity(start.history.len());
+    let mut translatable_total = 0usize;
+    for seg in start.history.iter() {
+        let key = cue_key(seg.start_ms, seg.end_ms, &seg.text);
+        if !known_keys.insert(key.clone()) {
+            continue;
         }
-        self.cond.notify_all();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        let skip = should_skip_translation(&seg.text);
+        if !skip {
+            translatable_total += 1;
+            query_keys.push(key.clone());
+        }
+        cues.push(PreparedCue {
+            start_ms: seg.start_ms,
+            end_ms: seg.end_ms,
+            text: seg.text.clone(),
+            key,
+            skip,
+        });
+    }
+
+    // Pure-read SQLite cache off the Engine thread for live history keys only.
+    let key_refs: Vec<&str> = query_keys.iter().map(String::as_str).collect();
+    let cached = match cache::load_entries_for_keys(
+        &start.config,
+        "episode",
+        &start.episode_id,
+        &start.media_fp,
+        Some(&start.source_version),
+        pack,
+        &key_refs,
+    ) {
+        Ok(map) => map,
+        Err(err) => {
+            if !is_current_gen(state, job_gen, &cancel) {
+                return PrepareOutcome::Preempted;
+            }
+            if is_sqlite_busy(&err) {
+                publish_if_current(state, job_gen, &cancel, |out| {
+                    out.pack = Some(pack);
+                    out.status = TranslationStatus::Busy;
+                });
+                if !wait_or_preempt(state, cond, job_gen, &cancel, Duration::from_millis(300)) {
+                    return PrepareOutcome::Preempted;
+                }
+                HashMap::new()
+            } else {
+                publish_if_current(state, job_gen, &cancel, |out| {
+                    out.pack = Some(pack);
+                    out.status =
+                        TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}")));
+                });
+                return PrepareOutcome::Terminal;
+            }
+        }
+    };
+
+    if !is_current_gen(state, job_gen, &cancel) {
+        return PrepareOutcome::Preempted;
+    }
+
+    let mut translated_keys = HashSet::with_capacity(cached.len());
+    let cached_pairs: Vec<(String, String)> = cached
+        .into_iter()
+        .filter(|(k, _)| known_keys.contains(k))
+        .inspect(|(k, _)| {
+            translated_keys.insert(k.clone());
+        })
+        .collect();
+    if !cached_pairs.is_empty() {
+        start.entries.insert_batch(1, &cached_pairs);
+    }
+
+    let done_count = translated_keys.len();
+    let all_cached = done_count >= translatable_total;
+    if all_cached && !start.asr_active {
+        publish_if_current(state, job_gen, &cancel, |out| {
+            out.pack = Some(pack);
+            out.translated_count = done_count;
+            out.total_count = translatable_total;
+            out.status = TranslationStatus::Done;
+        });
+        return PrepareOutcome::Ready(Box::new(ActiveJob {
+            job_gen,
+            cancel,
+            entries: start.entries,
+            episode_id: start.episode_id,
+            media_fp: start.media_fp,
+            source_version: start.source_version,
+            db_epoch: None,
+            pack,
+            paths: None,
+            cues,
+            known_keys,
+            translated_keys,
+            attempts: HashMap::new(),
+            failed_keys: HashSet::new(),
+            translatable_total,
+            forward_cursor: 0,
+            backfill_cursor: 0,
+            last_anchor: None,
+            asr_active: start.asr_active,
+            terminal: true,
+            config: start.config,
+        }));
+    }
+
+    publish_if_current(state, job_gen, &cancel, |out| {
+        out.pack = Some(pack);
+        out.translated_count = done_count;
+        out.total_count = translatable_total;
+        out.status = TranslationStatus::Loading;
+    });
+
+    PrepareOutcome::Ready(Box::new(ActiveJob {
+        job_gen,
+        cancel,
+        entries: start.entries,
+        episode_id: start.episode_id,
+        media_fp: start.media_fp,
+        source_version: start.source_version,
+        db_epoch: None,
+        pack,
+        paths: None,
+        cues,
+        known_keys,
+        translated_keys,
+        attempts: HashMap::new(),
+        failed_keys: HashSet::new(),
+        translatable_total,
+        forward_cursor: 0,
+        backfill_cursor: 0,
+        last_anchor: None,
+        asr_active: start.asr_active,
+        terminal: false,
+        config: start.config,
+    }))
+}
+
+enum PrepareWait {
+    Retry,
+    Terminal,
+    Preempted,
+}
+
+fn ensure_job_ready_for_inference(
+    state: &Mutex<SharedState>,
+    cond: &Condvar,
+    job: &mut ActiveJob,
+) -> std::result::Result<(ModelPaths, i64), PrepareWait> {
+    if !is_current_gen(state, job.job_gen, &job.cancel) {
+        return Err(PrepareWait::Preempted);
+    }
+    if job.paths.is_none() {
+        match models::resolve_model_paths(&job.config, job.pack) {
+            Ok((paths, _lock)) => {
+                job.paths = Some(paths);
+            }
+            Err(err) => {
+                if !is_current_gen(state, job.job_gen, &job.cancel) {
+                    return Err(PrepareWait::Preempted);
+                }
+                match err.downcast_ref::<DomainError>().map(|e| e.code) {
+                    Some(ErrorCode::TranslateBusy) => {
+                        publish_if_current(state, job.job_gen, &job.cancel, |out| {
+                            out.pack = Some(job.pack);
+                            out.status = TranslationStatus::Busy;
+                        });
+                        if !wait_or_preempt(
+                            state,
+                            cond,
+                            job.job_gen,
+                            &job.cancel,
+                            Duration::from_millis(300),
+                        ) {
+                            return Err(PrepareWait::Preempted);
+                        }
+                        return Err(PrepareWait::Retry);
+                    }
+                    Some(ErrorCode::TranslateModel | ErrorCode::TranslateIntegrity) => {
+                        publish_if_current(state, job.job_gen, &job.cancel, |out| {
+                            out.pack = Some(job.pack);
+                            out.status = TranslationStatus::ModelMissing(job.pack);
+                        });
+                        job.terminal = true;
+                        return Err(PrepareWait::Terminal);
+                    }
+                    _ => {
+                        publish_if_current(state, job.job_gen, &job.cancel, |out| {
+                            out.pack = Some(job.pack);
+                            out.status =
+                                TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}")));
+                        });
+                        job.terminal = true;
+                        return Err(PrepareWait::Terminal);
+                    }
+                }
+            }
         }
     }
+
+    if job.db_epoch.is_none() {
+        match cache::prepare_item(
+            &job.config,
+            "episode",
+            &job.episode_id,
+            &job.media_fp,
+            &job.source_version,
+        ) {
+            Ok(ep) => job.db_epoch = Some(ep),
+            Err(err) => {
+                if !is_current_gen(state, job.job_gen, &job.cancel) {
+                    return Err(PrepareWait::Preempted);
+                }
+                if is_sqlite_busy(&err) {
+                    publish_if_current(state, job.job_gen, &job.cancel, |out| {
+                        out.pack = Some(job.pack);
+                        out.status = TranslationStatus::Busy;
+                    });
+                    if !wait_or_preempt(
+                        state,
+                        cond,
+                        job.job_gen,
+                        &job.cancel,
+                        Duration::from_millis(300),
+                    ) {
+                        return Err(PrepareWait::Preempted);
+                    }
+                    return Err(PrepareWait::Retry);
+                }
+                publish_if_current(state, job.job_gen, &job.cancel, |out| {
+                    out.pack = Some(job.pack);
+                    out.status =
+                        TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}")));
+                });
+                job.terminal = true;
+                return Err(PrepareWait::Terminal);
+            }
+        }
+    }
+
+    Ok((job.paths.clone().unwrap(), job.db_epoch.unwrap()))
 }
 
 fn run_worker_loop(
     state: Arc<Mutex<SharedState>>,
     cond: Arc<Condvar>,
     position_ms: Arc<AtomicU64>,
-    cancel_current: Arc<AtomicBool>,
+    mut client: WorkerClient,
 ) {
-    let mut client = WorkerClient::new();
+    let mut active_job: Option<ActiveJob> = None;
+    let mut unsupported_start: Option<PendingStart> = None;
     let mut consecutive_empty = 0usize;
-    let mut last_job_gen = 0u64;
+    let mut entry_rev = 1u64;
 
     loop {
-        let work = {
+        enum NextStep {
+            Start(Box<PendingStart>),
+            MergeHistory(Arc<VecDeque<Segment>>, bool),
+            StepJob,
+            Wait,
+            Exit,
+        }
+
+        let step = {
             let mut st = state.lock().unwrap();
-            loop {
-                if st.shutdown {
-                    client.close();
-                    return;
+            if st.shutdown {
+                NextStep::Exit
+            } else if let Some(pending) = st.pending_start.take() {
+                active_job = None;
+                unsupported_start = None;
+                consecutive_empty = 0;
+                NextStep::Start(Box::new(pending))
+            } else {
+                if active_job.as_ref().is_some_and(|j| {
+                    j.job_gen != st.current_gen || j.cancel.load(Ordering::Relaxed)
+                }) {
+                    active_job = None;
                 }
-                let pos_ms = position_ms.load(Ordering::Relaxed);
-                if let Some(job) = st.job.as_mut() {
-                    if job.job_gen != last_job_gen {
-                        last_job_gen = job.job_gen;
-                        consecutive_empty = 0;
-                    }
-                    let batch = job.next_batch(pos_ms, BATCH_SIZE);
-                    if !batch.is_empty() {
-                        let req = (
-                            job.job_gen,
-                            job.config.clone(),
-                            job.episode_id.clone(),
-                            job.media_fp.clone(),
-                            job.source_version.clone(),
-                            job.db_epoch,
-                            job.pack,
-                            job.paths.clone(),
-                            batch,
-                        );
-                        if !matches!(st.status, TranslationStatus::Translating) {
-                            st.status = TranslationStatus::Translating;
-                            st.revision += 1;
-                        }
-                        break Some(req);
-                    }
-                    if !job.asr_active {
-                        if !matches!(
-                            st.status,
-                            TranslationStatus::Done | TranslationStatus::Failed(_)
-                        ) {
-                            st.status = TranslationStatus::Done;
-                            st.revision += 1;
-                        }
-                        st.job = None;
-                    }
+                if unsupported_start.as_ref().is_some_and(|u| {
+                    u.job_gen != st.current_gen || u.cancel.load(Ordering::Relaxed)
+                }) {
+                    unsupported_start = None;
                 }
-                let (guard, timed_out) = cond.wait_timeout(st, Duration::from_secs(5)).unwrap();
-                st = guard;
-                if timed_out.timed_out() {
-                    client.reclaim_if_idle();
+
+                if let Some((h_gen, hist, asr_active)) = st.pending_history.take()
+                    && h_gen == st.current_gen
+                {
+                    if let Some(mut unsup) = unsupported_start.take() {
+                        unsup.history = hist;
+                        unsup.asr_active = asr_active;
+                        NextStep::Start(Box::new(unsup))
+                    } else if active_job.is_some() {
+                        NextStep::MergeHistory(hist, asr_active)
+                    } else {
+                        NextStep::Wait
+                    }
+                } else if let Some(job) = active_job.as_mut() {
+                    job.asr_active = st.asr_active;
+                    if job.terminal {
+                        NextStep::Wait
+                    } else {
+                        NextStep::StepJob
+                    }
+                } else {
+                    NextStep::Wait
                 }
             }
         };
 
-        let Some((
-            job_gen,
-            config,
-            episode_id,
-            media_fp,
-            source_version,
-            db_epoch,
-            pack,
-            paths,
-            batch,
-        )) = work
-        else {
+        match step {
+            NextStep::Exit => {
+                client.close();
+                return;
+            }
+            NextStep::Wait => {
+                let st = state.lock().unwrap();
+                if st.shutdown {
+                    drop(st);
+                    client.close();
+                    return;
+                }
+                if st.pending_start.is_some()
+                    || st
+                        .pending_history
+                        .as_ref()
+                        .is_some_and(|(g, _, _)| *g == st.current_gen)
+                {
+                    continue;
+                }
+                let (_guard, timed_out) = cond.wait_timeout(st, Duration::from_secs(5)).unwrap();
+                if timed_out.timed_out() {
+                    client.reclaim_if_idle();
+                }
+                continue;
+            }
+            NextStep::Start(pending) => {
+                match prepare_job_off_thread(&state, &cond, *pending) {
+                    PrepareOutcome::Ready(job) => {
+                        active_job = Some(*job);
+                        consecutive_empty = 0;
+                    }
+                    PrepareOutcome::Unsupported(unsup) => {
+                        unsupported_start = Some(*unsup);
+                    }
+                    PrepareOutcome::Terminal | PrepareOutcome::Preempted => {}
+                }
+                continue;
+            }
+            NextStep::MergeHistory(hist, asr_active) => {
+                if let Some(job) = active_job.as_mut() {
+                    job.asr_active = asr_active;
+                    let entries = job.entries.clone();
+                    if job.merge_cues(&hist, &entries) {
+                        let done = job.translated_keys.len();
+                        let total = job.translatable_total;
+                        let job_gen = job.job_gen;
+                        let cancel = job.cancel.clone();
+                        let mut resume_from_done = false;
+                        publish_if_current(&state, job_gen, &cancel, |out| {
+                            if matches!(out.status, TranslationStatus::Done) {
+                                resume_from_done = true;
+                            }
+                            out.translated_count = done;
+                            out.total_count = total;
+                        });
+                        if job.terminal && resume_from_done {
+                            job.terminal = false;
+                        }
+                    }
+                }
+            }
+            NextStep::StepJob => {}
+        }
+
+        let Some(job) = active_job.as_mut() else {
             continue;
         };
+        if !is_current_gen(&state, job.job_gen, &job.cancel) {
+            active_job = None;
+            continue;
+        }
 
-        // Acquire cross-process translation inference lock and shared model lock per batch
-        // so competing CLI commands or model removal stay coordinated cleanly.
-        let inf_lock = match models::acquire_inference(&config) {
+        let pos_ms = position_ms.load(Ordering::Relaxed);
+        let batch = job.next_batch(pos_ms, BATCH_SIZE);
+        if batch.is_empty() {
+            if !job.asr_active {
+                publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                    out.pack = Some(job.pack);
+                    out.translated_count = job.translated_keys.len();
+                    out.total_count = job.translatable_total;
+                    if !matches!(
+                        out.status,
+                        TranslationStatus::Done | TranslationStatus::Failed(_)
+                    ) {
+                        out.status = TranslationStatus::Done;
+                    }
+                });
+                job.terminal = true;
+            } else {
+                let _ = wait_or_preempt(
+                    &state,
+                    &cond,
+                    job.job_gen,
+                    &job.cancel,
+                    Duration::from_millis(250),
+                );
+            }
+            continue;
+        }
+
+        let (paths, db_epoch) = match ensure_job_ready_for_inference(&state, &cond, job) {
+            Ok(ready) => ready,
+            Err(PrepareWait::Retry) => continue,
+            Err(PrepareWait::Terminal) => continue,
+            Err(PrepareWait::Preempted) => {
+                active_job = None;
+                continue;
+            }
+        };
+
+        publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+            out.pack = Some(job.pack);
+            out.translated_count = job.translated_keys.len();
+            out.total_count = job.translatable_total;
+            out.status = TranslationStatus::Translating;
+        });
+
+        let inf_lock = match models::acquire_inference(&job.config) {
             Ok(lock) => lock,
             Err(err)
                 if err
                     .downcast_ref::<DomainError>()
                     .is_some_and(|e| e.code == ErrorCode::TranslateBusy) =>
             {
-                let mut st = state.lock().unwrap();
-                if st.job.as_ref().is_some_and(|j| j.job_gen == job_gen) {
-                    if st.status != TranslationStatus::Busy {
-                        st.status = TranslationStatus::Busy;
-                        st.revision += 1;
-                    }
-                    let _ = cond.wait_timeout(st, Duration::from_millis(500)).unwrap();
+                publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                    out.pack = Some(job.pack);
+                    out.status = TranslationStatus::Busy;
+                });
+                if !wait_or_preempt(
+                    &state,
+                    &cond,
+                    job.job_gen,
+                    &job.cancel,
+                    Duration::from_millis(400),
+                ) {
+                    active_job = None;
                 }
                 continue;
             }
             Err(err) => {
-                let mut st = state.lock().unwrap();
-                if st.job.as_ref().is_some_and(|j| j.job_gen == job_gen) {
-                    st.status = TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}")));
-                    st.revision += 1;
-                    st.job = None;
-                }
+                publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                    out.pack = Some(job.pack);
+                    out.status =
+                        TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}")));
+                });
+                job.terminal = true;
                 continue;
             }
         };
-        let _res_lock = match models::lock_resources(&config, false) {
+        let _res_lock = match models::lock_resources(&job.config, false) {
             Ok(lock) => lock,
-            Err(_) => {
+            Err(err)
+                if err
+                    .downcast_ref::<DomainError>()
+                    .is_some_and(|e| e.code == ErrorCode::TranslateBusy) =>
+            {
                 drop(inf_lock);
-                let st = state.lock().unwrap();
-                let _ = cond.wait_timeout(st, Duration::from_millis(500)).unwrap();
+                publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                    out.pack = Some(job.pack);
+                    out.status = TranslationStatus::Busy;
+                });
+                if !wait_or_preempt(
+                    &state,
+                    &cond,
+                    job.job_gen,
+                    &job.cancel,
+                    Duration::from_millis(400),
+                ) {
+                    active_job = None;
+                }
+                continue;
+            }
+            Err(err) => {
+                drop(inf_lock);
+                publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                    out.pack = Some(job.pack);
+                    out.status =
+                        TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}")));
+                });
+                job.terminal = true;
                 continue;
             }
         };
 
-        let result = client.translate_batch(pack, &paths, &batch, &cancel_current);
+        let result = client.translate_batch(job.pack, &paths, &batch, &job.cancel);
         drop(_res_lock);
         drop(inf_lock);
+
+        if !is_current_gen(&state, job.job_gen, &job.cancel) {
+            active_job = None;
+            continue;
+        }
 
         match result {
             Ok(items) => {
@@ -529,62 +1076,101 @@ fn run_worker_loop(
                     }
                 }
                 if !pairs.is_empty() {
-                    let _ = cache::upsert_entries(
-                        &config,
+                    match cache::upsert_entries(
+                        &job.config,
                         "episode",
-                        &episode_id,
-                        &media_fp,
-                        &source_version,
+                        &job.episode_id,
+                        &job.media_fp,
+                        &job.source_version,
                         db_epoch,
-                        pack,
+                        job.pack,
                         &pairs,
-                    );
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                                out.pack = Some(job.pack);
+                                out.status = TranslationStatus::Failed(
+                                    "transcript changed during translation".into(),
+                                );
+                            });
+                            job.terminal = true;
+                            continue;
+                        }
+                        Err(err) if is_sqlite_busy(&err) => {
+                            publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                                out.pack = Some(job.pack);
+                                out.status = TranslationStatus::Busy;
+                            });
+                            if !wait_or_preempt(
+                                &state,
+                                &cond,
+                                job.job_gen,
+                                &job.cancel,
+                                Duration::from_millis(400),
+                            ) {
+                                active_job = None;
+                            }
+                            continue;
+                        }
+                        Err(err) => {
+                            publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                                out.pack = Some(job.pack);
+                                out.status = TranslationStatus::Failed(crate::redact::urls(
+                                    &format!("{err:#}"),
+                                ));
+                            });
+                            job.terminal = true;
+                            continue;
+                        }
+                    }
                 }
 
-                let mut st = state.lock().unwrap();
-                let is_current = st.job.as_ref().is_some_and(|j| j.job_gen == job_gen);
-                if !is_current {
+                if !is_current_gen(&state, job.job_gen, &job.cancel) {
+                    active_job = None;
                     continue;
                 }
+
                 if pairs.is_empty() {
                     consecutive_empty += 1;
                 } else {
                     consecutive_empty = 0;
-                    let next_rev = st.revision + 1;
-                    st.entries.insert_batch(next_rev, &pairs);
-                    st.revision = next_rev;
+                    entry_rev = entry_rev.wrapping_add(1);
+                    job.entries.insert_batch(entry_rev, &pairs);
                 }
-                let mut failed_out = false;
-                let mut counts = None;
-                if let Some(job) = st.job.as_mut() {
-                    for req in &batch {
-                        if matched_keys.contains(&req.key) {
-                            job.translated_keys.insert(req.key.clone());
-                            job.attempts.remove(&req.key);
-                            job.failed_keys.remove(&req.key);
-                        } else {
-                            let tries = job.attempts.entry(req.key.clone()).or_insert(0);
-                            *tries += 1;
-                            if *tries >= MAX_CUE_ATTEMPTS {
-                                job.failed_keys.insert(req.key.clone());
-                            }
+
+                for req in &batch {
+                    if matched_keys.contains(&req.key) {
+                        job.translated_keys.insert(req.key.clone());
+                        job.attempts.remove(&req.key);
+                        job.failed_keys.remove(&req.key);
+                    } else {
+                        let tries = job.attempts.entry(req.key.clone()).or_insert(0);
+                        *tries += 1;
+                        if *tries >= MAX_CUE_ATTEMPTS {
+                            job.failed_keys.insert(req.key.clone());
                         }
                     }
-                    counts = Some((job.translated_keys.len(), job.translatable_total));
-                    if consecutive_empty >= MAX_CONSECUTIVE_EMPTY {
-                        failed_out = true;
-                    }
                 }
-                if let Some((done, total)) = counts {
-                    st.translated_count = done;
-                    st.total_count = total;
-                }
-                if failed_out {
-                    st.status = TranslationStatus::Failed(
-                        "translation worker returned empty batches".into(),
-                    );
-                    st.revision += 1;
-                    st.job = None;
+
+                let done = job.translated_keys.len();
+                let total = job.translatable_total;
+                if consecutive_empty >= MAX_CONSECUTIVE_EMPTY {
+                    publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                        out.pack = Some(job.pack);
+                        out.translated_count = done;
+                        out.total_count = total;
+                        out.status = TranslationStatus::Failed(
+                            "translation worker returned empty batches".into(),
+                        );
+                    });
+                    job.terminal = true;
+                } else {
+                    publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                        out.pack = Some(job.pack);
+                        out.translated_count = done;
+                        out.total_count = total;
+                    });
                 }
             }
             Err(err) => {
@@ -592,14 +1178,15 @@ fn run_worker_loop(
                     .downcast_ref::<DomainError>()
                     .is_some_and(|e| e.code == ErrorCode::Cancelled)
                 {
+                    active_job = None;
                     continue;
                 }
-                let mut st = state.lock().unwrap();
-                if st.job.as_ref().is_some_and(|j| j.job_gen == job_gen) {
-                    st.status = TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}")));
-                    st.revision += 1;
-                    st.job = None;
-                }
+                publish_if_current(&state, job.job_gen, &job.cancel, |out| {
+                    out.pack = Some(job.pack);
+                    out.status =
+                        TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}")));
+                });
+                job.terminal = true;
             }
         }
         let _ = DEFAULT_IDLE_TIMEOUT;
@@ -616,45 +1203,104 @@ struct SessionKey {
 }
 
 /// Engine-owned controller driving podcast TUI subtitle translation.
-#[derive(Default)]
+///
+/// Every slow operation (SQLite cache lookup/preparation, model path checking,
+/// language detection, and subprocess IPC) runs on the background worker
+/// thread so `Engine` ticks never stall playback controls. Each generation owns
+/// an isolated `SharedTranslations` map and dedicated cancel token.
 pub struct Controller {
     pub snapshot: TranslationSnapshot,
     runtime: Option<WorkerRuntime>,
     session_key: Option<SessionKey>,
-    resolved_pack: Option<PackId>,
     job_gen: u64,
+    active_cancel: Arc<AtomicBool>,
+    last_history: Option<Arc<VecDeque<Segment>>>,
     last_history_len: usize,
     last_worker_rev: u64,
+    #[cfg(test)]
+    worker_factory: Option<Arc<WorkerClientFactory>>,
+}
+
+impl Default for Controller {
+    fn default() -> Self {
+        Self {
+            snapshot: TranslationSnapshot::default(),
+            runtime: None,
+            session_key: None,
+            job_gen: 0,
+            active_cancel: Arc::new(AtomicBool::new(false)),
+            last_history: None,
+            last_history_len: 0,
+            last_worker_rev: 0,
+            #[cfg(test)]
+            worker_factory: None,
+        }
+    }
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        if let Some(rt) = &mut self.runtime {
+            rt.shutdown_bounded(&self.active_cancel);
+        }
+    }
 }
 
 impl Controller {
+    #[cfg(test)]
+    pub(crate) fn with_worker_factory_for_test(
+        factory: impl Fn() -> WorkerClient + Send + Sync + 'static,
+    ) -> Self {
+        let mut ctrl = Self::default();
+        ctrl.worker_factory = Some(Arc::new(Box::new(factory)));
+        ctrl
+    }
+
     fn ensure_runtime(&mut self) -> &mut WorkerRuntime {
-        let entries = self.snapshot.entries.clone();
-        self.runtime
-            .get_or_insert_with(|| WorkerRuntime::start(entries))
+        #[cfg(test)]
+        let factory = self.worker_factory.clone();
+        self.runtime.get_or_insert_with(|| {
+            WorkerRuntime::start(
+                #[cfg(test)]
+                factory,
+            )
+        })
+    }
+
+    fn bump_generation(&mut self) -> (u64, Arc<AtomicBool>, SharedTranslations) {
+        self.active_cancel.store(true, Ordering::Relaxed);
+        let next_cancel = Arc::new(AtomicBool::new(false));
+        self.active_cancel = next_cancel.clone();
+        self.job_gen = self.job_gen.wrapping_add(1);
+        let next_entries = SharedTranslations::default();
+        self.snapshot.entries = next_entries.clone();
+        (self.job_gen, next_cancel, next_entries)
     }
 
     pub fn cancel(&mut self) {
         self.session_key = None;
-        self.resolved_pack = None;
+        self.last_history = None;
         self.last_history_len = 0;
+        let (job_gen, _, _) = self.bump_generation();
         if let Some(rt) = &self.runtime {
-            rt.cancel_current.store(true, Ordering::Relaxed);
-            let mut st = rt.state.lock().unwrap();
-            st.job = None;
-            st.status = TranslationStatus::Idle;
-            st.translated_count = 0;
-            st.total_count = 0;
-            st.pack = None;
-            st.revision += 1;
+            let rev = {
+                let mut st = rt.state.lock().unwrap();
+                st.current_gen = job_gen;
+                st.pending_start = None;
+                st.pending_history = None;
+                st.asr_active = false;
+                let next_rev = st.output.revision.wrapping_add(1);
+                st.output = WorkerOutput::new(job_gen, TranslationStatus::Idle, next_rev);
+                next_rev
+            };
+            self.last_worker_rev = rev;
             rt.cond.notify_all();
         }
-        self.snapshot.entries.clear();
         self.snapshot.pack = None;
         self.snapshot.status = TranslationStatus::Idle;
         self.snapshot.translated_count = 0;
         self.snapshot.total_count = 0;
-        self.snapshot.revision += 1;
+        self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
     }
 
     pub fn clear_for_non_podcast(&mut self, config: &Config) {
@@ -669,7 +1315,7 @@ impl Controller {
         if self.snapshot.mode != mode || self.snapshot.direction != dir {
             self.snapshot.mode = mode;
             self.snapshot.direction = dir;
-            self.snapshot.revision += 1;
+            self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
         }
     }
 
@@ -700,7 +1346,7 @@ impl Controller {
             if self.snapshot.mode != mode || self.snapshot.direction != direction {
                 self.snapshot.mode = mode;
                 self.snapshot.direction = direction;
-                self.snapshot.revision += 1;
+                self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
             }
             return;
         }
@@ -708,7 +1354,7 @@ impl Controller {
         if self.snapshot.mode != mode || self.snapshot.direction != direction {
             self.snapshot.mode = mode;
             self.snapshot.direction = direction;
-            self.snapshot.revision += 1;
+            self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
         }
 
         if history.is_empty() {
@@ -732,191 +1378,79 @@ impl Controller {
             direction,
         };
 
-        let need_start = self.session_key.as_ref() != Some(&next_key)
-            || (self.resolved_pack.is_none() && history.len() != self.last_history_len);
+        let history_ptr_changed = self
+            .last_history
+            .as_ref()
+            .is_none_or(|prev| !Arc::ptr_eq(prev, history));
+        let history_reset = history_ptr_changed && history.len() <= self.last_history_len;
+        let need_start = self.session_key.as_ref() != Some(&next_key) || history_reset;
 
         if need_start {
-            let cue_texts: Vec<&str> = history.iter().map(|s| s.text.as_str()).collect();
-            let pack = detect_direction(
-                &cue_texts,
-                direction,
-                transcript_lang,
-                &config.settings.subtitles.language,
-            );
             self.session_key = Some(next_key);
+            self.last_history = Some(Arc::clone(history));
             self.last_history_len = history.len();
-            self.resolved_pack = pack;
 
-            let Some(pack) = pack else {
-                if let Some(rt) = &self.runtime {
-                    rt.cancel_current.store(true, Ordering::Relaxed);
-                    let mut st = rt.state.lock().unwrap();
-                    st.job = None;
-                }
-                self.snapshot.entries.clear();
-                self.snapshot.pack = None;
-                self.snapshot.status = TranslationStatus::Unsupported;
-                self.snapshot.translated_count = 0;
-                self.snapshot.total_count = 0;
-                self.snapshot.revision += 1;
-                return;
+            let (job_gen, cancel, entries) = self.bump_generation();
+            let pending = PendingStart {
+                job_gen,
+                cancel,
+                entries,
+                config: config.clone(),
+                episode_id: episode.id.clone(),
+                media_fp,
+                source_version,
+                direction,
+                transcript_lang: transcript_lang.map(str::to_owned),
+                history: Arc::clone(history),
+                asr_active,
             };
 
-            // Load any cached translations read-only first so cached lines render immediately.
-            let cached = cache::load_entries(
-                config,
-                "episode",
-                &episode.id,
-                &media_fp,
-                Some(&source_version),
-                pack,
-            )
-            .unwrap_or_default();
-
-            self.snapshot.entries.clear();
-            let next_rev = self.snapshot.revision + 1;
-            let cached_pairs: Vec<(String, String)> = cached.into_iter().collect();
-            self.snapshot.entries.insert_batch(next_rev, &cached_pairs);
-            self.snapshot.revision = next_rev;
-            self.snapshot.pack = Some(pack);
-
-            let mut cues = Vec::with_capacity(history.len());
-            let mut known_keys = HashSet::with_capacity(history.len());
-            let mut translated_keys = HashSet::new();
-            let mut translatable_total = 0usize;
-            for seg in history.iter() {
-                let key = cue_key(seg.start_ms, seg.end_ms, &seg.text);
-                if !known_keys.insert(key.clone()) {
-                    continue;
-                }
-                let skip = should_skip_translation(&seg.text);
-                if !skip {
-                    translatable_total += 1;
-                    if self.snapshot.entries.get(&key).is_some() {
-                        translated_keys.insert(key.clone());
-                    }
-                }
-                cues.push(PreparedCue {
-                    start_ms: seg.start_ms,
-                    end_ms: seg.end_ms,
-                    text: seg.text.clone(),
-                    key,
-                    skip,
-                });
-            }
-            self.snapshot.translated_count = translated_keys.len();
-            self.snapshot.total_count = translatable_total;
-
-            if translated_keys.len() >= translatable_total && !asr_active {
-                self.snapshot.status = TranslationStatus::Done;
-                self.snapshot.revision += 1;
-                return;
-            }
-
-            let paths = match models::resolve_model_paths(config, pack) {
-                Ok((paths, _lock)) => paths,
-                Err(_) => {
-                    self.snapshot.status = TranslationStatus::ModelMissing(pack);
-                    self.snapshot.revision += 1;
-                    return;
-                }
-            };
-
-            let db_epoch = match cache::prepare_item(
-                config,
-                "episode",
-                &episode.id,
-                &media_fp,
-                &source_version,
-            ) {
-                Ok(ep) => ep,
-                Err(err) => {
-                    self.snapshot.status =
-                        TranslationStatus::Failed(crate::redact::urls(&format!("{err:#}")));
-                    self.snapshot.revision += 1;
-                    return;
-                }
-            };
-
-            self.job_gen = self.job_gen.wrapping_add(1);
-            let job_gen = self.job_gen;
-            let initial_translated = self.snapshot.translated_count;
             let worker_rev = {
                 let rt = self.ensure_runtime();
-                rt.cancel_current.store(false, Ordering::Relaxed);
                 rt.position_ms.store(episode.position_ms, Ordering::Relaxed);
                 let rev = {
                     let mut st = rt.state.lock().unwrap();
-                    st.job = Some(ActiveJob {
-                        job_gen,
-                        episode_id: episode.id.clone(),
-                        media_fp,
-                        source_version,
-                        db_epoch,
-                        pack,
-                        paths,
-                        cues,
-                        known_keys,
-                        translated_keys,
-                        attempts: HashMap::new(),
-                        failed_keys: HashSet::new(),
-                        translatable_total,
-                        forward_cursor: 0,
-                        backfill_cursor: 0,
-                        last_anchor: None,
-                        asr_active,
-                        config: config.clone(),
-                    });
-                    st.status = TranslationStatus::Loading;
-                    st.translated_count = initial_translated;
-                    st.total_count = translatable_total;
-                    st.pack = Some(pack);
-                    st.revision += 1;
-                    st.revision
+                    st.current_gen = job_gen;
+                    st.pending_start = Some(pending);
+                    st.pending_history = None;
+                    st.asr_active = asr_active;
+                    let next_rev = st.output.revision.wrapping_add(1);
+                    st.output = WorkerOutput::new(job_gen, TranslationStatus::Loading, next_rev);
+                    next_rev
                 };
                 rt.cond.notify_all();
                 rev
             };
             self.last_worker_rev = worker_rev;
+            self.snapshot.pack = None;
             self.snapshot.status = TranslationStatus::Loading;
-            self.snapshot.revision += 1;
+            self.snapshot.translated_count = 0;
+            self.snapshot.total_count = 0;
+            self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
             return;
         }
 
-        // Ongoing session: update follow cursor, merge newly arrived ASR cues, and sync worker state.
         if let Some(rt) = &self.runtime {
             rt.position_ms.store(episode.position_ms, Ordering::Relaxed);
             let mut st = rt.state.lock().unwrap();
             let mut wake = false;
-            let mut merged_counts = None;
-            if let Some(job) = st.job.as_mut() {
-                if job.asr_active != asr_active {
-                    job.asr_active = asr_active;
-                    wake = true;
-                }
-                if history.len() != self.last_history_len {
-                    self.last_history_len = history.len();
-                    if job.merge_cues(history, &self.snapshot.entries) {
-                        merged_counts = Some((job.translated_keys.len(), job.translatable_total));
-                        wake = true;
-                    }
-                }
-            } else if history.len() != self.last_history_len && self.resolved_pack.is_some() {
-                // Worker finished earlier (e.g. Done) and new cues arrived: restart seamlessly next tick.
-                self.session_key = None;
+            if st.asr_active != asr_active {
+                st.asr_active = asr_active;
+                wake = true;
             }
-            if let Some((done, total)) = merged_counts {
-                st.translated_count = done;
-                st.total_count = total;
-                st.revision += 1;
+            if history_ptr_changed {
+                self.last_history = Some(Arc::clone(history));
+                self.last_history_len = history.len();
+                st.pending_history = Some((self.job_gen, Arc::clone(history), asr_active));
+                wake = true;
             }
-            if st.revision != self.last_worker_rev {
-                self.last_worker_rev = st.revision;
-                self.snapshot.status = st.status.clone();
-                self.snapshot.translated_count = st.translated_count;
-                self.snapshot.total_count = st.total_count;
-                self.snapshot.pack = st.pack;
-                self.snapshot.revision += 1;
+            if st.output.job_gen == self.job_gen && st.output.revision != self.last_worker_rev {
+                self.last_worker_rev = st.output.revision;
+                self.snapshot.status = st.output.status.clone();
+                self.snapshot.translated_count = st.output.translated_count;
+                self.snapshot.total_count = st.output.total_count;
+                self.snapshot.pack = st.output.pack;
+                self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
             }
             if wake {
                 rt.cond.notify_all();
@@ -1112,16 +1646,18 @@ mod tests {
         let known_keys: HashSet<String> = cues.iter().map(|c| c.key.clone()).collect();
         let mut job = ActiveJob {
             job_gen: 1,
+            cancel: Arc::new(AtomicBool::new(false)),
+            entries: shared.clone(),
             episode_id: "ep".into(),
             media_fp: "fp".into(),
             source_version: "sv".into(),
-            db_epoch: 1,
+            db_epoch: Some(1),
             pack: PackId::EnZh,
-            paths: ModelPaths {
+            paths: Some(ModelPaths {
                 model: dir.path().join("m"),
                 src_vocab: dir.path().join("s"),
                 trg_vocab: dir.path().join("t"),
-            },
+            }),
             cues,
             known_keys,
             translated_keys: HashSet::new(),
@@ -1132,10 +1668,420 @@ mod tests {
             backfill_cursor: 0,
             last_anchor: None,
             asr_active: false,
+            terminal: false,
             config,
         };
         let batch = job.next_batch(15_200, 4);
         let keys: Vec<&str> = batch.iter().map(|b| b.key.as_str()).collect();
         assert_eq!(keys, ["k15", "k16", "k17", "k18"]);
+    }
+
+    fn seed_sparse_pack(config: &Config, pack: PackId) {
+        let spec = models::lookup_spec(pack);
+        let dir = models::model_dir(config, &spec.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in &spec.files {
+            let file = std::fs::File::create(dir.join(&f.path)).unwrap();
+            file.set_len(f.size).unwrap();
+        }
+    }
+
+    fn make_delayed_worker(delay_ms: u64, prefix: &'static str) -> WorkerClient {
+        let delay_secs = format!("{:.3}", delay_ms as f64 / 1000.0);
+        WorkerClient::with_command_factory(move |_| {
+            let mut cmd = std::process::Command::new("python3");
+            cmd.args([
+                "-u",
+                "-c",
+                &format!(
+                    r#"
+import json, sys, time
+loaded = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "load":
+        loaded = req.get("pack_id")
+        print(json.dumps({{"ok": True, "version": "1", "pack_id": loaded}}), flush=True)
+    elif op == "translate":
+        time.sleep({delay_secs})
+        out = [{{"key": it["key"], "text": "{prefix}:" + it["text"]}} for it in req.get("items", [])]
+        print(json.dumps({{"ok": True, "version": "1", "pack_id": loaded, "req_id": req.get("req_id"), "items": out}}), flush=True)
+    elif op == "shutdown":
+        print(json.dumps({{"ok": True, "version": "1"}}), flush=True)
+        break
+"#
+                ),
+            ]);
+            cmd
+        })
+    }
+
+    fn seg(start_ms: u64, end_ms: u64, text: &str) -> Segment {
+        Segment {
+            epoch: 0,
+            start_ms,
+            end_ms,
+            text: text.into(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poll_until(
+        ctrl: &mut Controller,
+        config: &Config,
+        playback_gen: u64,
+        ep: &crate::podcast::Episode,
+        hist: &Arc<VecDeque<Segment>>,
+        src: Option<&str>,
+        lang: Option<&str>,
+        timeout: Duration,
+        pred: impl Fn(&TranslationSnapshot) -> bool,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            ctrl.update_episode(config, playback_gen, ep, true, hist, src, lang, None, false);
+            if pred(&ctrl.snapshot) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        false
+    }
+
+    #[test]
+    fn p1_1_episode_switch_cancel_missing_model_and_equal_length_reset_are_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.translation.mode = SubtitleTranslationMode::Bilingual;
+        seed_sparse_pack(&config, PackId::EnZh); // Intentionally omit ZhEn!
+
+        let ep_a = crate::podcast::Episode {
+            id: "ep-a".into(),
+            url: "https://example.test/a.mp3".into(),
+            ..Default::default()
+        };
+        let ep_b = crate::podcast::Episode {
+            id: "ep-b".into(),
+            url: "https://example.test/b.mp3".into(),
+            ..Default::default()
+        };
+        let hist_a = Arc::new(VecDeque::from([seg(
+            1_000,
+            3_000,
+            "Hello world from episode A.",
+        )]));
+        let hist_b = Arc::new(VecDeque::from([seg(
+            1_000,
+            3_000,
+            "你好，欢迎来到中文播客节目。",
+        )]));
+
+        let mut ctrl = Controller::with_worker_factory_for_test(|| make_delayed_worker(350, "译"));
+
+        // 1. Start A(en) with 350ms delay, then switch at 130ms directly to B(zh, missing zh-en).
+        ctrl.update_episode(
+            &config,
+            1,
+            &ep_a,
+            true,
+            &hist_a,
+            Some("import"),
+            Some("en"),
+            None,
+            false,
+        );
+        thread::sleep(Duration::from_millis(130));
+        ctrl.update_episode(
+            &config,
+            2,
+            &ep_b,
+            true,
+            &hist_b,
+            Some("import"),
+            Some("zh"),
+            None,
+            false,
+        );
+
+        assert!(poll_until(
+            &mut ctrl,
+            &config,
+            2,
+            &ep_b,
+            &hist_b,
+            Some("import"),
+            Some("zh"),
+            Duration::from_secs(3),
+            |s| s.status == TranslationStatus::ModelMissing(PackId::ZhEn)
+        ));
+
+        // After 500ms more, ticking B MUST remain ModelMissing(ZhEn) with ZERO entries from A.
+        thread::sleep(Duration::from_millis(500));
+        ctrl.update_episode(
+            &config,
+            2,
+            &ep_b,
+            true,
+            &hist_b,
+            Some("import"),
+            Some("zh"),
+            None,
+            false,
+        );
+        assert_eq!(
+            ctrl.snapshot.status,
+            TranslationStatus::ModelMissing(PackId::ZhEn)
+        );
+        assert_eq!(ctrl.snapshot.pack, Some(PackId::ZhEn));
+        assert!(ctrl.snapshot.entries.is_empty());
+
+        // 2. Explicit cancel() followed immediately by B(missing) must stay ModelMissing on subsequent ticks.
+        ctrl.cancel();
+        ctrl.update_episode(
+            &config,
+            3,
+            &ep_b,
+            true,
+            &hist_b,
+            Some("import"),
+            Some("zh"),
+            None,
+            false,
+        );
+        assert!(poll_until(
+            &mut ctrl,
+            &config,
+            3,
+            &ep_b,
+            &hist_b,
+            Some("import"),
+            Some("zh"),
+            Duration::from_secs(3),
+            |s| s.status == TranslationStatus::ModelMissing(PackId::ZhEn)
+        ));
+        ctrl.update_episode(
+            &config,
+            3,
+            &ep_b,
+            true,
+            &hist_b,
+            Some("import"),
+            Some("zh"),
+            None,
+            false,
+        );
+        assert_eq!(
+            ctrl.snapshot.status,
+            TranslationStatus::ModelMissing(PackId::ZhEn)
+        );
+
+        // 3. Equal-length replacement (same gen, source, lang, len=1: "Hello world" -> "Welcome back").
+        let mut fast = Controller::with_worker_factory_for_test(|| make_delayed_worker(10, "译"));
+        let h1 = Arc::new(VecDeque::from([seg(1_000, 2_500, "Hello world")]));
+        let h2 = Arc::new(VecDeque::from([seg(1_000, 2_500, "Welcome back")]));
+        assert!(poll_until(
+            &mut fast,
+            &config,
+            10,
+            &ep_a,
+            &h1,
+            Some("local-asr"),
+            Some("en"),
+            Duration::from_secs(3),
+            |s| s.status == TranslationStatus::Done
+        ));
+        let k1 = cue_key(1_000, 2_500, "Hello world");
+        assert_eq!(
+            fast.snapshot.entries.get(&k1).map(|(_, t)| t),
+            Some("译:Hello world".into())
+        );
+
+        assert!(poll_until(
+            &mut fast,
+            &config,
+            10,
+            &ep_a,
+            &h2,
+            Some("local-asr"),
+            Some("en"),
+            Duration::from_secs(3),
+            |s| {
+                let k2 = cue_key(1_000, 2_500, "Welcome back");
+                s.status == TranslationStatus::Done && s.entries.get(&k2).is_some()
+            }
+        ));
+        let k2 = cue_key(1_000, 2_500, "Welcome back");
+        assert_eq!(
+            fast.snapshot.entries.get(&k2).map(|(_, t)| t),
+            Some("译:Welcome back".into())
+        );
+        assert!(fast.snapshot.entries.get(&k1).is_none());
+
+        // 4. Direction switch, rapid off/on toggle, full cache hit, and resource-lock Busy vs ModelMissing.
+        config.settings.subtitles.translation.mode = SubtitleTranslationMode::Off;
+        fast.update_episode(
+            &config,
+            10,
+            &ep_a,
+            true,
+            &h2,
+            Some("local-asr"),
+            Some("en"),
+            None,
+            false,
+        );
+        assert_eq!(fast.snapshot.status, TranslationStatus::Idle);
+        config.settings.subtitles.translation.mode = SubtitleTranslationMode::Bilingual;
+        // Full cache hit for h2 must reach Done even without invoking inference lock!
+        let _held_inf = models::acquire_inference(&config).unwrap();
+        assert!(poll_until(
+            &mut fast,
+            &config,
+            10,
+            &ep_a,
+            &h2,
+            Some("local-asr"),
+            Some("en"),
+            Duration::from_secs(3),
+            |s| s.status == TranslationStatus::Done
+        ));
+        assert_eq!(
+            fast.snapshot.entries.get(&k2).map(|(_, t)| t),
+            Some("译:Welcome back".into())
+        );
+        drop(_held_inf);
+
+        // Exclusive resource lock held -> Busy (NOT ModelMissing!).
+        let h3 = Arc::new(VecDeque::from([seg(
+            1_000,
+            2_500,
+            "Uncached brand new sentence.",
+        )]));
+        let _held_res = models::lock_resources(&config, true).unwrap();
+        assert!(poll_until(
+            &mut fast,
+            &config,
+            11,
+            &ep_a,
+            &h3,
+            Some("local-asr"),
+            Some("en"),
+            Duration::from_secs(3),
+            |s| s.status == TranslationStatus::Busy
+        ));
+        drop(_held_res);
+
+        // Direction override to ZhEn (missing model) switches promptly to ModelMissing(ZhEn).
+        config.settings.subtitles.translation.direction = SubtitleTranslationDirection::ZhEn;
+        assert!(poll_until(
+            &mut fast,
+            &config,
+            11,
+            &ep_a,
+            &h3,
+            Some("local-asr"),
+            Some("en"),
+            Duration::from_secs(3),
+            |s| s.status == TranslationStatus::ModelMissing(PackId::ZhEn)
+        ));
+    }
+
+    #[test]
+    fn p1_2_sqlite_write_lock_never_blocks_engine_tick_switch_or_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.translation.mode = SubtitleTranslationMode::Bilingual;
+        seed_sparse_pack(&config, PackId::EnZh);
+
+        // Pre-create translation/cache.sqlite3 and hold a BEGIN IMMEDIATE write transaction on a second connection.
+        let seed_ep = crate::podcast::Episode {
+            id: "seed-ep".into(),
+            url: "https://example.test/seed.mp3".into(),
+            ..Default::default()
+        };
+        let seed_fp = cache::episode_media_fingerprint(&seed_ep);
+        let _ = cache::prepare_item(&config, "episode", &seed_ep.id, &seed_fp, "seed").unwrap();
+
+        let lock_conn = rusqlite::Connection::open(cache::db_path(&config)).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let ep_new = crate::podcast::Episode {
+            id: "locked-ep".into(),
+            url: "https://example.test/locked.mp3".into(),
+            ..Default::default()
+        };
+        let ep_other = crate::podcast::Episode {
+            id: "other-ep".into(),
+            url: "https://example.test/other.mp3".into(),
+            ..Default::default()
+        };
+        let hist = Arc::new(VecDeque::from([seg(
+            1_000,
+            3_000,
+            "This sentence needs translation while SQLite is locked.",
+        )]));
+
+        let mut ctrl = Controller::with_worker_factory_for_test(|| make_delayed_worker(10, "译"));
+
+        // Engine tick must return immediately (not stall 5s on SQLite busy_timeout).
+        let t0 = std::time::Instant::now();
+        ctrl.update_episode(
+            &config,
+            1,
+            &ep_new,
+            true,
+            &hist,
+            Some("import"),
+            Some("en"),
+            None,
+            false,
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "initial update_episode blocked Engine thread for {:?}",
+            t0.elapsed()
+        );
+
+        // Give worker a moment to enter SQLite prepare_item, then switch episode & cancel — both must stay non-blocking!
+        thread::sleep(Duration::from_millis(120));
+        let t1 = std::time::Instant::now();
+        ctrl.update_episode(
+            &config,
+            2,
+            &ep_other,
+            true,
+            &hist,
+            Some("import"),
+            Some("en"),
+            None,
+            false,
+        );
+        assert!(
+            t1.elapsed() < Duration::from_millis(200),
+            "episode switch blocked while SQLite locked: {:?}",
+            t1.elapsed()
+        );
+
+        let t2 = std::time::Instant::now();
+        ctrl.cancel();
+        assert!(
+            t2.elapsed() < Duration::from_millis(200),
+            "cancel blocked while SQLite locked: {:?}",
+            t2.elapsed()
+        );
+
+        // Dropping controller while SQLite is still locked must exit within bounded budget (< 1.5s).
+        let t3 = std::time::Instant::now();
+        drop(ctrl);
+        assert!(
+            t3.elapsed() < Duration::from_millis(1500),
+            "Controller drop exceeded bounded shutdown budget: {:?}",
+            t3.elapsed()
+        );
+
+        let _ = lock_conn.execute_batch("ROLLBACK;");
     }
 }
