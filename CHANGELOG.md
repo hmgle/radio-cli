@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.18.0 — 2026-12-25
+
+- Add optional offline English ↔ Chinese translation for podcast subtitles in the TUI and for `podcast transcript` and `recordings transcript` queries and exports. Choose bilingual or translated text and switch back to the original at any time.
+- Install a translation pack explicitly with `radio subtitles translate models install en-zh` or `zh-en`. Translation runs locally in an isolated worker. It needs no Python runtime and never downloads models automatically.
+- Reuse translated cues across CLI and TUI sessions, including during progressive transcription. Keep the original text available when a translation is missing, and reject outdated results when the audio or subtitles change.
+- Improve offline SenseVoice sentence breaks and preserve speech across overlapping transcription windows. Add an optional `high-recall` voice activity profile for short utterances with `sensevoice-small-int8`.
+
+### Compatibility
+
+- Translation is off by default. Existing transcript queries retain their JSON format unless translation is requested. Live radio translation is not included.
+- The main database stays at schema v11. Translations use a separate cache. Source builds still require Rust 1.89 or newer.
+
 ## 0.17.0 — 2026-12-25
 
 - Add optional delayed live radio subtitle synchronization (`subtitles.sync = "off" | "delayed"`,
