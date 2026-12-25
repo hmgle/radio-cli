@@ -3547,3 +3547,279 @@ for line in sys.stdin:
         "Replaced second English cue."
     );
 }
+
+#[test]
+fn podcast_translate_handles_partial_promotion_and_rejects_later_batch_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_sparse_translation_pack(dir.path(), "en-zh");
+
+    let feed_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Promo Show</title>
+<item><title>Ep Promo OK</title><guid>promo-ok</guid><enclosure url="http://127.0.0.1/promo-ok.mp3" length="1000" type="audio/mpeg"/></item>
+<item><title>Ep Promo Drift</title><guid>promo-drift</guid><enclosure url="http://127.0.0.1/promo-drift.mp3" length="1000" type="audio/mpeg"/></item>
+<item><title>Ep Promo Replace</title><guid>promo-replace</guid><enclosure url="http://127.0.0.1/promo-replace.mp3" length="1000" type="audio/mpeg"/></item>
+</channel></rss>"#;
+    let feed_server = support::Server::new(move |_req, stream| {
+        support::response(stream, 200, "application/rss+xml", feed_xml.as_bytes());
+    });
+    let add = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "add",
+            &format!("{}/feed.xml", feed_server.url),
+        ])
+        .output()
+        .unwrap();
+    assert!(add.status.success());
+    let add_j: serde_json::Value = serde_json::from_slice(&add.stdout).unwrap();
+    let feed_id = add_j["data"]["id"].as_str().unwrap().to_owned();
+    let eps = radio(dir.path())
+        .args(["--json-v2", "podcast", "episodes", &feed_id])
+        .output()
+        .unwrap();
+    assert!(eps.status.success());
+    let eps_j: serde_json::Value = serde_json::from_slice(&eps.stdout).unwrap();
+    let items = eps_j["data"]["items"].as_array().unwrap();
+    let find_ep = |title: &str| {
+        items
+            .iter()
+            .find_map(|it| {
+                let ep = it.get("episode").unwrap_or(it);
+                (ep["title"] == title).then(|| ep["id"].as_str().unwrap().to_owned())
+            })
+            .unwrap()
+    };
+    let ep_ok = find_ep("Ep Promo OK");
+    let ep_drift = find_ep("Ep Promo Drift");
+    let ep_replace = find_ep("Ep Promo Replace");
+
+    let tr_dir = dir.path().join("podcasts/transcripts");
+    fs::create_dir_all(&tr_dir).unwrap();
+    let make_segs = |changed_last: bool| -> Vec<serde_json::Value> {
+        (0..6u64)
+            .map(|i| {
+                let text = if changed_last && i == 5 {
+                    "Altered sixth English sentence in batch two.".to_owned()
+                } else {
+                    format!("English sentence number {} on the show.", i + 1)
+                };
+                serde_json::json!({
+                    "epoch": 0,
+                    "start_ms": i * 2_000 + 500,
+                    "end_ms": i * 2_000 + 1_800,
+                    "text": text,
+                })
+            })
+            .collect()
+    };
+
+    let write_promoting_worker = |name: &str, ep_id: &str, next_json: &serde_json::Value| {
+        let hash = format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(ep_id.as_bytes())
+        );
+        let complete_path = tr_dir.join(format!("{hash}.json"));
+        let partial_path = tr_dir.join(format!("{hash}.partial.json"));
+        let next_path = tr_dir.join(format!("{hash}.next.json"));
+        fs::write(&next_path, serde_json::to_vec(next_json).unwrap()).unwrap();
+        let worker_path = dir.path().join(name);
+        fs::write(
+            &worker_path,
+            format!(
+                r#"#!/bin/sh
+exec python3 -u -c '
+import json, os, sys
+loaded_pack = None
+promoted = False
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "load":
+        loaded_pack = req.get("pack_id")
+        print(json.dumps({{"ok": True, "version": "1", "pack_id": loaded_pack}}), flush=True)
+    elif op == "translate":
+        if not promoted and os.path.exists({next_p:?}):
+            os.replace({next_p:?}, {comp_p:?})
+            if os.path.exists({part_p:?}):
+                os.unlink({part_p:?})
+            promoted = True
+        out = [{{"key": it["key"], "text": "译:" + it["text"]}} for it in req.get("items", [])]
+        print(json.dumps({{"ok": True, "version": "1", "pack_id": loaded_pack, "req_id": req.get("req_id"), "items": out}}), flush=True)
+    elif op == "shutdown":
+        print(json.dumps({{"ok": True, "version": "1"}}), flush=True)
+        break
+'
+"#,
+                next_p = next_path.to_str().unwrap(),
+                comp_p = complete_path.to_str().unwrap(),
+                part_p = partial_path.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&worker_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&worker_path, perms).unwrap();
+        }
+        worker_path
+    };
+
+    let seed_partial = |ep_id: &str, url: &str, segs: &[serde_json::Value]| {
+        let hash = format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(ep_id.as_bytes())
+        );
+        let partial = serde_json::json!({
+            "version": 2,
+            "media": {"url": url, "bytes": 1000, "duration_ms": null},
+            "source": "sensevoice-small-int8:en:8:v3",
+            "windows": [0],
+            "end_ms": null,
+            "segments": segs,
+        });
+        fs::write(
+            tr_dir.join(format!("{hash}.partial.json")),
+            format!("{}\n", partial),
+        )
+        .unwrap();
+    };
+
+    // Case 1: 6 cues (2 batches), clean same-source promotion during batch 1 -> succeeds on 1st try!
+    let segs_ok = make_segs(false);
+    seed_partial(&ep_ok, "http://127.0.0.1/promo-ok.mp3", &segs_ok);
+    let comp_ok = serde_json::json!({
+        "version": 1,
+        "media": {"url": "http://127.0.0.1/promo-ok.mp3", "bytes": 1000, "duration_ms": null},
+        "source": "local-asr",
+        "language": "en",
+        "end_ms": 16000,
+        "segments": segs_ok,
+    });
+    let w_ok = write_promoting_worker("worker-promo-ok.sh", &ep_ok, &comp_ok);
+    let r_ok = radio(dir.path())
+        .env("RADIO_TRANSLATE_WORKER", &w_ok)
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_ok,
+            "--translation",
+            "bilingual",
+            "--translate",
+            "--translation-direction",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r_ok.status.success(),
+        "clean partial->complete promotion must succeed on first attempt: stdout={} stderr={}",
+        String::from_utf8_lossy(&r_ok.stdout),
+        String::from_utf8_lossy(&r_ok.stderr)
+    );
+    let r_ok_j: serde_json::Value = serde_json::from_slice(&r_ok.stdout).unwrap();
+    assert_eq!(r_ok_j["data"]["translation_status"], "complete");
+    assert_eq!(r_ok_j["data"]["items"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        r_ok_j["data"]["items"][5]["translation"],
+        "译:English sentence number 6 on the show."
+    );
+    // Pure read on promoted complete transcript hits all 6 cached translations.
+    let ro_ok = radio(dir.path())
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_ok,
+            "--translation",
+            "bilingual",
+            "--translation-direction",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(ro_ok.status.success());
+    let ro_ok_j: serde_json::Value = serde_json::from_slice(&ro_ok.stdout).unwrap();
+    assert_eq!(ro_ok_j["data"]["coverage"], "complete");
+    assert_eq!(ro_ok_j["data"]["translation_status"], "complete");
+
+    // Case 2: 6 cues (2 batches), promotion during batch 1 keeps batch 1 (cues 1-4) identical
+    // but alters cue 6 (batch 2) -> MUST reject rather than fast-pathing batch 2!
+    let segs_orig = make_segs(false);
+    let segs_drift = make_segs(true);
+    seed_partial(&ep_drift, "http://127.0.0.1/promo-drift.mp3", &segs_orig);
+    let comp_drift = serde_json::json!({
+        "version": 1,
+        "media": {"url": "http://127.0.0.1/promo-drift.mp3", "bytes": 1000, "duration_ms": null},
+        "source": "local-asr",
+        "language": "en",
+        "end_ms": 16000,
+        "segments": segs_drift,
+    });
+    let w_drift = write_promoting_worker("worker-promo-drift.sh", &ep_drift, &comp_drift);
+    let r_drift = radio(dir.path())
+        .env("RADIO_TRANSLATE_WORKER", &w_drift)
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_drift,
+            "--translation",
+            "bilingual",
+            "--translate",
+            "--translation-direction",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !r_drift.status.success(),
+        "promotion with altered batch-2 cue must be rejected, got: {}",
+        String::from_utf8_lossy(&r_drift.stdout)
+    );
+    let r_drift_j: serde_json::Value = serde_json::from_slice(&r_drift.stdout).unwrap();
+    assert_eq!(r_drift_j["ok"], false);
+    assert_eq!(r_drift_j["error"]["code"], "podcast_failed");
+
+    // Case 3: Concurrent replacement with a different source ("import") MUST still be rejected!
+    seed_partial(
+        &ep_replace,
+        "http://127.0.0.1/promo-replace.mp3",
+        &segs_orig,
+    );
+    let comp_replace = serde_json::json!({
+        "version": 1,
+        "media": {"url": "http://127.0.0.1/promo-replace.mp3", "bytes": 1000, "duration_ms": null},
+        "source": "import",
+        "language": null,
+        "end_ms": 16000,
+        "segments": segs_orig,
+    });
+    let w_replace = write_promoting_worker("worker-promo-replace.sh", &ep_replace, &comp_replace);
+    let r_replace = radio(dir.path())
+        .env("RADIO_TRANSLATE_WORKER", &w_replace)
+        .args([
+            "--json-v2",
+            "podcast",
+            "transcript",
+            &ep_replace,
+            "--translation",
+            "bilingual",
+            "--translate",
+            "--translation-direction",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(!r_replace.status.success());
+    let r_replace_j: serde_json::Value = serde_json::from_slice(&r_replace.stdout).unwrap();
+    assert_eq!(r_replace_j["ok"], false);
+    assert_eq!(r_replace_j["error"]["code"], "podcast_failed");
+}

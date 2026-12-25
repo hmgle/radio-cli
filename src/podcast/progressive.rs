@@ -193,6 +193,7 @@ fn path(config: &Config, episode: &Episode) -> PathBuf {
 fn source(config: &Config) -> String {
     asr_source_key(config)
 }
+#[cfg(test)]
 fn read(config: &Config, episode: &Episode) -> Result<Option<Partial>> {
     read_for_source(config, episode, None)
 }

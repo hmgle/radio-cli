@@ -573,7 +573,7 @@ pub(crate) fn query_or_transcribe(
     };
     let loaded = load_detailed(config, &episode, stop)?;
     let cache_path = path(config, &episode);
-    let initial_complete_stamp = crate::transcript::stat_audio_file(&cache_path)?;
+    let mut verified_complete_stamp = crate::transcript::stat_audio_file(&cache_path)?;
     let loaded_source = loaded.as_ref().map_or("episode", |l| l.source);
     let sample_owned: Vec<String> = loaded
         .as_ref()
@@ -593,6 +593,12 @@ pub(crate) fn query_or_transcribe(
         let media_fp = crate::translate::cache::episode_media_fingerprint(&episode);
         let sv = source_version.unwrap_or_else(|| "episode:-:-".into());
         let expected_sv = sv.clone();
+        let page_cue_keys: Vec<String> = page
+            .items
+            .iter()
+            .filter(|c| !crate::translate::should_skip_translation(&c.text))
+            .map(|c| crate::translate::cue_key(c.start_ms, c.end_ms, &c.text))
+            .collect();
         let sample_refs: Vec<&str> = sample_owned.iter().map(String::as_str).collect();
         crate::transcript::apply_page_translation(
             config,
@@ -625,10 +631,31 @@ pub(crate) fn query_or_transcribe(
                     fresh.media() == episode.media(),
                     error(crate::t!("podcast_subtitle_changed"))
                 );
-                ensure!(
-                    crate::transcript::stat_audio_file(&cache_path)? == initial_complete_stamp,
-                    error(crate::t!("podcast_subtitle_changed"))
-                );
+                let current_stamp = crate::transcript::stat_audio_file(&cache_path)?;
+                if current_stamp != verified_complete_stamp {
+                    // Complete cache stamp changed (e.g. normal `.partial.json` -> complete
+                    // promotion or concurrent rewrite): verify actual source version and every
+                    // translatable cue in this page before updating the fast-path stamp.
+                    let DiskCacheState::Matched(complete) =
+                        inspect_cached_detailed(config, &fresh)?
+                    else {
+                        anyhow::bail!(error(crate::t!("podcast_subtitle_changed")));
+                    };
+                    ensure!(
+                        complete.source_version_tag() == expected_sv,
+                        error(crate::t!("podcast_subtitle_changed"))
+                    );
+                    let complete_keys: std::collections::HashSet<String> = complete
+                        .segments
+                        .iter()
+                        .map(|s| crate::translate::cue_key(s.start_ms, s.end_ms, &s.text))
+                        .collect();
+                    ensure!(
+                        page_cue_keys.iter().all(|k| complete_keys.contains(k)),
+                        error(crate::t!("podcast_subtitle_changed"))
+                    );
+                    verified_complete_stamp = current_stamp;
+                }
                 Ok(())
             },
         )?;
