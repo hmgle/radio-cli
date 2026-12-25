@@ -140,6 +140,7 @@ struct ActiveJob {
     media_fp: String,
     source_version: String,
     db_epoch: Option<i64>,
+    files: Option<crate::podcast::transcript::CaptionFiles>,
     pack: PackId,
     paths: Option<ModelPaths>,
     cues: Vec<PreparedCue>,
@@ -667,6 +668,7 @@ fn prepare_job_off_thread(
             media_fp: start.media_fp,
             source_version: start.source_version,
             db_epoch: None,
+            files: None,
             pack,
             paths: None,
             cues,
@@ -703,6 +705,7 @@ fn prepare_job_off_thread(
         media_fp: start.media_fp,
         source_version: start.source_version,
         db_epoch: None,
+        files: None,
         pack,
         paths: None,
         cues,
@@ -741,6 +744,7 @@ fn start_batch(job: &mut ActiveJob) -> Result<BatchLease> {
     let (inference, epoch) = match job.db_epoch {
         Some(epoch) => (models::acquire_inference(&job.config)?, epoch),
         None => {
+            let files = crate::podcast::transcript::CaptionFiles::read(&job.config, &job.episode)?;
             let (lock, epoch) = crate::podcast::transcript::try_start_episode_translation(
                 &job.config,
                 None,
@@ -752,6 +756,7 @@ fn start_batch(job: &mut ActiveJob) -> Result<BatchLease> {
                 &job.cancel,
             )?;
             job.db_epoch = Some(epoch);
+            job.files = Some(files);
             (lock, epoch)
         }
     };
@@ -1090,6 +1095,23 @@ fn run_worker_loop(
                         job.pack,
                         &pairs,
                         &job.cancel,
+                        || {
+                            if let Some(files) = &mut job.files {
+                                files.verify(
+                                    &job.config,
+                                    None,
+                                    &job.episode,
+                                    &job.source,
+                                    &job.source_version,
+                                    job.asr_active,
+                                    job.cues
+                                        .iter()
+                                        .filter(|cue| !cue.skip)
+                                        .map(|cue| (cue.start_ms, cue.key.as_str())),
+                                )?;
+                            }
+                            Ok(())
+                        },
                     ) {
                         Ok(true) => {}
                         Ok(false) => {
@@ -1587,7 +1609,6 @@ pub fn translate_page_cues(
             }
         }
         if !pairs.is_empty() {
-            verify_before_commit()?;
             let written = cache::upsert_entries_cancellable(
                 config,
                 item_kind,
@@ -1598,6 +1619,7 @@ pub fn translate_page_cues(
                 pack,
                 &pairs,
                 stop,
+                &mut verify_before_commit,
             )?;
             if !written {
                 anyhow::bail!(
@@ -1661,6 +1683,7 @@ mod tests {
             media_fp: "fp".into(),
             source_version: "sv".into(),
             db_epoch: Some(1),
+            files: None,
             pack: PackId::EnZh,
             paths: Some(ModelPaths {
                 model: dir.path().join("m"),

@@ -3559,6 +3559,7 @@ fn podcast_translate_handles_partial_promotion_and_rejects_later_batch_drift() {
 <item><title>Ep Promo OK</title><guid>promo-ok</guid><enclosure url="http://127.0.0.1/promo-ok.mp3" length="1000" type="audio/mpeg"/></item>
 <item><title>Ep Promo Drift</title><guid>promo-drift</guid><enclosure url="http://127.0.0.1/promo-drift.mp3" length="1000" type="audio/mpeg"/></item>
 <item><title>Ep Promo Replace</title><guid>promo-replace</guid><enclosure url="http://127.0.0.1/promo-replace.mp3" length="1000" type="audio/mpeg"/></item>
+<item><title>Ep Partial</title><guid>partial</guid><enclosure url="http://127.0.0.1/partial.mp3" length="1000" type="audio/mpeg"/></item>
 </channel></rss>"#;
     let feed_server = support::Server::new(move |_req, stream| {
         support::response(stream, 200, "application/rss+xml", feed_xml.as_bytes());
@@ -3615,7 +3616,7 @@ fn podcast_translate_handles_partial_promotion_and_rejects_later_batch_drift() {
             .collect()
     };
 
-    let write_promoting_worker = |name: &str, ep_id: &str, next_json: &serde_json::Value| {
+    let write_replacing_worker = |name: &str, ep_id: &str, next_json: &serde_json::Value| {
         let hash = format!(
             "{:x}",
             <sha2::Sha256 as sha2::Digest>::digest(ep_id.as_bytes())
@@ -3644,9 +3645,12 @@ for line in sys.stdin:
         print(json.dumps({{"ok": True, "version": "1", "pack_id": loaded_pack}}), flush=True)
     elif op == "translate":
         if not promoted and os.path.exists({next_p:?}):
-            os.replace({next_p:?}, {comp_p:?})
-            if os.path.exists({part_p:?}):
-                os.unlink({part_p:?})
+            if {partial}:
+                os.replace({next_p:?}, {part_p:?})
+            else:
+                os.replace({next_p:?}, {comp_p:?})
+                if os.path.exists({part_p:?}):
+                    os.unlink({part_p:?})
             promoted = True
         out = [{{"key": it["key"], "text": "译:" + it["text"]}} for it in req.get("items", [])]
         print(json.dumps({{"ok": True, "version": "1", "pack_id": loaded_pack, "req_id": req.get("req_id"), "items": out}}), flush=True)
@@ -3655,6 +3659,7 @@ for line in sys.stdin:
         break
 '
 "#,
+                partial = u8::from(next_json.get("windows").is_some()),
                 next_p = next_path.to_str().unwrap(),
                 comp_p = complete_path.to_str().unwrap(),
                 part_p = partial_path.to_str().unwrap(),
@@ -3702,7 +3707,7 @@ for line in sys.stdin:
         "end_ms": 16000,
         "segments": segs_ok,
     });
-    let w_ok = write_promoting_worker("worker-promo-ok.sh", &ep_ok, &comp_ok);
+    let w_ok = write_replacing_worker("worker-promo-ok.sh", &ep_ok, &comp_ok);
     let r_ok = radio(dir.path())
         .env("RADIO_TRANSLATE_WORKER", &w_ok)
         .args([
@@ -3763,7 +3768,7 @@ for line in sys.stdin:
         "end_ms": 16000,
         "segments": segs_drift,
     });
-    let w_drift = write_promoting_worker("worker-promo-drift.sh", &ep_drift, &comp_drift);
+    let w_drift = write_replacing_worker("worker-promo-drift.sh", &ep_drift, &comp_drift);
     let r_drift = radio(dir.path())
         .env("RADIO_TRANSLATE_WORKER", &w_drift)
         .args([
@@ -3802,7 +3807,7 @@ for line in sys.stdin:
         "end_ms": 16000,
         "segments": segs_orig,
     });
-    let w_replace = write_promoting_worker("worker-promo-replace.sh", &ep_replace, &comp_replace);
+    let w_replace = write_replacing_worker("worker-promo-replace.sh", &ep_replace, &comp_replace);
     let r_replace = radio(dir.path())
         .env("RADIO_TRANSLATE_WORKER", &w_replace)
         .args([
@@ -3822,6 +3827,54 @@ for line in sys.stdin:
     let r_replace_j: serde_json::Value = serde_json::from_slice(&r_replace.stdout).unwrap();
     assert_eq!(r_replace_j["ok"], false);
     assert_eq!(r_replace_j["error"]["code"], "podcast_failed");
+
+    // A partial may be compacted or restarted without ever creating a complete file.
+    let ep = find_ep("Ep Partial");
+    let url = "http://127.0.0.1/partial.mp3";
+    for (language, drift, allowed) in [
+        ("zh", false, false),
+        ("en", true, false),
+        ("en", false, true),
+    ] {
+        seed_partial(&ep, url, &segs_orig);
+        let next = serde_json::json!({
+            "version": 2, "windows": [0, 1],
+            "media": {"url": url, "bytes": 1000, "duration_ms": null},
+            "source": format!("sensevoice-small-int8:{language}:8:v3"),
+            "end_ms": null, "segments": make_segs(drift),
+        });
+        let worker = write_replacing_worker("worker-partial.sh", &ep, &next);
+        let result = radio(dir.path())
+            .env("RADIO_TRANSLATE_WORKER", worker)
+            .args([
+                "--json-v2",
+                "podcast",
+                "transcript",
+                &ep,
+                "--translate",
+                "--translation-direction",
+                "en-zh",
+            ])
+            .output()
+            .unwrap();
+        let as_json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(result.status.success(), allowed, "{as_json}");
+        if allowed {
+            assert_eq!(as_json["data"]["translation_status"], "complete");
+        } else {
+            assert_eq!(as_json["error"]["code"], "podcast_failed");
+            let db =
+                rusqlite::Connection::open(dir.path().join("translation/cache.sqlite3")).unwrap();
+            let written: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM translation_entries WHERE item_hash=?1",
+                    [radio_cli::translate::cache::item_hash(&ep)],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(written, 0);
+        }
+    }
 }
 
 #[cfg(unix)]

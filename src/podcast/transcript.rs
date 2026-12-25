@@ -435,65 +435,124 @@ fn current_episode(store: &Store, episode: &Episode) -> Result<Episode> {
     Ok(fresh)
 }
 
-fn verify_episode_transcript_source_locked(
+fn translation_input(
+    config: &Config,
+    episode: &Episode,
+    confirmed_media: bool,
+    source: &str,
+    version: &str,
+    allow_unflushed_asr: bool,
+) -> Result<Option<crate::transcript::TranscriptInput>> {
+    let changed = || error(crate::t!("podcast_subtitle_changed"));
+    let input = match inspect_cached_detailed(config, episode)? {
+        DiskCacheState::Matched(input) => input,
+        state => {
+            // A previous enclosure can leave its files behind. Only the store
+            // can confirm which media is current in that case.
+            ensure!(source == "local-asr", changed());
+            ensure!(
+                confirmed_media || matches!(state, DiskCacheState::Absent),
+                changed()
+            );
+            match super::progressive::inspect_partial_detailed(config, episode)? {
+                DiskCacheState::Matched(input) => input,
+                state => {
+                    ensure!(
+                        confirmed_media || matches!(state, DiskCacheState::Absent),
+                        changed()
+                    );
+                    ensure!(allow_unflushed_asr, changed());
+                    return Ok(None);
+                }
+            }
+        }
+    };
+    ensure!(input.source_version_tag() == version, changed());
+    Ok(Some(input))
+}
+
+// CLI callers already have a store. The TUI opens its reader on the worker thread.
+fn translation_episode(
     config: &Config,
     store: Option<&Store>,
     episode: &Episode,
-    expected_source: &str,
-    expected_source_version: &str,
-    allow_unflushed_asr: bool,
-) -> Result<()> {
-    // A feed refresh can remove a transcript URL without changing the audio.
-    // Resolve disk captions against the current feed, even for a paused TUI.
-    let fresh = store.map(|s| current_episode(s, episode)).transpose()?;
-    let episode = fresh.as_ref().unwrap_or(episode);
-    match inspect_cached_detailed(config, episode)? {
-        DiskCacheState::Matched(complete) => {
-            ensure!(
-                complete.source_version_tag() == expected_source_version,
-                error(crate::t!("podcast_subtitle_changed"))
-            );
+) -> Result<Option<Episode>> {
+    if let Some(store) = store {
+        return current_episode(store, episode).map(Some);
+    }
+    let db = config.data_dir.join("radio.db");
+    if !db.try_exists()? {
+        return Ok(None);
+    }
+    current_episode(&Store::open_reader(&db)?, episode).map(Some)
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct CaptionFiles {
+    complete: Option<crate::transcript::AudioFileStamp>,
+    partial: Option<crate::transcript::AudioFileStamp>,
+}
+
+impl CaptionFiles {
+    pub(crate) fn read(config: &Config, episode: &Episode) -> Result<Self> {
+        let file = path(config, episode);
+        Ok(Self {
+            complete: crate::transcript::stat_audio_file(&file)?,
+            partial: crate::transcript::stat_audio_file(&file.with_extension("partial.json"))?,
+        })
+    }
+
+    /// Appending another window or promoting a checkpoint is safe if the
+    /// original cues are still present. Never advance the stamp after verifying
+    /// only the first batch of a multi-batch page.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify<'a>(
+        &mut self,
+        config: &Config,
+        store: Option<&Store>,
+        episode: &Episode,
+        source: &str,
+        version: &str,
+        active: bool,
+        keys: impl Iterator<Item = (u64, &'a str)>,
+    ) -> Result<()> {
+        let fresh = translation_episode(config, store, episode)?;
+        let current = fresh.as_ref().unwrap_or(episode);
+        let files = Self::read(config, current)?;
+        if *self == files && current.transcripts == episode.transcripts {
             return Ok(());
         }
-        DiskCacheState::MediaMismatch => {
-            // Only allow bypassing a media-mismatched complete cache when the
-            // podcast store authoritatively confirms `episode` holds the current
-            // media and this is a local-asr session; still validate `.partial.json`
-            // below so an existing partial cache is never skipped.
+        if let Some(input) =
+            translation_input(config, current, fresh.is_some(), source, version, active)?
+        {
+            // A running TUI can publish cues before the current window is
+            // committed. Only exempt those outside the checkpoint's coverage.
+            let ranges = &input.covered_ranges_ms;
+            let mut missing: std::collections::HashSet<_> = keys
+                .filter(|(ms, _)| {
+                    if !active || input.coverage == "complete" {
+                        return true;
+                    }
+                    let i = ranges.partition_point(|range| range[1] <= *ms);
+                    ranges.get(i).is_some_and(|range| range[0] <= *ms)
+                })
+                .map(|(_, key)| key)
+                .collect();
+            for cue in input.segments {
+                if missing.is_empty() {
+                    break;
+                }
+                missing.remove(
+                    crate::translate::cue_key(cue.start_ms, cue.end_ms, &cue.text).as_str(),
+                );
+            }
             ensure!(
-                fresh.is_some() && expected_source == "local-asr",
+                missing.is_empty(),
                 error(crate::t!("podcast_subtitle_changed"))
             );
         }
-        DiskCacheState::Absent => {
-            ensure!(
-                expected_source == "local-asr",
-                error(crate::t!("podcast_subtitle_changed"))
-            );
-        }
-    }
-    match super::progressive::inspect_partial_detailed(config, episode)? {
-        DiskCacheState::Matched(partial) => {
-            ensure!(
-                partial.source_version_tag() == expected_source_version,
-                error(crate::t!("podcast_subtitle_changed"))
-            );
-            Ok(())
-        }
-        DiskCacheState::MediaMismatch => {
-            ensure!(
-                fresh.is_some() && allow_unflushed_asr,
-                error(crate::t!("podcast_subtitle_changed"))
-            );
-            Ok(())
-        }
-        DiskCacheState::Absent => {
-            ensure!(
-                allow_unflushed_asr,
-                error(crate::t!("podcast_subtitle_changed"))
-            );
-            Ok(())
-        }
+        *self = files;
+        Ok(())
     }
 }
 
@@ -537,14 +596,12 @@ pub(crate) fn try_start_episode_translation(
     if !try_acquire_shared_lock(&lock_file)? {
         anyhow::bail!(DomainError::new(ErrorCode::SubtitleBusy));
     }
-    let db = config.data_dir.join("radio.db");
-    let reader = (store.is_none() && db.try_exists()?)
-        .then(|| Store::open_reader(&db))
-        .transpose()?;
-    verify_episode_transcript_source_locked(
+    // A feed refresh can remove a transcript URL without changing the audio.
+    let fresh = translation_episode(config, store, episode)?;
+    translation_input(
         config,
-        store.or(reader.as_ref()),
-        episode,
+        fresh.as_ref().unwrap_or(episode),
+        fresh.is_some(),
         expected_source,
         expected_source_version,
         allow_unflushed_asr,
@@ -594,9 +651,12 @@ pub(crate) fn query_or_transcribe(
     } else {
         false
     };
+    // Capture before loading so a replacement between read and stat is visible.
+    let mut files = query
+        .translate
+        .then(|| CaptionFiles::read(config, &episode))
+        .transpose()?;
     let loaded = load_detailed(config, &episode, stop)?;
-    let cache_path = path(config, &episode);
-    let mut verified_complete_stamp = crate::transcript::stat_audio_file(&cache_path)?;
     let loaded_source = loaded.as_ref().map_or("episode", |l| l.source);
     let sample_owned: Vec<String> = loaded
         .as_ref()
@@ -615,12 +675,16 @@ pub(crate) fn query_or_transcribe(
     if mode != crate::config::SubtitleTranslationMode::Off {
         let media_fp = crate::translate::cache::episode_media_fingerprint(&episode);
         let sv = source_version.unwrap_or_else(|| "episode:-:-".into());
-        let expected_sv = sv.clone();
-        let page_cue_keys: Vec<String> = page
+        let page_cue_keys: Vec<_> = page
             .items
             .iter()
             .filter(|c| !crate::translate::should_skip_translation(&c.text))
-            .map(|c| crate::translate::cue_key(c.start_ms, c.end_ms, &c.text))
+            .map(|c| {
+                (
+                    c.start_ms,
+                    crate::translate::cue_key(c.start_ms, c.end_ms, &c.text),
+                )
+            })
             .collect();
         let sample_refs: Vec<&str> = sample_owned.iter().map(String::as_str).collect();
         crate::transcript::apply_page_translation(
@@ -641,7 +705,7 @@ pub(crate) fn query_or_transcribe(
                             Some(store),
                             &episode,
                             loaded_source,
-                            &expected_sv,
+                            &sv,
                             &media_fp,
                             false,
                             stop,
@@ -659,33 +723,16 @@ pub(crate) fn query_or_transcribe(
                 })
             },
             || {
-                let fresh = current_episode(store, &episode)?;
-                let current_stamp = crate::transcript::stat_audio_file(&cache_path)?;
-                if current_stamp != verified_complete_stamp
-                    || fresh.transcripts != episode.transcripts
-                {
-                    // Complete cache stamp changed (e.g. normal `.partial.json` -> complete
-                    // promotion or concurrent rewrite): verify actual source version and every
-                    // translatable cue in this page before updating the fast-path stamp.
-                    let DiskCacheState::Matched(complete) =
-                        inspect_cached_detailed(config, &fresh)?
-                    else {
-                        anyhow::bail!(error(crate::t!("podcast_subtitle_changed")));
-                    };
-                    ensure!(
-                        complete.source_version_tag() == expected_sv,
-                        error(crate::t!("podcast_subtitle_changed"))
-                    );
-                    let complete_keys: std::collections::HashSet<String> = complete
-                        .segments
-                        .iter()
-                        .map(|s| crate::translate::cue_key(s.start_ms, s.end_ms, &s.text))
-                        .collect();
-                    ensure!(
-                        page_cue_keys.iter().all(|k| complete_keys.contains(k)),
-                        error(crate::t!("podcast_subtitle_changed"))
-                    );
-                    verified_complete_stamp = current_stamp;
+                if let Some(files) = &mut files {
+                    files.verify(
+                        config,
+                        Some(store),
+                        &episode,
+                        loaded_source,
+                        &sv,
+                        false,
+                        page_cue_keys.iter().map(|(ms, k)| (*ms, k.as_str())),
+                    )?;
                 }
                 Ok(())
             },
@@ -1057,6 +1104,46 @@ mod tests {
         let partial = full.with_extension("partial.json");
         fs::write(&partial, b"{broken-partial").unwrap();
         assert!(load_detailed(&config, &episode, &stop).is_err());
+    }
+
+    #[test]
+    fn live_translation_checks_flushed_windows_and_allows_pending_cues() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.language = "en".into();
+        let episode = Episode {
+            id: "live".into(),
+            ..Default::default()
+        };
+        let mut files = CaptionFiles::read(&config, &episode).unwrap();
+        let sv = crate::translate::cache::source_version_tag("local-asr", Some("en"), "local-asr");
+        let first = crate::translate::cue_key(1000, 2000, "Hello");
+        let next = crate::translate::cue_key(16000, 17000, "Next");
+        let mut validate = || {
+            files.verify(
+                &config,
+                None,
+                &episode,
+                "local-asr",
+                &sv,
+                true,
+                [(1000, first.as_str()), (16000, next.as_str())].into_iter(),
+            )
+        };
+        let segments = parse(b"00:01.000 --> 00:02.000\nHello").unwrap();
+        let path = super::super::progressive::test_hooks::write_and_append_checkpoint(
+            &config,
+            &episode,
+            &[(0, None, segments)],
+        )
+        .unwrap();
+        validate().unwrap();
+        // The next cue is now covered but the recognizer changed its text.
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        let updated = parse(b"00:16.000 --> 00:17.000\nChanged").unwrap();
+        writeln!(file, "{}", serde_json::json!([1, null, updated])).unwrap();
+        assert!(validate().is_err());
     }
 
     #[test]

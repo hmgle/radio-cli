@@ -408,6 +408,7 @@ pub fn upsert_entries(
         pack_id,
         entries,
         &AtomicBool::new(false),
+        || Ok(()),
     )
 }
 
@@ -422,12 +423,15 @@ pub(crate) fn upsert_entries_cancellable(
     pack_id: PackId,
     entries: &[(String, String)],
     stop: &AtomicBool,
+    mut verify: impl FnMut() -> Result<()>,
 ) -> Result<bool> {
     if entries.is_empty() {
         return Ok(true);
     }
     retry_write(stop, || {
         let mut conn = open_readwrite(config, WRITE_POLL)?;
+        // Recheck after a contended open and before taking the write transaction.
+        verify()?;
         let hash = item_hash(item_id);
         let model_version = models::lookup_spec(pack_id).version;
         let now = now_secs();
