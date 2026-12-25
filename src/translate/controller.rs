@@ -135,7 +135,8 @@ struct ActiveJob {
     job_gen: u64,
     cancel: Arc<AtomicBool>,
     entries: SharedTranslations,
-    episode_id: String,
+    episode: crate::podcast::Episode,
+    source: String,
     media_fp: String,
     source_version: String,
     db_epoch: Option<i64>,
@@ -339,7 +340,8 @@ struct PendingStart {
     cancel: Arc<AtomicBool>,
     entries: SharedTranslations,
     config: Config,
-    episode_id: String,
+    episode: crate::podcast::Episode,
+    source: String,
     media_fp: String,
     source_version: String,
     direction: SubtitleTranslationDirection,
@@ -585,7 +587,7 @@ fn prepare_job_off_thread(
     let cached = match cache::load_entries_for_keys(
         &start.config,
         "episode",
-        &start.episode_id,
+        &start.episode.id,
         &start.media_fp,
         Some(&start.source_version),
         pack,
@@ -645,7 +647,8 @@ fn prepare_job_off_thread(
             job_gen,
             cancel,
             entries: start.entries,
-            episode_id: start.episode_id,
+            episode: start.episode,
+            source: start.source,
             media_fp: start.media_fp,
             source_version: start.source_version,
             db_epoch: None,
@@ -677,7 +680,8 @@ fn prepare_job_off_thread(
         job_gen,
         cancel,
         entries: start.entries,
-        episode_id: start.episode_id,
+        episode: start.episode,
+        source: start.source,
         media_fp: start.media_fp,
         source_version: start.source_version,
         db_epoch: None,
@@ -761,12 +765,12 @@ fn ensure_job_ready_for_inference(
     }
 
     if job.db_epoch.is_none() {
-        match cache::prepare_item(
+        match crate::podcast::transcript::prepare_episode_translation_epoch(
             &job.config,
-            "episode",
-            &job.episode_id,
-            &job.media_fp,
+            &job.episode,
+            &job.source,
             &job.source_version,
+            &job.media_fp,
         ) {
             Ok(ep) => job.db_epoch = Some(ep),
             Err(err) => {
@@ -1079,7 +1083,7 @@ fn run_worker_loop(
                     match cache::upsert_entries(
                         &job.config,
                         "episode",
-                        &job.episode_id,
+                        &job.episode.id,
                         &job.media_fp,
                         &job.source_version,
                         db_epoch,
@@ -1396,7 +1400,8 @@ impl Controller {
                 cancel,
                 entries,
                 config: config.clone(),
-                episode_id: episode.id.clone(),
+                episode: episode.clone(),
+                source: src.to_owned(),
                 media_fp,
                 source_version,
                 direction,
@@ -1480,6 +1485,7 @@ pub fn translate_page_cues(
     direction: SubtitleTranslationDirection,
     allow_translate: bool,
     stop: &AtomicBool,
+    prepare_epoch: impl FnOnce() -> Result<i64>,
     mut verify_before_commit: impl FnMut() -> Result<()>,
 ) -> Result<PageTranslationResult> {
     let sample_texts: Vec<&str> = if all_sample_texts.is_empty() {
@@ -1559,14 +1565,7 @@ pub fn translate_page_cues(
     crate::error::check_cancelled(stop)?;
     let (paths, _res_lock) = models::resolve_model_paths(config, pack)?;
     let _inf_lock = models::acquire_inference(config)?;
-    verify_before_commit()?;
-    let db_epoch = cache::prepare_item(
-        config,
-        item_kind,
-        item_id,
-        media_fingerprint,
-        source_version,
-    )?;
+    let db_epoch = prepare_epoch()?;
 
     let mut client = WorkerClient::new();
     for chunk in missing.chunks(BATCH_SIZE) {
@@ -1648,7 +1647,11 @@ mod tests {
             job_gen: 1,
             cancel: Arc::new(AtomicBool::new(false)),
             entries: shared.clone(),
-            episode_id: "ep".into(),
+            episode: crate::podcast::Episode {
+                id: "ep".into(),
+                ..Default::default()
+            },
+            source: "local-asr".into(),
             media_fp: "fp".into(),
             source_version: "sv".into(),
             db_epoch: Some(1),
@@ -1788,7 +1791,7 @@ for line in sys.stdin:
             &ep_a,
             true,
             &hist_a,
-            Some("import"),
+            Some("local-asr"),
             Some("en"),
             None,
             false,
@@ -1800,7 +1803,7 @@ for line in sys.stdin:
             &ep_b,
             true,
             &hist_b,
-            Some("import"),
+            Some("local-asr"),
             Some("zh"),
             None,
             false,
@@ -1812,7 +1815,7 @@ for line in sys.stdin:
             2,
             &ep_b,
             &hist_b,
-            Some("import"),
+            Some("local-asr"),
             Some("zh"),
             Duration::from_secs(3),
             |s| s.status == TranslationStatus::ModelMissing(PackId::ZhEn)
@@ -1826,7 +1829,7 @@ for line in sys.stdin:
             &ep_b,
             true,
             &hist_b,
-            Some("import"),
+            Some("local-asr"),
             Some("zh"),
             None,
             false,
@@ -1846,7 +1849,7 @@ for line in sys.stdin:
             &ep_b,
             true,
             &hist_b,
-            Some("import"),
+            Some("local-asr"),
             Some("zh"),
             None,
             false,
@@ -1857,7 +1860,7 @@ for line in sys.stdin:
             3,
             &ep_b,
             &hist_b,
-            Some("import"),
+            Some("local-asr"),
             Some("zh"),
             Duration::from_secs(3),
             |s| s.status == TranslationStatus::ModelMissing(PackId::ZhEn)
@@ -1868,7 +1871,7 @@ for line in sys.stdin:
             &ep_b,
             true,
             &hist_b,
-            Some("import"),
+            Some("local-asr"),
             Some("zh"),
             None,
             false,
@@ -2034,7 +2037,7 @@ for line in sys.stdin:
             &ep_new,
             true,
             &hist,
-            Some("import"),
+            Some("local-asr"),
             Some("en"),
             None,
             false,
@@ -2054,7 +2057,7 @@ for line in sys.stdin:
             &ep_other,
             true,
             &hist,
-            Some("import"),
+            Some("local-asr"),
             Some("en"),
             None,
             false,
@@ -2083,5 +2086,123 @@ for line in sys.stdin:
         );
 
         let _ = lock_conn.execute_batch("ROLLBACK;");
+    }
+
+    #[test]
+    fn stale_tui_import_snapshot_never_wipes_newer_cli_import_translations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.translation.mode = SubtitleTranslationMode::Bilingual;
+        seed_sparse_pack(&config, PackId::EnZh);
+
+        let ep = crate::podcast::Episode {
+            id: "ep-stale-tui".into(),
+            url: "https://example.test/stale.mp3".into(),
+            ..Default::default()
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // 1. Import version A (two English cues) and snapshot its history & source_revision as an open TUI would hold.
+        let vtt_a = dir.path().join("a.vtt");
+        std::fs::write(
+            &vtt_a,
+            "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nShared first English line.\n\n00:00:04.000 --> 00:00:06.000\nOld second English line.\n",
+        )
+        .unwrap();
+        let loaded_a = crate::podcast::transcript::save(
+            &config,
+            &ep,
+            "import".into(),
+            crate::podcast::transcript::parse(&std::fs::read(&vtt_a).unwrap()).unwrap(),
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(loaded_a.len(), 2);
+        let detailed_a = crate::podcast::transcript::load_detailed(&config, &ep, &stop)
+            .unwrap()
+            .unwrap();
+        let hist_a: Arc<VecDeque<Segment>> = Arc::new(detailed_a.segments.into());
+        let rev_a = detailed_a.source_revision.clone().unwrap();
+
+        // 2. CLI imports version B (same cue 1, changed cue 2) and caches B's translations in SQLite.
+        let vtt_b = dir.path().join("b.vtt");
+        std::fs::write(
+            &vtt_b,
+            "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nShared first English line.\n\n00:00:04.000 --> 00:00:06.000\nUpdated second English line.\n",
+        )
+        .unwrap();
+        crate::podcast::transcript::save(
+            &config,
+            &ep,
+            "import".into(),
+            crate::podcast::transcript::parse(&std::fs::read(&vtt_b).unwrap()).unwrap(),
+            &stop,
+        )
+        .unwrap();
+        let detailed_b = crate::podcast::transcript::load_detailed(&config, &ep, &stop)
+            .unwrap()
+            .unwrap();
+        let fp = cache::episode_media_fingerprint(&ep);
+        let sv_b = detailed_b.source_version_tag();
+        let ep_b = crate::podcast::transcript::prepare_episode_translation_epoch(
+            &config, &ep, "import", &sv_b, &fp,
+        )
+        .unwrap();
+        let k_b1 = cue_key(1_000, 3_000, "Shared first English line.");
+        let k_b2 = cue_key(4_000, 6_000, "Updated second English line.");
+        assert!(
+            cache::upsert_entries(
+                &config,
+                "episode",
+                &ep.id,
+                &fp,
+                &sv_b,
+                ep_b,
+                PackId::EnZh,
+                &[(k_b1.clone(), "译B1".into()), (k_b2.clone(), "译B2".into()),],
+            )
+            .unwrap()
+        );
+
+        // 3. Stale TUI holding version A starts translation AFTER B is already imported and translated.
+        let mut stale_tui =
+            Controller::with_worker_factory_for_test(|| make_delayed_worker(10, "旧译"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            stale_tui.update_episode(
+                &config,
+                1,
+                &ep,
+                true,
+                &hist_a,
+                Some("import"),
+                None,
+                Some(rev_a.as_str()),
+                false,
+            );
+            if matches!(stale_tui.snapshot.status, TranslationStatus::Failed(_)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            matches!(stale_tui.snapshot.status, TranslationStatus::Failed(_)),
+            "stale TUI must fail instead of rolling back B, got {:?}",
+            stale_tui.snapshot.status
+        );
+
+        // 4. Version B's cached translations in SQLite MUST remain completely intact!
+        let still_b = cache::load_entries_for_keys(
+            &config,
+            "episode",
+            &ep.id,
+            &fp,
+            Some(&sv_b),
+            PackId::EnZh,
+            &[k_b1.as_str(), k_b2.as_str()],
+        )
+        .unwrap();
+        assert_eq!(still_b.get(&k_b1).map(String::as_str), Some("译B1"));
+        assert_eq!(still_b.get(&k_b2).map(String::as_str), Some("译B2"));
     }
 }

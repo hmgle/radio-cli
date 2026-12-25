@@ -560,6 +560,7 @@ pub(crate) fn apply_page_translation(
     page: &mut TranscriptPage,
     query: &TranscriptQuery,
     stop: &Arc<AtomicBool>,
+    prepare_epoch: impl FnOnce() -> Result<i64>,
     verify_before_commit: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     let mode = query.effective_translation_mode(config)?;
@@ -583,6 +584,7 @@ pub(crate) fn apply_page_translation(
         direction,
         query.translate,
         stop,
+        prepare_epoch,
         verify_before_commit,
     )?;
     page.translation_pack = result.pack.map(|p| p.as_str());
@@ -649,6 +651,17 @@ pub(crate) fn query_recording_transcript(
             None
         };
         let audio_path = Path::new(&record.path);
+        let validate_recording = || -> Result<()> {
+            let fresh = store.recording(&record.id)?;
+            if matches!(fresh.status.as_str(), "recording" | "finalizing") || fresh.recovery_pending
+            {
+                bail!(DomainError::new(ErrorCode::RecordingInUse));
+            }
+            if let Some(expected) = &stamp {
+                ensure_audio_unchanged(audio_path, expected)?;
+            }
+            Ok(())
+        };
         apply_page_translation(
             config,
             "recording",
@@ -660,17 +673,16 @@ pub(crate) fn query_recording_transcript(
             query,
             stop,
             || {
-                let fresh = store.recording(&record.id)?;
-                if matches!(fresh.status.as_str(), "recording" | "finalizing")
-                    || fresh.recovery_pending
-                {
-                    bail!(DomainError::new(ErrorCode::RecordingInUse));
-                }
-                if let Some(expected) = &stamp {
-                    ensure_audio_unchanged(audio_path, expected)?;
-                }
-                Ok(())
+                validate_recording()?;
+                crate::translate::cache::prepare_item(
+                    config,
+                    "recording",
+                    &record.id,
+                    &media_fp,
+                    &sv,
+                )
             },
+            validate_recording,
         )?;
     }
     Ok(page)
@@ -802,7 +814,7 @@ fn format_timestamp(ms: u64, decimal: char) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct AudioFileStamp {
+pub(crate) struct AudioFileStamp {
     size_bytes: u64,
     mtime_ns: i128,
     #[cfg(unix)]
@@ -811,7 +823,7 @@ struct AudioFileStamp {
     ino: u64,
 }
 
-fn stat_audio_file(path: &Path) -> Result<Option<AudioFileStamp>> {
+pub(crate) fn stat_audio_file(path: &Path) -> Result<Option<AudioFileStamp>> {
     let meta = match fs::metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),

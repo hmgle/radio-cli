@@ -151,7 +151,7 @@ pub(super) enum OverwritePolicy {
     PreserveAny,
 }
 
-pub(super) fn save(
+pub(crate) fn save(
     config: &Config,
     episode: &Episode,
     source: String,
@@ -402,14 +402,60 @@ pub(super) fn has_complete_or_imported(config: &Config, episode: &Episode) -> Re
     Ok(cached_detailed(config, episode)?.is_some())
 }
 
-fn current_on_disk_source_version(config: &Config, episode: &Episode) -> Result<Option<String>> {
-    if let Some(loaded) = cached_detailed(config, episode)? {
-        return Ok(Some(loaded.source_version_tag()));
+/// Verifies that the episode's current on-disk transcript still matches
+/// `(expected_source, expected_source_version)` under a short shared episode
+/// transcript lock (coordinating with `save_detailed_with_end`'s exclusive
+/// lock) before registering/obtaining the SQLite translation write epoch.
+///
+/// Never holds the lock across translation inference. Allows in-memory
+/// progressive `"local-asr"` before its first `.partial.json` flushes to disk,
+/// provided no complete/imported caption cache exists on disk.
+pub(crate) fn prepare_episode_translation_epoch(
+    config: &Config,
+    episode: &Episode,
+    expected_source: &str,
+    expected_source_version: &str,
+    media_fp: &str,
+) -> Result<i64> {
+    let p = path(config, episode);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
     }
-    if let Some(loaded) = super::progressive::load_partial_detailed(config, episode)? {
-        return Ok(Some(loaded.source_version_tag()));
-    }
-    Ok(None)
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(p.with_extension("lock"))?;
+    lock_file.lock_shared()?;
+    let res = (|| {
+        if let Some(complete) = cached_detailed(config, episode)? {
+            ensure!(
+                complete.source_version_tag() == expected_source_version,
+                error(crate::t!("podcast_subtitle_changed"))
+            );
+        } else if expected_source == "local-asr" {
+            if let Some(partial) = super::progressive::load_partial_detailed(config, episode)? {
+                ensure!(
+                    partial.source_version_tag() == expected_source_version,
+                    error(crate::t!("podcast_subtitle_changed"))
+                );
+            }
+            // Progressive ASR with no on-disk file yet: allowed since no complete cache exists.
+        } else {
+            // Imported or feed captions must exist on disk and match the expected version.
+            return Err(error(crate::t!("podcast_subtitle_changed")));
+        }
+        crate::translate::cache::prepare_item(
+            config,
+            "episode",
+            &episode.id,
+            media_fp,
+            expected_source_version,
+        )
+    })();
+    let _ = fs2::FileExt::unlock(&lock_file);
+    res
 }
 
 pub(crate) fn query_or_transcribe(
@@ -429,6 +475,9 @@ pub(crate) fn query_or_transcribe(
         false
     };
     let loaded = load_detailed(config, &episode, stop)?;
+    let cache_path = path(config, &episode);
+    let initial_complete_stamp = crate::transcript::stat_audio_file(&cache_path)?;
+    let loaded_source = loaded.as_ref().map_or("episode", |l| l.source);
     let sample_owned: Vec<String> = loaded
         .as_ref()
         .map(|l| l.segments.iter().take(80).map(|s| s.text.clone()).collect())
@@ -464,9 +513,22 @@ pub(crate) fn query_or_transcribe(
                     fresh.media() == episode.media(),
                     error(crate::t!("podcast_subtitle_changed"))
                 );
+                prepare_episode_translation_epoch(
+                    config,
+                    &fresh,
+                    loaded_source,
+                    &expected_sv,
+                    &media_fp,
+                )
+            },
+            || {
+                let fresh = store.podcast_episode(&episode.id)?;
                 ensure!(
-                    current_on_disk_source_version(config, &fresh)?.as_deref()
-                        == Some(expected_sv.as_str()),
+                    fresh.media() == episode.media(),
+                    error(crate::t!("podcast_subtitle_changed"))
+                );
+                ensure!(
+                    crate::transcript::stat_audio_file(&cache_path)? == initial_complete_stamp,
                     error(crate::t!("podcast_subtitle_changed"))
                 );
                 Ok(())
