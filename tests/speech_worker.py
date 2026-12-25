@@ -639,6 +639,94 @@ class Queues(unittest.TestCase):
         )
         self.assertEqual(f"{zh_left[2]}{zh_right[2]}", "欢迎收听我们的播客。")
 
+    def test_single_sided_and_low_evidence_canonical_boundary_alignment(self):
+        # 1) canon_left empty while speech starts well before B (long-1500 pattern):
+        # must anchor on canon_right rather than discarding [B-1s, B).
+        left_toks = ["Good", " morning", " everyone", ",", " welcome", " to", " our", " podcast", "."]
+        left_ts = [0.06, 0.30, 0.66, 0.96, 1.20, 1.56, 1.74, 1.98, 2.22]  # base 13734ms
+        right_toks = ["Everyone", ",", " welcome", " to", " our", " podcast", " today", "."]
+        right_ts = [0.18, 0.54, 0.72, 1.14, 1.32, 1.62, 2.40, 2.60]  # base 14198ms
+        canon_right = [
+            (0, 1, 14960, 15020, "welcomel"),
+            (1, 2, 15320, 15320, "to"),
+            (2, 3, 15440, 15440, "our"),
+            (3, 4, 15680, 15680, "podcast"),
+        ]
+        canon = ([], canon_right)
+        left = worker.clip_tokens_to_window(
+            13734, 16000, "Good morning everyone, welcome to our podcast.",
+            left_toks, left_ts, 0, 15000,
+            boundary_resolver=lambda _b: canon, total_ms=16000,
+        )
+        right = worker.clip_tokens_to_window(
+            14198, 17000, "Everyone, welcome to our podcast today.",
+            right_toks, right_ts, 15000, 30000,
+            boundary_resolver=lambda _b: canon, total_ms=31000,
+        )
+        self.assertEqual(left[2], "Good morning everyone,")
+        self.assertEqual(right[2], "welcome to our podcast today.")
+
+        # 2) Symmetric canon_right empty while speech continues past B:
+        # must anchor on canon_left rather than discarding [B, B+1s).
+        canon_left_only = (
+            [
+                (0, 1, 14380, 14380, "everyone"),
+                (1, 2, 14920, 14920, "welcome"),
+            ],
+            [],
+        )
+        sym_left = worker.clip_tokens_to_window(
+            13734, 16000, "Good morning everyone, welcome to our podcast.",
+            left_toks, left_ts, 0, 15000,
+            boundary_resolver=lambda _b: canon_left_only, total_ms=16000,
+        )
+        sym_right = worker.clip_tokens_to_window(
+            14198, 17000, "Everyone, welcome to our podcast today.",
+            right_toks, right_ts, 15000, 30000,
+            boundary_resolver=lambda _b: canon_left_only, total_ms=31000,
+        )
+        self.assertEqual(sym_left[2], "Good morning everyone, welcome")
+        self.assertEqual(sym_right[2], "to our podcast today.")
+
+        # 3) Repeated words with single-sided canonical anchor + bidirectional jitter.
+        rep_toks = ["go", " go", " go", " go"]
+        rep_base = [0.20, 0.60, 1.05, 1.45]  # base 14000ms -> 14200, 14600, 15050, 15450
+        for canon_rep in [
+            ([], [(0, 1, 15050, 15050, "go"), (1, 2, 15450, 15450, "go")]),
+            ([(0, 1, 14200, 14200, "go"), (1, 2, 14600, 14600, "go")], []),
+        ]:
+            r_left = worker.clip_tokens_to_window(
+                14000, 16000, "go go go go", rep_toks,
+                [t + 0.08 for t in rep_base], 0, 15000,
+                boundary_resolver=lambda _b: canon_rep, total_ms=16000,
+            )
+            r_right = worker.clip_tokens_to_window(
+                14000, 16000, "go go go go", rep_toks,
+                [max(0.0, t - 0.08) for t in rep_base], 15000, 30000,
+                boundary_resolver=lambda _b: canon_rep, total_ms=31000,
+            )
+            self.assertEqual(f"{r_left[2]} {r_right[2]}", "go go go go")
+
+        # 4) Insufficient / unmatchable canonical evidence falls back conservatively to boundary_ms
+        # instead of discarding a full second of speech.
+        for bad_canon in [
+            ([], [(0, 1, 15100, 15100, "zzz"), (1, 2, 15400, 15400, "qqq")]),
+            ([(0, 1, 14800, 14800, "zzz")], []),
+            ([(0, 1, 14800, 14800, "zzz")], [(1, 2, 15200, 15200, "qqq")]),
+        ]:
+            fb_left = worker.clip_tokens_to_window(
+                13734, 16000, "Good morning everyone, welcome to our podcast.",
+                left_toks, left_ts, 0, 15000,
+                boundary_resolver=lambda _b: bad_canon, total_ms=16000,
+            )
+            fb_right = worker.clip_tokens_to_window(
+                14198, 17000, "Everyone, welcome to our podcast today.",
+                right_toks, right_ts, 15000, 30000,
+                boundary_resolver=lambda _b: bad_canon, total_ms=31000,
+            )
+            self.assertEqual(fb_left[2], "Good morning everyone, welcome")
+            self.assertEqual(fb_right[2], "to our podcast today.")
+
 
 if __name__ == "__main__":
     unittest.main()

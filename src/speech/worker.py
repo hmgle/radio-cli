@@ -209,29 +209,89 @@ def _extract_word_spans(start_ms, end_ms, raw_text, tokens, timestamps):
     return (tok_ms, words)
 
 
+def _word_match_score(w_norm, t_norm, side):
+    if not w_norm or not t_norm:
+        return -40
+    if w_norm == t_norm:
+        return 100
+    if min(len(w_norm), len(t_norm)) >= 2:
+        if side == "left" and (w_norm.endswith(t_norm) or t_norm.endswith(w_norm)):
+            return 60
+        if side == "right" and (w_norm.startswith(t_norm) or t_norm.startswith(w_norm)):
+            return 60
+    return -40
+
+
 def _align_boundary_cut(full_words, canon_left, canon_right, boundary_ms, is_left_window):
     """Map the shared canonical boundary split onto full_words cleanly.
 
     Both adjacent windows run the exact same canonical [B-1s, B+1s) slice so
     (canon_left, canon_right) has 0ms jitter between left and right windows.
+    When one canonical side is empty (e.g. due to slice-edge ASR truncation),
+    anchor the split on a reliable sequence match of the non-empty side rather
+    than transferring an entire 1s band; fall back to `boundary_ms` when
+    evidence is insufficient.
     """
     n = len(full_words)
+    fallback = next((i for i, w in enumerate(full_words) if w[3] >= boundary_ms), n)
     if not canon_left and not canon_right:
-        return next((i for i, w in enumerate(full_words) if w[3] >= boundary_ms), n)
+        return fallback
+
     if not canon_left:
-        if is_left_window:
-            return next(
-                (i for i, w in enumerate(full_words) if w[3] >= boundary_ms - BOUNDARY_CONTEXT_MS),
-                n,
-            )
-        return 0
+        right_target = [w[4] for w in canon_right[:3]]
+        anchor_t = canon_right[0][2]
+        best_c = None
+        best_score = (-(10**9), -(10**9))
+        for c in range(0, n):
+            if abs(full_words[c][2] - anchor_t) > 450:
+                continue
+            if full_words[c][3] < boundary_ms - 450:
+                continue
+            if c > 0 and full_words[c - 1][3] > boundary_ms + 450:
+                continue
+            first_score = _word_match_score(full_words[c][4], right_target[0], "right")
+            if first_score <= 0:
+                continue
+            m = min(len(right_target), n - c)
+            score = first_score
+            for k in range(1, m):
+                score += _word_match_score(full_words[c + k][4], right_target[k], "right")
+            min_required = 60 if m == 1 else 100
+            if score < min_required:
+                continue
+            cand = (score, -abs(full_words[c][2] - anchor_t))
+            if cand > best_score:
+                best_score = cand
+                best_c = c
+        return best_c if best_c is not None else fallback
+
     if not canon_right:
-        if is_left_window:
-            return n
-        return next(
-            (i for i, w in enumerate(full_words) if w[3] >= boundary_ms + BOUNDARY_CONTEXT_MS),
-            n,
-        )
+        left_target = [w[4] for w in canon_left[-3:]]
+        anchor_t = canon_left[-1][3]
+        best_c = None
+        best_score = (-(10**9), -(10**9))
+        for c in range(1, n + 1):
+            if abs(full_words[c - 1][3] - anchor_t) > 450:
+                continue
+            if full_words[c - 1][3] > boundary_ms + 450:
+                continue
+            if c < n and full_words[c][2] < boundary_ms - 450:
+                continue
+            first_score = _word_match_score(full_words[c - 1][4], left_target[-1], "left")
+            if first_score <= 0:
+                continue
+            m = min(len(left_target), c)
+            score = first_score
+            for k in range(2, m + 1):
+                score += _word_match_score(full_words[c - k][4], left_target[-k], "left")
+            min_required = 60 if m == 1 else 100
+            if score < min_required:
+                continue
+            cand = (score, -abs(full_words[c - 1][3] - anchor_t))
+            if cand > best_score:
+                best_score = cand
+                best_c = c
+        return best_c if best_c is not None else fallback
 
     left_target = [w[4] for w in canon_left[-3:]]
     right_target = [w[4] for w in canon_right[:3]]
@@ -251,23 +311,9 @@ def _align_boundary_cut(full_words, canon_left, canon_right, boundary_ms, is_lef
 
         score = 0
         for k in range(1, min(len(left_target), c) + 1):
-            w_norm = full_words[c - k][4]
-            t_norm = left_target[-k]
-            if w_norm == t_norm:
-                score += 100
-            elif w_norm and t_norm and (w_norm.endswith(t_norm) or t_norm.endswith(w_norm)):
-                score += 60
-            else:
-                score -= 40
+            score += _word_match_score(full_words[c - k][4], left_target[-k], "left")
         for k in range(0, min(len(right_target), n - c)):
-            w_norm = full_words[c + k][4]
-            t_norm = right_target[k]
-            if w_norm == t_norm:
-                score += 100
-            elif w_norm and t_norm and (w_norm.startswith(t_norm) or t_norm.startswith(w_norm)):
-                score += 60
-            else:
-                score -= 40
+            score += _word_match_score(full_words[c + k][4], right_target[k], "right")
         if not is_left_window and starts_aligned and c == len(canon_left):
             score += 20
         if is_left_window and ends_aligned and (n - c) == len(canon_right):
@@ -278,8 +324,8 @@ def _align_boundary_cut(full_words, canon_left, canon_right, boundary_ms, is_lef
             best_score = cand
             best_c = c
 
-    if best_c is None:
-        return next((i for i, w in enumerate(full_words) if w[3] >= boundary_ms), n)
+    if best_c is None or best_score[0] <= 0:
+        return fallback
     return best_c
 
 
