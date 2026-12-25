@@ -439,7 +439,7 @@ impl Controller {
         config: &Config,
         feed: &crate::engine::timeshift::SyncedAudioFeed,
         buffering: Option<(u64, u64)>,
-        playing: bool,
+        playback_confirmed: bool,
         paused: bool,
         overflow_notice: bool,
         stop: &Arc<AtomicBool>,
@@ -488,10 +488,12 @@ impl Controller {
             self.snapshot.seek(playback_ms, &mut self.intervals);
             return;
         }
-        if (!playing && !paused && buffering.is_none()) || stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) {
             self.cancel();
             self.status(StatusMessage::Waiting);
-            self.snapshot.seek(playback_ms, &mut self.intervals);
+            if playback_confirmed {
+                self.snapshot.seek(playback_ms, &mut self.intervals);
+            }
             return;
         }
 
@@ -621,7 +623,7 @@ impl Controller {
             self.message(status);
         }
 
-        if buffering.is_none() {
+        if playback_confirmed {
             self.release_pending_synced(playback_ms, origin_ms);
             self.snapshot.seek(playback_ms, &mut self.intervals);
         }

@@ -627,8 +627,13 @@ pub(crate) struct PlaybackFeeder {
 }
 
 impl PlaybackFeeder {
-    pub(crate) fn start(ring: Arc<SharedRing>, origin_frame: u64, mut stdin: ChildStdin) -> Self {
-        let paused = Arc::new(AtomicBool::new(false));
+    pub(crate) fn start(
+        ring: Arc<SharedRing>,
+        origin_frame: u64,
+        mut stdin: ChildStdin,
+        initial_paused: bool,
+    ) -> Self {
+        let paused = Arc::new(AtomicBool::new(initial_paused));
         let cursor = Arc::new(AtomicU64::new(origin_frame));
         let overflowed = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));

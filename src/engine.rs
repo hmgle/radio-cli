@@ -687,7 +687,7 @@ impl Engine {
                 &session.config,
                 &state.feed,
                 state.buffering,
-                playing,
+                state.playback_confirmed,
                 paused,
                 state.overflow_notice,
                 &session.stop,
@@ -808,11 +808,15 @@ impl Engine {
         self.playback.pause(&mut self.session)
     }
     pub fn mute(&mut self) -> Result<()> {
-        self.playback
-            .player
-            .as_mut()
-            .context(DomainError::new(ErrorCode::NotPlaying))?
-            .toggle_mute()
+        if let Some(player) = self.playback.player.as_mut() {
+            return player.toggle_mute();
+        }
+        if let Some(ts) = self.playback.timeshift.as_mut() {
+            self.session.status.muted = !self.session.status.muted;
+            ts.set_initial_muted(self.session.status.muted);
+            return Ok(());
+        }
+        bail!(DomainError::new(ErrorCode::NotPlaying))
     }
 
     pub fn volume(&mut self, delta: i32) -> Result<()> {
@@ -3123,6 +3127,331 @@ mod tests {
                 PlaybackState::Reconnecting { .. }
             )
         });
+        engine.stop_playback().unwrap();
+    }
+
+    #[test]
+    fn delayed_sync_retiring_with_full_pipe_does_not_deadlock() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+
+        let mp3 = Arc::new(make_test_mp3(10));
+        let mp3_s = mp3.clone();
+        let server = Server::new(move |_req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.write_all(&mp3_s);
+        });
+
+        for background in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mpv_path = fake_mpv(dir.path());
+            // Force fake_mpv to never read stdin so PlaybackFeeder genuinely fills
+            // the OS pipe buffer (~64 KiB) and blocks in `pipe_write`.
+            std::fs::write(mpv_path.with_extension("rawaudio-hold-stdin"), "1").unwrap();
+
+            let mut config = crate::test_support::config(dir.path());
+            config.settings.mpv = mpv_path.to_string_lossy().into_owned();
+            config.settings.subtitles.enabled = true;
+            config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+
+            let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+            if background {
+                engine.enable_background_media().unwrap();
+            }
+            engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+                delay_frames: timeshift::secs_to_frames(1),
+                pause_buffer_frames: timeshift::secs_to_frames(4),
+                pace_readrate: false,
+            });
+            engine.session.subtitles.set_synced_worker_factory_for_test(|epoch| {
+                sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; exec sleep 30"
+                ))
+            });
+
+            engine.play(&server.url).unwrap();
+            tick_until(&mut engine, Duration::from_secs(8), |e| {
+                e.status().playback_state == PlaybackState::Playing
+            });
+            // Give PlaybackFeeder enough time to stuff > 64 KiB into the unread OS pipe.
+            std::thread::sleep(Duration::from_millis(120));
+
+            let started_stop = Instant::now();
+            engine.stop_playback().unwrap();
+            if background {
+                tick_until(&mut engine, Duration::from_secs(3), |e| {
+                    e.playback.retiring.is_empty()
+                });
+            }
+            assert!(
+                started_stop.elapsed() < Duration::from_secs(3),
+                "retiring with blocked pipe_write deadlocked (background={background})"
+            );
+        }
+    }
+
+    #[test]
+    fn delayed_sync_preserves_mute_pause_and_sleep_across_transitions_and_overflow() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+
+        let mp3 = Arc::new(make_test_mp3(16));
+        let release_burst = Arc::new(AtomicBool::new(false));
+        let mp3_s = mp3.clone();
+        let release_s = release_burst.clone();
+        let server = Server::new(move |_req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            let split = mp3_s.len() / 5;
+            if stream.write_all(&mp3_s[..split]).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            while !release_s.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            for chunk in mp3_s[split..].chunks(4096) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mpv_path = fake_mpv(dir.path());
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = mpv_path.to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = false;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Off;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(2),
+            pace_readrate: false,
+        });
+        engine
+            .session
+            .subtitles
+            .set_synced_worker_factory_for_test(|epoch| {
+                sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                ))
+            });
+
+        // 1. Start direct playback, mute, pause, and arm a sleep timer.
+        engine.play(&server.url).unwrap();
+        tick_until(&mut engine, Duration::from_secs(5), |e| {
+            e.status().playback_state == PlaybackState::Playing
+        });
+        engine.mute().unwrap();
+        tick_until(&mut engine, Duration::from_secs(3), |e| e.status().muted);
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(3), |e| e.status().paused());
+        engine.playback.sleep =
+            playback::SleepTimer::Deadline(Instant::now() + Duration::from_secs(600));
+        engine.session.status.sleep_remaining = Some(600);
+
+        // 2. Enter delayed sync on the same station: mute, pause, and sleep timer survive!
+        engine
+            .set_subtitle_sync(Some(crate::config::SubtitleSyncMode::Delayed), true)
+            .unwrap();
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().paused()
+                && e.playback
+                    .synced_audio_state()
+                    .is_some_and(|s| s.playback_confirmed)
+        });
+        assert!(engine.status().muted, "mute must survive direct->delayed");
+        assert!(
+            engine.status().paused(),
+            "pause must survive direct->delayed"
+        );
+        assert!(
+            matches!(engine.playback.sleep, playback::SleepTimer::Deadline(_)),
+            "sleep timer must survive direct->delayed"
+        );
+
+        // 3. Overflow pause buffer and resume: replacement mpv stays muted (never leaks sound).
+        release_burst.store(true, Ordering::Release);
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.playback
+                .synced_audio_state()
+                .is_some_and(|s| s.overflow_notice)
+        });
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing
+                && e.playback
+                    .synced_audio_state()
+                    .is_some_and(|s| s.playback_confirmed && s.feed.timeline_epoch == 2)
+        });
+        assert!(
+            engine.status().muted,
+            "mute must survive pause-overflow mpv replacement"
+        );
+        assert!(matches!(
+            engine.playback.sleep,
+            playback::SleepTimer::Deadline(_)
+        ));
+
+        // 4. Pause again and explicitly exit delayed sync: mute, pause, and sleep survive!
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(3), |e| e.status().paused());
+        engine
+            .set_subtitle_sync(Some(crate::config::SubtitleSyncMode::Off), false)
+            .unwrap();
+        tick_until(&mut engine, Duration::from_secs(5), |e| {
+            !e.playback.timeshift_active() && e.status().paused()
+        });
+        assert!(engine.status().muted, "mute must survive delayed->direct");
+        assert!(
+            matches!(engine.playback.sleep, playback::SleepTimer::Deadline(_)),
+            "sleep timer must survive delayed->direct"
+        );
+        engine.stop_playback().unwrap();
+    }
+
+    #[test]
+    fn delayed_sync_keeps_single_asr_worker_across_confirm_wait_and_overflow_swap() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mp3 = Arc::new(make_test_mp3(16));
+        let release_burst = Arc::new(AtomicBool::new(false));
+        let mp3_s = mp3.clone();
+        let release_s = release_burst.clone();
+        let server = Server::new(move |_req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            let split = mp3_s.len() / 5;
+            if stream.write_all(&mp3_s[..split]).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            while !release_s.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            for chunk in mp3_s[split..].chunks(4096) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mpv_path = fake_mpv(dir.path());
+        // Delay mpv's `playback-restart` by 350ms to exercise `ConfirmingPlayer`.
+        std::fs::write(mpv_path.with_extension("rawaudio-delay-ms"), "350").unwrap();
+
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = mpv_path.to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = true;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+        config.settings.subtitles.sync_delay_secs = 4;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(2),
+            pace_readrate: false,
+        });
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawns_f = spawns.clone();
+        engine
+            .session
+            .subtitles
+            .set_synced_worker_factory_for_test(move |epoch| {
+                spawns_f.fetch_add(1, Ordering::Relaxed);
+                sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; \
+                     printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"segment\",\"start_ms\":0,\"end_ms\":800,\"lag_ms\":0,\"text\":\"Warmed caption\"}}\\n'; \
+                     printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"segment\",\"start_ms\":13000,\"end_ms\":20000,\"lag_ms\":0,\"text\":\"Post-overflow caption\"}}\\n'; \
+                     cat >/dev/null"
+                ))
+            });
+
+        engine.play(&server.url).unwrap();
+
+        // Wait until mpv has been spawned and is waiting in ConfirmingPlayer (before playback-restart).
+        let mut saw_unconfirmed_with_player = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            engine.tick().unwrap();
+            if engine.playback.player.is_some()
+                && engine
+                    .playback
+                    .synced_audio_state()
+                    .is_some_and(|s| !s.playback_confirmed)
+            {
+                saw_unconfirmed_with_player = true;
+                assert!(
+                    engine.subtitles().history.is_empty(),
+                    "captions must NOT publish before mpv confirms playback-restart"
+                );
+            }
+            if engine.status().playback_state == PlaybackState::Playing
+                && engine
+                    .subtitles()
+                    .history
+                    .iter()
+                    .any(|s| s.text == "Warmed caption")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            saw_unconfirmed_with_player,
+            "test must observe ConfirmingPlayer before playback-restart"
+        );
+        assert_eq!(
+            spawns.load(Ordering::Relaxed),
+            1,
+            "ASR worker must NOT restart during playback-restart confirmation wait"
+        );
+
+        // Now pause, overflow, and resume (another 350ms ConfirmingPlayer swap): still 1 spawn!
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(3), |e| e.status().paused());
+        release_burst.store(true, Ordering::Release);
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.playback
+                .synced_audio_state()
+                .is_some_and(|s| s.overflow_notice)
+        });
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing
+                && e.subtitles()
+                    .history
+                    .iter()
+                    .any(|s| s.text == "Post-overflow caption")
+        });
+        assert_eq!(
+            spawns.load(Ordering::Relaxed),
+            1,
+            "ASR worker must NOT restart across pause-overflow mpv swap"
+        );
         engine.stop_playback().unwrap();
     }
 }

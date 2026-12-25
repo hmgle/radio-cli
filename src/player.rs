@@ -402,6 +402,8 @@ fn rawaudio_command(
     rate: u32,
     channels: &str,
     format: &str,
+    muted: bool,
+    paused: bool,
 ) -> Command {
     let mut command = Command::new(&config.settings.mpv);
     command
@@ -426,6 +428,12 @@ fn rawaudio_command(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if muted {
+        command.arg("--mute=yes");
+    }
+    if paused {
+        command.arg("--pause=yes");
+    }
     if config.settings.normalize_loudness {
         command.arg("--af=dynaudnorm=f=150:g=5");
     }
@@ -451,13 +459,25 @@ impl Player {
         stationuuid: &str,
         stop: &Arc<AtomicBool>,
     ) -> Result<Self> {
+        Self::start_station_with_state(config, url, stationuuid, stop, false, false)
+    }
+
+    pub(crate) fn start_station_with_state(
+        config: &Config,
+        url: &str,
+        stationuuid: &str,
+        stop: &Arc<AtomicBool>,
+        muted: bool,
+        paused: bool,
+    ) -> Result<Self> {
         validate_url(url)?;
-        Self::start_input(
+        Self::start_input_with_state(
             config,
             url,
             stop,
             asiafm::enabled(&config.settings, stationuuid, url),
-            false,
+            paused,
+            muted,
         )
     }
 
@@ -490,6 +510,8 @@ impl Player {
         rate: u32,
         channels: &str,
         format: &str,
+        muted: bool,
+        paused: bool,
     ) -> Result<(Self, std::process::ChildStdin)> {
         let socket = ipc_socket_path(&config.runtime_dir);
         if socket.as_os_str().len() > SOCKET_PATH_LIMIT {
@@ -498,7 +520,7 @@ impl Player {
         if config.settings.normalize_loudness && !supports_normalization(config, stop)? {
             bail!(DomainError::new(ErrorCode::NormalizationUnavailable));
         }
-        let command = rawaudio_command(config, &socket, rate, channels, format);
+        let command = rawaudio_command(config, &socket, rate, channels, format, muted, paused);
         let mut child = crate::process::spawn_owned(command)
             .context(DomainError::new(ErrorCode::MissingDependency).with("program", "mpv"))?;
         let stdin = child
@@ -546,6 +568,17 @@ impl Player {
         asiafm_metadata_patch: bool,
         paused: bool,
     ) -> Result<Self> {
+        Self::start_input_with_state(config, url, stop, asiafm_metadata_patch, paused, false)
+    }
+
+    fn start_input_with_state(
+        config: &Config,
+        url: &str,
+        stop: &Arc<AtomicBool>,
+        asiafm_metadata_patch: bool,
+        paused: bool,
+        muted: bool,
+    ) -> Result<Self> {
         let socket = ipc_socket_path(&config.runtime_dir);
         if socket.as_os_str().len() > SOCKET_PATH_LIMIT {
             // The runtime directory and the system temp directory are both
@@ -556,6 +589,9 @@ impl Player {
             bail!(DomainError::new(ErrorCode::NormalizationUnavailable));
         }
         let mut command = playback_command(config, &socket);
+        if muted {
+            command.arg("--mute=yes");
+        }
         if paused {
             command.arg("--pause=yes");
         }
@@ -910,6 +946,8 @@ mod tests {
             48_000,
             "stereo",
             "s16le",
+            true,
+            true,
         );
         let args: Vec<_> = command
             .get_args()
@@ -922,6 +960,8 @@ mod tests {
             "--demuxer-rawaudio-rate=48000",
             "--demuxer-rawaudio-channels=stereo",
             "--demuxer-rawaudio-format=s16le",
+            "--mute=yes",
+            "--pause=yes",
         ] {
             assert!(args.iter().any(|arg| arg == required), "missing {required}");
         }
