@@ -124,6 +124,7 @@ struct RingState {
     cancelled: bool,
     titles: VecDeque<(u64, String)>,
     base_title: Option<(u64, String)>,
+    probe_titles_ambiguous: bool,
 }
 
 pub(crate) struct SharedRing {
@@ -147,6 +148,7 @@ impl SharedRing {
                 cancelled: false,
                 titles: VecDeque::new(),
                 base_title: None,
+                probe_titles_ambiguous: false,
             }),
             changed: Condvar::new(),
         })
@@ -191,6 +193,24 @@ impl SharedRing {
     pub(crate) fn push_title(&self, title: String) {
         let mut state = self.state.lock().unwrap();
         let frame = state.written_frames;
+        if frame == 0 {
+            if state.probe_titles_ambiguous {
+                return;
+            }
+            if let Some((0, existing)) = state.titles.back_mut() {
+                if *existing != title {
+                    // Multiple distinct StreamTitle blocks arrived during FFmpeg
+                    // probing before the first PCM frame: timestamps cannot be
+                    // attributed reliably, so degrade frame 0 to station name
+                    // instead of showing a later title prematurely.
+                    existing.clear();
+                    state.probe_titles_ambiguous = true;
+                }
+                return;
+            }
+            state.titles.push_back((0, title));
+            return;
+        }
         if state.titles.back().is_some_and(|(_, last)| *last == title) {
             return;
         }
@@ -438,6 +458,10 @@ impl SyncedAudioFeed {
 
     pub(crate) fn origin_ms(&self) -> u64 {
         frames_to_ms(self.origin_frame)
+    }
+
+    pub(crate) fn oldest_ms(&self) -> u64 {
+        frames_to_ms(self.ring.oldest_frame())
     }
 }
 
@@ -947,5 +971,21 @@ mod tests {
             ring.title_at_frame(snap.written_frames).as_deref(),
             Some("Track Two")
         );
+    }
+
+    #[test]
+    fn icy_probe_multi_title_collapse_at_frame_zero_degrades_instead_of_premature_title() {
+        let ring = SharedRing::new(1000);
+        // Simulate 5 distinct ICY titles arriving during FFmpeg probe before any PCM.
+        for i in 1..=5 {
+            ring.push_title(format!("Probe Title {i}"));
+        }
+        // Frame 0 degrades to empty (station name) rather than prematurely showing Title 5.
+        assert_eq!(ring.title_at_frame(0).as_deref(), Some(""));
+        // Once PCM flows, later real-time title updates work normally at their ingest frame.
+        ring.push_pcm(&vec![0u8; 500 * BYTES_PER_FRAME]);
+        ring.push_title("Live Track 6".into());
+        assert_eq!(ring.title_at_frame(499).as_deref(), Some(""));
+        assert_eq!(ring.title_at_frame(500).as_deref(), Some("Live Track 6"));
     }
 }

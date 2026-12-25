@@ -768,9 +768,12 @@ impl Engine {
         settings.sync_delay_secs = delay_secs;
         settings.validate()?;
         self.session.config.settings.subtitles = settings;
-        self.playback.update_sync_delay(delay_secs);
         self.session.status.message =
-            crate::t!("subtitle_sync_delay_updated", "delay" => delay_secs);
+            if let Some(active) = self.playback.update_sync_delay(delay_secs) {
+                crate::t!("subtitle_sync_delay_pending", "delay" => delay_secs, "active" => active)
+            } else {
+                crate::t!("subtitle_sync_delay_updated", "delay" => delay_secs)
+            };
         Ok(())
     }
 
@@ -2546,6 +2549,8 @@ mod tests {
                 .encode("张国荣 (AsiaFM亚洲粤语台)")
                 .0
                 .into_owned();
+            // Send first ~4s with Song 1, then pause briefly so FFmpeg decodes PCM past
+            // frame 0 before Song 2's ICY block arrives at a distinct later frame.
             for (idx, chunk) in mp3_s.chunks(1024).enumerate() {
                 if chunk.len() < 1024 {
                     break;
@@ -2560,7 +2565,7 @@ mod tests {
                         m.extend_from_slice(b"';");
                         m
                     }
-                    30 => b"StreamTitle='Later Track';".to_vec(),
+                    50 => b"StreamTitle='Later Track';".to_vec(),
                     _ => Vec::new(),
                 };
                 if meta.is_empty() {
@@ -2576,8 +2581,11 @@ mod tests {
                         break;
                     }
                 }
-                if idx > 15 {
-                    std::thread::sleep(Duration::from_millis(15));
+                if idx == 35 {
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(250));
+                } else if idx > 50 {
+                    std::thread::sleep(Duration::from_millis(12));
                 }
             }
         });
@@ -2623,6 +2631,11 @@ mod tests {
             .play_station(&mut engine.session, &mut engine.recording, station)
             .unwrap();
 
+        // First verify the initial cleaned AsiaFM title appears BEFORE transitioning to Later Track.
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing && e.status().title == "张国荣"
+        });
+
         tick_until(&mut engine, Duration::from_secs(8), |e| {
             e.status().playback_state == PlaybackState::Playing
                 && e.subtitles().timed
@@ -2631,6 +2644,7 @@ mod tests {
                     .history
                     .iter()
                     .any(|s| s.text == "Active line")
+                && e.status().title == "Later Track"
                 && e.playback
                     .synced_audio_state()
                     .is_some_and(|s| s.feed.playback_ms() >= 2500)
@@ -2655,12 +2669,7 @@ mod tests {
             !engine.subtitles().current.contains(&late_idx),
             "late cue must not steal highlight"
         );
-        // Cleaned AsiaFM ICY title must be applied without opening a second connection.
-        assert!(
-            matches!(engine.status().title.as_str(), "张国荣" | "Later Track"),
-            "unexpected cleaned ICY title: {:?}",
-            engine.status().title
-        );
+        assert_eq!(engine.status().title, "Later Track");
         engine.stop_playback().unwrap();
     }
 
@@ -3451,6 +3460,169 @@ mod tests {
             spawns.load(Ordering::Relaxed),
             1,
             "ASR worker must NOT restart across pause-overflow mpv swap"
+        );
+        engine.stop_playback().unwrap();
+    }
+
+    #[test]
+    fn delayed_sync_reconnect_from_icy_to_non_icy_clears_stale_title() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mp3_short = Arc::new(make_test_mp3(2));
+        let mp3_long = Arc::new(make_test_mp3(8));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_s = hits.clone();
+        let short_s = mp3_short.clone();
+        let long_s = mp3_long.clone();
+        let server = Server::new(move |_req, stream| {
+            let n = hits_s.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                // Connection 1: ICY stream with title, ends after 2s to trigger reconnect.
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nicy-metaint: 1024\r\nConnection: close\r\n\r\n",
+                );
+                for (idx, chunk) in short_s.chunks(1024).enumerate() {
+                    if chunk.len() < 1024 {
+                        break;
+                    }
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                    if idx == 0 {
+                        let meta = b"StreamTitle='Old ICY Track';";
+                        let blocks = meta.len().div_ceil(16);
+                        let mut packet = vec![0u8; 1 + blocks * 16];
+                        packet[0] = blocks as u8;
+                        packet[1..1 + meta.len()].copy_from_slice(meta);
+                        if stream.write_all(&packet).is_err() {
+                            break;
+                        }
+                    } else if stream.write_all(&[0]).is_err() {
+                        break;
+                    }
+                }
+            } else {
+                // Connection 2: plain non-ICY stream (no StreamTitle).
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+                );
+                for chunk in long_s.chunks(1024) {
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = fake_mpv(dir.path()).to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = true;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(4),
+            pace_readrate: false,
+        });
+        engine
+            .session
+            .subtitles
+            .set_synced_worker_factory_for_test(|epoch| {
+                sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                ))
+            });
+
+        engine.play(&server.url).unwrap();
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing
+                && e.status().title == "Old ICY Track"
+        });
+        let first_ingest = engine.playback.synced_audio_state().unwrap().feed.ingest_id;
+
+        // Wait for EOF -> Reconnecting -> new ingest on Connection 2 (non-ICY).
+        tick_until(&mut engine, Duration::from_secs(10), |e| {
+            e.status().playback_state == PlaybackState::Playing
+                && e.playback
+                    .synced_audio_state()
+                    .is_some_and(|s| s.feed.ingest_id > first_ingest)
+        });
+        assert!(
+            engine.status().title.is_empty(),
+            "reconnecting from ICY to non-ICY must clear stale title, got {:?}",
+            engine.status().title
+        );
+        engine.stop_playback().unwrap();
+    }
+
+    #[test]
+    fn delayed_sync_runtime_delay_change_keeps_active_delay_until_reconnect() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+
+        let mp3 = Arc::new(make_test_mp3(12));
+        let mp3_s = mp3.clone();
+        let server = Server::new(move |_req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            for chunk in mp3_s.chunks(1024) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = fake_mpv(dir.path()).to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = true;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+        config.settings.subtitles.sync_delay_secs = 8;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(4),
+            pace_readrate: false,
+        });
+        engine
+            .session
+            .subtitles
+            .set_synced_worker_factory_for_test(|epoch| {
+                sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                ))
+            });
+
+        engine.play(&server.url).unwrap();
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing
+        });
+
+        // Increasing delay while already playing preserves active delay (8s) and reports pending.
+        engine.set_subtitle_sync_delay(16).unwrap();
+        assert_eq!(engine.config().settings.subtitles.sync_delay_secs, 16);
+        assert_eq!(
+            engine
+                .playback
+                .synced_audio_state()
+                .unwrap()
+                .feed
+                .delay_secs,
+            8
+        );
+        assert_eq!(
+            engine.status().message,
+            crate::t!("subtitle_sync_delay_pending", "delay" => 16, "active" => 8)
         );
         engine.stop_playback().unwrap();
     }

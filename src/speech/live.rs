@@ -19,6 +19,7 @@ use std::{
 const STABLE_SUBTITLE_PERIOD: Duration = Duration::from_secs(60);
 const SYNC_LEAD_TOLERANCE_MS: u64 = 100;
 const SYNC_ASR_CHUNK_FRAMES: usize = 1536; // 512 samples at 16 kHz (exact VAD window)
+const MAX_PENDING_SYNCED: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
@@ -201,7 +202,7 @@ pub struct Controller {
     synced_key: Option<(u64, u64, u64)>,
     synced_exhausted: bool,
     synced_worker_status: Option<String>,
-    pending_synced: Vec<Segment>,
+    pending_synced: VecDeque<Segment>,
     epoch: u64,
     attempts: usize,
     due: Option<Instant>,
@@ -414,22 +415,63 @@ impl Controller {
         self.snapshot.revision += 1;
     }
 
-    fn release_pending_synced(&mut self, playback_ms: u64, origin_ms: u64) {
+    fn push_pending_synced(&mut self, seg: Segment, floor_ms: u64) {
+        if seg.end_ms <= floor_ms {
+            return;
+        }
+        let key = (seg.start_ms, seg.end_ms);
+        if self
+            .pending_synced
+            .back()
+            .is_none_or(|last| (last.start_ms, last.end_ms) <= key)
+        {
+            if self.pending_synced.back().is_some_and(|last| {
+                last.start_ms == seg.start_ms && last.end_ms == seg.end_ms && last.text == seg.text
+            }) {
+                return;
+            }
+            self.pending_synced.push_back(seg);
+        } else {
+            let at = self
+                .pending_synced
+                .partition_point(|s| (s.start_ms, s.end_ms) <= key);
+            if at > 0
+                && self.pending_synced[at - 1].start_ms == seg.start_ms
+                && self.pending_synced[at - 1].end_ms == seg.end_ms
+                && self.pending_synced[at - 1].text == seg.text
+            {
+                return;
+            }
+            self.pending_synced.insert(at, seg);
+        }
+        self.prune_pending_synced(floor_ms);
+    }
+
+    fn prune_pending_synced(&mut self, floor_ms: u64) {
+        while self
+            .pending_synced
+            .front()
+            .is_some_and(|seg| seg.end_ms <= floor_ms)
+        {
+            self.pending_synced.pop_front();
+        }
+        while self.pending_synced.len() > MAX_PENDING_SYNCED {
+            self.pending_synced.pop_front();
+        }
+    }
+
+    fn release_pending_synced(&mut self, playback_ms: u64, floor_ms: u64) {
+        self.prune_pending_synced(floor_ms);
         let gate = playback_ms.saturating_add(SYNC_LEAD_TOLERANCE_MS);
-        let mut released = Vec::new();
-        self.pending_synced.retain(|seg| {
-            if seg.end_ms <= origin_ms {
-                return false;
+        while self
+            .pending_synced
+            .front()
+            .is_some_and(|seg| seg.start_ms <= gate)
+        {
+            let seg = self.pending_synced.pop_front().unwrap();
+            if seg.end_ms > floor_ms {
+                self.insert_timed_segment(seg);
             }
-            if seg.start_ms <= gate {
-                released.push(seg.clone());
-                false
-            } else {
-                true
-            }
-        });
-        for seg in released {
-            self.insert_timed_segment(seg);
         }
     }
 
@@ -456,6 +498,7 @@ impl Controller {
             self.snapshot.revision += 1;
         }
         let origin_ms = feed.origin_ms();
+        let playable_floor_ms = origin_ms.max(feed.oldest_ms());
         let playback_ms = feed.playback_ms();
         let next_key = (feed.generation, feed.ingest_id, feed.timeline_epoch);
         if self.synced_key != Some(next_key) {
@@ -468,8 +511,9 @@ impl Controller {
                 // while keeping the warm ASR worker and any fresh cues >= origin.
                 let history = Arc::make_mut(&mut self.snapshot.history);
                 let before = history.len();
-                history.retain(|seg| seg.end_ms > origin_ms);
-                self.pending_synced.retain(|seg| seg.end_ms > origin_ms);
+                history.retain(|seg| seg.end_ms > playable_floor_ms);
+                self.pending_synced
+                    .retain(|seg| seg.end_ms > playable_floor_ms);
                 if history.len() != before {
                     self.snapshot.current.clear();
                     self.snapshot.anchor = None;
@@ -481,6 +525,7 @@ impl Controller {
             }
             self.synced_key = Some(next_key);
         }
+        self.prune_pending_synced(playable_floor_ms);
         if !self.snapshot.enabled {
             self.cancel();
             self.pending_synced.clear();
@@ -520,8 +565,8 @@ impl Controller {
                         if first.elapsed() >= STABLE_SUBTITLE_PERIOD {
                             self.attempts = 0;
                         }
-                        if seg.end_ms > origin_ms {
-                            self.pending_synced.push(seg);
+                        if seg.end_ms > playable_floor_ms {
+                            self.push_pending_synced(seg, playable_floor_ms);
                         }
                     }
                     _ => {}
@@ -610,21 +655,24 @@ impl Controller {
             }
         }
 
-        if let Some((done, total)) = buffering {
-            self.message(crate::t!("subtitle_synced_buffering", "done" => done, "total" => total));
-        } else if overflow_notice {
-            self.message(crate::t!("subtitle_synced_overflow", "delay" => feed.delay_secs));
-        } else if paused {
-            self.message(crate::t!("subtitle_synced_paused"));
-        } else if !self.snapshot.failed
-            && self.task.is_some()
-            && let Some(status) = self.synced_worker_status.clone()
-        {
-            self.message(status);
+        if !self.snapshot.failed && self.due.is_none() {
+            if let Some((done, total)) = buffering {
+                self.message(
+                    crate::t!("subtitle_synced_buffering", "done" => done, "total" => total),
+                );
+            } else if overflow_notice {
+                self.message(crate::t!("subtitle_synced_overflow", "delay" => feed.delay_secs));
+            } else if paused {
+                self.message(crate::t!("subtitle_synced_paused"));
+            } else if self.task.is_some()
+                && let Some(status) = self.synced_worker_status.clone()
+            {
+                self.message(status);
+            }
         }
 
         if playback_confirmed {
-            self.release_pending_synced(playback_ms, origin_ms);
+            self.release_pending_synced(playback_ms, playable_floor_ms);
             self.snapshot.seek(playback_ms, &mut self.intervals);
         }
     }
@@ -2334,5 +2382,132 @@ mod tests {
                 "exhausted ring must not restart speech worker"
             );
         }
+    }
+
+    #[test]
+    fn synced_pending_queue_prunes_by_playable_floor_and_cap_and_keeps_fresh_cues() {
+        use crate::engine::timeshift::{
+            BYTES_PER_FRAME, SharedRing, SyncedAudioFeed, secs_to_frames,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let ring = SharedRing::new(secs_to_frames(2));
+        // Advance ring so oldest_frame is 8s (written = 10s, capacity = 2s).
+        for _ in 0..10 {
+            ring.push_pcm(&vec![0u8; secs_to_frames(1) as usize * BYTES_PER_FRAME]);
+        }
+        let feed = SyncedAudioFeed {
+            generation: 1,
+            ingest_id: 1,
+            timeline_epoch: 1,
+            ring,
+            playback_frame: Arc::new(AtomicU64::new(secs_to_frames(8))),
+            origin_frame: secs_to_frames(8),
+            delay_secs: 4,
+        };
+
+        let mut controller = Controller::default();
+        controller.enabled(true);
+        // Push more than MAX_PENDING_SYNCED segments spanning expired (< 8s) and fresh (>= 8s).
+        for i in 0..(MAX_PENDING_SYNCED + 100) as u64 {
+            controller.push_pending_synced(
+                Segment {
+                    epoch: 1,
+                    start_ms: 8_500 + i * 10,
+                    end_ms: 8_505 + i * 10,
+                    text: format!("cue {i}"),
+                },
+                feed.oldest_ms(),
+            );
+        }
+        assert_eq!(controller.pending_synced.len(), MAX_PENDING_SYNCED);
+        // Expired segments <= oldest_ms are rejected immediately.
+        controller.push_pending_synced(
+            Segment {
+                epoch: 1,
+                start_ms: 1_000,
+                end_ms: 7_500,
+                text: "expired".into(),
+            },
+            feed.oldest_ms(),
+        );
+        assert!(
+            !controller
+                .pending_synced
+                .iter()
+                .any(|s| s.text == "expired")
+        );
+
+        // Fresh cue at playback position releases cleanly when update_synced runs.
+        controller.set_synced_worker_factory_for_test(|epoch| {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                &format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; exec sleep 30"
+                ),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            cmd
+        });
+        // Jump playback to cover the newest retained cue and confirm release works.
+        let latest_start = controller.pending_synced.back().unwrap().start_ms;
+        feed.playback_frame
+            .store(latest_start * 48, Ordering::Release);
+        controller.synced_key = Some((1, 1, 1));
+        controller.snapshot.timed = true;
+        controller.update_synced(&config, &feed, None, true, false, false, &stop);
+        assert!(controller.pending_synced.is_empty());
+        assert!(!controller.snapshot.history.is_empty());
+        controller.cancel();
+    }
+
+    #[test]
+    fn synced_worker_failure_during_prebuffer_is_not_overwritten_by_buffering_or_pause() {
+        use crate::engine::timeshift::{SharedRing, SyncedAudioFeed};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let feed = SyncedAudioFeed {
+            generation: 1,
+            ingest_id: 1,
+            timeline_epoch: 1,
+            ring: SharedRing::new(48_000 * 4),
+            playback_frame: Arc::new(AtomicU64::new(0)),
+            origin_frame: 0,
+            delay_secs: 4,
+        };
+
+        let mut controller = Controller::default();
+        controller.enabled(true);
+        // No factory injected -> real `run_synced` runs against empty tempdir without
+        // installed Python speech runtime, failing immediately with `subtitle_runtime`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            controller.update_synced(&config, &feed, Some((0, 4)), false, false, false, &stop);
+            if controller.snapshot.failed {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(controller.snapshot.failed);
+        let expected_err = crate::t!("subtitle_runtime");
+        assert!(
+            controller.snapshot.message.contains(expected_err),
+            "expected runtime error preserved during prebuffer, got {:?}",
+            controller.snapshot.message
+        );
+        // Subsequent ticks while buffering, paused, or overflowed must NOT clobber the error.
+        controller.update_synced(&config, &feed, Some((2, 4)), false, false, false, &stop);
+        assert!(controller.snapshot.message.contains(expected_err));
+        controller.update_synced(&config, &feed, None, true, true, false, &stop);
+        assert!(controller.snapshot.message.contains(expected_err));
+        controller.update_synced(&config, &feed, None, true, false, true, &stop);
+        assert!(controller.snapshot.message.contains(expected_err));
     }
 }

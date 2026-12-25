@@ -148,10 +148,12 @@ impl SubtitleSettings {
         }
     }
 
-    /// Cap VAD segment length in synchronized mode to keep recognition within
-    /// the playback delay budget while still respecting shorter explicit values.
+    /// Cap VAD segment length to leave headroom for trailing silence and
+    /// inference within `sync_delay_secs`, while still respecting shorter
+    /// explicit `max_segment_secs` values.
     pub fn effective_sync_max_segment_secs(&self) -> u8 {
-        self.max_segment_secs.min(5)
+        let budget = self.sync_delay_secs.saturating_sub(2).clamp(2, 5);
+        self.max_segment_secs.min(budget)
     }
 }
 
@@ -490,14 +492,23 @@ mod tests {
         }
 
         let short_vad: Settings =
-            toml::from_str("[subtitles]\nsync='delayed'\nmax_segment_secs=3\nsync_delay_secs=4")
+            toml::from_str("[subtitles]\nsync='delayed'\nmax_segment_secs=3\nsync_delay_secs=8")
                 .unwrap();
         short_vad.subtitles.validate().unwrap();
         assert_eq!(short_vad.subtitles.effective_sync_max_segment_secs(), 3);
 
-        let long_delay: Settings =
-            toml::from_str("[subtitles]\nsync='delayed'\nsync_delay_secs=20").unwrap();
-        long_delay.subtitles.validate().unwrap();
+        for (delay, expected_vad) in [(4, 2), (5, 3), (6, 4), (7, 5), (8, 5), (20, 5)] {
+            let settings: Settings = toml::from_str(&format!(
+                "[subtitles]\nsync='delayed'\nsync_delay_secs={delay}"
+            ))
+            .unwrap();
+            settings.subtitles.validate().unwrap();
+            assert_eq!(
+                settings.subtitles.effective_sync_max_segment_secs(),
+                expected_vad,
+                "delay={delay}"
+            );
+        }
     }
 
     #[test]

@@ -485,6 +485,7 @@ subtitle_synced_overflow = "Pause buffer overflowed · timeline reset ({delay}s 
 subtitle_synced_history = "Subtitle history · synced audio time"
 subtitle_synced_off_kept = "Subtitles off · delayed playback kept ({delay}s)"
 subtitle_sync_delay_updated = "Subtitle sync delay set to {delay}s"
+subtitle_sync_delay_pending = "Subtitle sync delay set to {delay}s (active: {active}s; applies on next reconnect or station change)"
 
 focus_map = "Map"
 source_explore = "Explore"

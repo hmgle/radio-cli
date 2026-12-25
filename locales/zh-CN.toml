@@ -484,6 +484,7 @@ subtitle_synced_overflow = "暂停缓冲已溢出 · 已重建时间轴（{delay
 subtitle_synced_history = "字幕历史 · 同步音频时间"
 subtitle_synced_off_kept = "字幕已关闭 · 保持延迟播放（{delay} 秒）"
 subtitle_sync_delay_updated = "字幕同步延迟已设为 {delay} 秒"
+subtitle_sync_delay_pending = "字幕同步延迟已设为 {delay} 秒（当前生效 {active} 秒；下次重连或切台生效）"
 
 focus_map = "地图"
 source_explore = "地图探索"
