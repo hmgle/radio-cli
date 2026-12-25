@@ -194,6 +194,7 @@ struct EpisodeTask {
     incremental: bool,
     source: Option<&'static str>,
     language: Option<String>,
+    source_revision: Option<String>,
 }
 
 #[derive(Default)]
@@ -319,6 +320,7 @@ impl Controller {
                         incremental: false,
                         source: None,
                         language: None,
+                        source_revision: None,
                     })
                 }
                 Err(e) => {
@@ -339,6 +341,7 @@ impl Controller {
                 Ok(Some(loaded)) => {
                     ep_task.source = Some(loaded.source);
                     ep_task.language = loaded.language;
+                    ep_task.source_revision = loaded.source_revision;
                     self.snapshot.history = Arc::new(loaded.segments.into());
                     self.message(crate::t!("podcast_subtitle_synced"));
                 }
@@ -353,10 +356,14 @@ impl Controller {
         self.snapshot.seek(episode.position_ms, &mut self.intervals);
     }
 
-    pub(crate) fn episode_metadata(&self) -> (Option<&'static str>, Option<&str>) {
+    pub(crate) fn episode_metadata(&self) -> (Option<&'static str>, Option<&str>, Option<&str>) {
         match &self.episode {
-            Some(ep) => (ep.source, ep.language.as_deref()),
-            None => (None, None),
+            Some(ep) => (
+                ep.source,
+                ep.language.as_deref(),
+                ep.source_revision.as_deref(),
+            ),
+            None => (None, None, None),
         }
     }
 
@@ -383,7 +390,8 @@ impl Controller {
             job: None,
             incremental: true,
             source: Some("local-asr"),
-            language: None,
+            language: update.language,
+            source_revision: None,
         });
         self.snapshot.timed = true;
         self.snapshot.failed = false;
@@ -1560,11 +1568,13 @@ mod tests {
             incremental: false,
             source: None,
             language: None,
+            source_revision: None,
             job: Some(
                 Background::start("old-caption-fetch", |_| {
                     Ok(Some(crate::transcript::TranscriptInput {
                         source: "feed",
                         language: None,
+                        source_revision: None,
                         coverage: "complete",
                         covered_ranges_ms: vec![[0, 1000]],
                         end_ms: Some(1000),
@@ -1584,6 +1594,7 @@ mod tests {
             &episode,
             crate::podcast::progressive::CaptionUpdate {
                 reset: true,
+                language: Some("en".into()),
                 segments: vec![Segment {
                     epoch: 0,
                     start_ms: 61_000,
@@ -1591,6 +1602,10 @@ mod tests {
                     text: "incremental".into(),
                 }],
             },
+        );
+        assert_eq!(
+            controller.episode_metadata(),
+            (Some("local-asr"), Some("en"), None)
         );
         controller.update_episode(&config, 7, &episode, true);
         assert_eq!(controller.snapshot.history[0].text, "incremental");
@@ -1602,6 +1617,7 @@ mod tests {
             &episode,
             crate::podcast::progressive::CaptionUpdate {
                 reset: false,
+                language: Some("en".into()),
                 segments: vec![Segment {
                     epoch: 0,
                     start_ms: 60_000,
@@ -1628,6 +1644,7 @@ mod tests {
             &episode,
             crate::podcast::progressive::CaptionUpdate {
                 reset: false,
+                language: Some("en".into()),
                 segments: vec![],
             },
         );

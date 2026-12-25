@@ -27,6 +27,7 @@ const CACHE_LIMIT: usize = 10 * 1024 * 1024;
 
 pub(crate) struct Captions {
     pub episode: Episode,
+    language: Option<String>,
     position: AtomicU64,
     pending: Mutex<PendingCaptions>,
 }
@@ -38,17 +39,24 @@ struct PendingCaptions {
 }
 pub(crate) struct CaptionUpdate {
     pub reset: bool,
+    pub language: Option<String>,
     pub segments: Vec<Segment>,
 }
 impl Captions {
+    #[cfg(test)]
     pub fn new(episode: Episode) -> Self {
+        Self::new_with_language(episode, None)
+    }
+    pub fn new_with_language(episode: Episode, language: Option<String>) -> Self {
         Self {
             position: AtomicU64::new(episode.position_ms),
             episode,
+            language: language.clone(),
             pending: Mutex::new(PendingCaptions {
                 history: vec![],
                 update: Some(CaptionUpdate {
                     reset: true,
+                    language,
                     segments: vec![],
                 }),
             }),
@@ -65,6 +73,7 @@ impl Captions {
             pending.update = None;
             Some(CaptionUpdate {
                 reset: true,
+                language: self.language.clone(),
                 segments: pending.history.clone(),
             })
         } else {
@@ -76,6 +85,7 @@ impl Captions {
         pending.history = segments.to_vec();
         pending.update = Some(CaptionUpdate {
             reset: true,
+            language: self.language.clone(),
             segments: segments.to_vec(),
         });
     }
@@ -90,6 +100,7 @@ impl Captions {
             .update
             .get_or_insert_with(|| CaptionUpdate {
                 reset: false,
+                language: self.language.clone(),
                 segments: vec![],
             })
             .segments
@@ -259,6 +270,7 @@ pub(super) fn load_partial_detailed(
     Ok(Some(crate::transcript::TranscriptInput {
         source: "local-asr",
         language: parse_asr_language(&partial.source),
+        source_revision: None,
         coverage: "partial",
         covered_ranges_ms,
         end_ms,

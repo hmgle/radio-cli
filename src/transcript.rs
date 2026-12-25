@@ -422,10 +422,21 @@ pub struct TranscriptPage {
 pub(crate) struct TranscriptInput {
     pub source: &'static str,
     pub language: Option<String>,
+    pub source_revision: Option<String>,
     pub coverage: &'static str,
     pub covered_ranges_ms: Vec<[u64; 2]>,
     pub end_ms: Option<u64>,
     pub segments: Vec<Segment>,
+}
+
+impl TranscriptInput {
+    pub(crate) fn source_version_tag(&self) -> String {
+        crate::translate::cache::source_version_tag(
+            self.source,
+            self.language.as_deref(),
+            self.source_revision.as_deref().unwrap_or(self.source),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -604,13 +615,7 @@ pub(crate) fn query_recording_transcript(
         .as_ref()
         .map(|l| l.segments.iter().take(80).map(|s| s.text.clone()).collect())
         .unwrap_or_default();
-    let source_version = loaded.as_ref().map(|l| {
-        crate::translate::cache::source_version_tag(
-            l.source,
-            l.language.as_deref(),
-            l.segments.first().map_or("", |s| s.text.as_str()),
-        )
-    });
+    let source_version = loaded.as_ref().map(TranscriptInput::source_version_tag);
     let mut page = build_page_with_eof(
         record.id.clone(),
         "recording",
@@ -911,13 +916,12 @@ pub(crate) fn recording_partial_path(config: &Config, id: &str) -> PathBuf {
     recording_cache_path(config, id).with_extension("partial.json")
 }
 
-pub(crate) fn remove_recording_cache(config: &Config, id: &str) {
+pub(crate) fn remove_recording_cache_files(config: &Config, id: &str) {
     let path = recording_cache_path(config, id);
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(path.with_extension("lock"));
     let _ = fs::remove_file(path.with_extension("partial.json"));
     let _ = fs::remove_file(path.with_extension("partial.lock"));
-    let _ = crate::translate::cache::invalidate_item(config, "recording", id);
 }
 
 fn try_lock_recording_partial(config: &Config, id: &str) -> Result<RecordingPartialLock> {
@@ -1056,10 +1060,17 @@ pub(crate) fn load_recording_cache(
     };
     let language = cache
         .language
-        .filter(|l| !l.trim().is_empty() && !l.eq_ignore_ascii_case("auto"));
+        .filter(|l| !l.trim().is_empty() && !l.eq_ignore_ascii_case("auto"))
+        .or_else(|| parse_asr_language(&cache.source));
+    let source_revision = if source == "import" {
+        Some(crate::translate::cache::sha256_hex(&data))
+    } else {
+        None
+    };
     Ok(Some(TranscriptInput {
         source,
         language,
+        source_revision,
         coverage: "complete",
         covered_ranges_ms,
         end_ms,
@@ -1153,6 +1164,7 @@ fn load_recording_partial(config: &Config, record: &Recording) -> Result<Option<
     Ok(Some(TranscriptInput {
         source: "local-asr",
         language: parse_asr_language(&partial.source),
+        source_revision: None,
         coverage: "partial",
         covered_ranges_ms,
         end_ms,
@@ -1569,6 +1581,7 @@ mod tests {
             Some(TranscriptInput {
                 source: "feed",
                 language: Some("en".into()),
+                source_revision: None,
                 coverage: "complete",
                 covered_ranges_ms: vec![[0, 20_000]],
                 end_ms: Some(20_000),
@@ -1591,6 +1604,7 @@ mod tests {
             Some(TranscriptInput {
                 source: "local-asr",
                 language: None,
+                source_revision: None,
                 coverage: "partial",
                 covered_ranges_ms: vec![[0, 30_000]],
                 end_ms: Some(60_000),
@@ -1612,6 +1626,7 @@ mod tests {
             Some(TranscriptInput {
                 source: "local-asr",
                 language: None,
+                source_revision: None,
                 coverage: "partial",
                 covered_ranges_ms: vec![[0, 15_000]],
                 end_ms: Some(60_000),
@@ -1635,6 +1650,7 @@ mod tests {
             Some(TranscriptInput {
                 source: "local-asr",
                 language: Some("zh".into()),
+                source_revision: None,
                 coverage: "complete",
                 covered_ranges_ms: vec![[0, 10_000]],
                 end_ms: Some(10_000),
@@ -1743,6 +1759,7 @@ mod tests {
             Some(TranscriptInput {
                 source: "local-asr",
                 language: None,
+                source_revision: None,
                 coverage: "partial",
                 covered_ranges_ms: vec![[0, 30_000]],
                 end_ms: Some(60_000),
@@ -1764,6 +1781,7 @@ mod tests {
             Some(TranscriptInput {
                 source: "local-asr",
                 language: None,
+                source_revision: None,
                 coverage: "partial",
                 covered_ranges_ms: vec![[15_000, 30_000]],
                 end_ms: Some(30_000),
@@ -1786,6 +1804,7 @@ mod tests {
                 Some(TranscriptInput {
                     source: "local-asr",
                     language: None,
+                    source_revision: None,
                     coverage,
                     covered_ranges_ms: vec![[0, 30_000]],
                     end_ms: Some(30_000),
@@ -2951,6 +2970,7 @@ for line in sys.stdin:
                     Ok(Some(TranscriptInput {
                         source: "local-asr",
                         language: None,
+                        source_revision: None,
                         coverage: "complete",
                         covered_ranges_ms: vec![[0, 30_000]],
                         end_ms: Some(30_000),

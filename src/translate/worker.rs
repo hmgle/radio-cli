@@ -196,7 +196,7 @@ fn handle_worker_request(
                 return (
                     WorkerResponse {
                         ok: true,
-                        version: None,
+                        version: Some(PROTOCOL_VERSION.into()),
                         backend: Some("scalar".into()),
                         simd_compiled: Some(false),
                         vocab_mode: Some(VOCAB_MODE_FULL.into()),
@@ -219,7 +219,7 @@ fn handle_worker_request(
                     (
                         WorkerResponse {
                             ok: true,
-                            version: None,
+                            version: Some(PROTOCOL_VERSION.into()),
                             backend: Some("scalar".into()),
                             simd_compiled: Some(false),
                             vocab_mode: Some(VOCAB_MODE_FULL.into()),
@@ -260,7 +260,7 @@ fn handle_worker_request(
             (
                 WorkerResponse {
                     ok: true,
-                    version: None,
+                    version: Some(PROTOCOL_VERSION.into()),
                     backend: None,
                     simd_compiled: None,
                     vocab_mode: None,
@@ -277,7 +277,7 @@ fn handle_worker_request(
             (
                 WorkerResponse {
                     ok: true,
-                    version: None,
+                    version: Some(PROTOCOL_VERSION.into()),
                     backend: None,
                     simd_compiled: None,
                     vocab_mode: None,
@@ -292,7 +292,7 @@ fn handle_worker_request(
         WorkerRequest::Shutdown => (
             WorkerResponse {
                 ok: true,
-                version: None,
+                version: Some(PROTOCOL_VERSION.into()),
                 backend: None,
                 simd_compiled: None,
                 vocab_mode: None,
@@ -534,11 +534,26 @@ impl WorkerClient {
                 resp.error.unwrap_or_else(|| "probe returned not ok".into())
             )
         );
+        let version = resp.version.unwrap_or_default();
+        ensure!(
+            version == PROTOCOL_VERSION,
+            DomainError::new(ErrorCode::TranslateFailed).with(
+                "detail",
+                format!("unsupported translate worker protocol version: {version:?}")
+            )
+        );
+        let backend = resp.backend.unwrap_or_default();
+        let vocab_mode = resp.vocab_mode.unwrap_or_default();
+        ensure!(
+            !backend.trim().is_empty() && !vocab_mode.trim().is_empty(),
+            DomainError::new(ErrorCode::TranslateFailed)
+                .with("detail", "incomplete translate worker probe metadata")
+        );
         Ok(ProbeInfo {
-            version: resp.version.unwrap_or_else(|| PROTOCOL_VERSION.into()),
-            backend: resp.backend.unwrap_or_else(|| "scalar".into()),
+            version,
+            backend,
             simd_compiled: resp.simd_compiled.unwrap_or(false),
-            vocab_mode: resp.vocab_mode.unwrap_or_else(|| VOCAB_MODE_FULL.into()),
+            vocab_mode,
         })
     }
 
@@ -729,7 +744,26 @@ impl WorkerClient {
                     "trg_vocab_path": paths.trg_vocab,
                 });
                 match self.round_trip(&req, LOAD_TIMEOUT, stop) {
-                    Ok(_) => self.loaded_pack = Some(pack_id),
+                    Ok(resp) => {
+                        let proto_ok = resp.version.as_deref() == Some(PROTOCOL_VERSION);
+                        let pack_ok = resp.pack_id.as_deref() == Some(pack_id.as_str());
+                        if !proto_ok || !pack_ok {
+                            self.kill_proc();
+                            last_err = Some(
+                                DomainError::new(ErrorCode::TranslateFailed)
+                                    .with(
+                                        "detail",
+                                        format!(
+                                            "invalid translate load response (version={:?}, pack_id={:?})",
+                                            resp.version, resp.pack_id
+                                        ),
+                                    )
+                                    .into(),
+                            );
+                            continue;
+                        }
+                        self.loaded_pack = Some(pack_id);
+                    }
                     Err(err) => {
                         if err
                             .downcast_ref::<DomainError>()
@@ -744,13 +778,49 @@ impl WorkerClient {
                 }
             }
             self.req_seq = self.req_seq.wrapping_add(1);
+            let req_id = format!("t-{}", self.req_seq);
             let req = serde_json::json!({
                 "op": "translate",
-                "req_id": format!("t-{}", self.req_seq),
+                "req_id": req_id,
                 "items": items,
             });
             match self.round_trip(&req, TRANSLATE_TIMEOUT, stop) {
-                Ok(resp) => return Ok(resp.items.unwrap_or_default()),
+                Ok(resp) => {
+                    let proto_ok = resp.version.as_deref() == Some(PROTOCOL_VERSION);
+                    let pack_ok = resp.pack_id.as_deref() == Some(pack_id.as_str());
+                    let req_ok = resp.req_id.as_deref() == Some(req_id.as_str());
+                    let valid_items = resp.items.as_ref().and_then(|out| {
+                        let expected: std::collections::HashSet<&str> =
+                            items.iter().map(|i| i.key.as_str()).collect();
+                        let mut seen = std::collections::HashSet::with_capacity(out.len());
+                        if out.iter().all(|it| {
+                            expected.contains(it.key.as_str()) && seen.insert(it.key.as_str())
+                        }) {
+                            Some(out.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    if proto_ok
+                        && pack_ok
+                        && req_ok
+                        && let Some(out) = valid_items
+                    {
+                        return Ok(out);
+                    }
+                    self.kill_proc();
+                    last_err = Some(
+                        DomainError::new(ErrorCode::TranslateFailed)
+                            .with(
+                                "detail",
+                                format!(
+                                    "invalid translate response (version={:?}, pack_id={:?}, req_id={:?})",
+                                    resp.version, resp.pack_id, resp.req_id
+                                ),
+                            )
+                            .into(),
+                    );
+                }
                 Err(err) => {
                     if err
                         .downcast_ref::<DomainError>()
@@ -829,11 +899,11 @@ mod tests {
                 let script = format!(
                     "while IFS= read -r line; do \
                        case \"$line\" in \
-                         *'\"op\":\"load\"'*) printf '%s\\n' '{{\"ok\":true,\"pack_id\":\"en-zh\"}}' ;; \
+                         *'\"op\":\"load\"'*) printf '%s\\n' '{{\"ok\":true,\"version\":\"1\",\"pack_id\":\"en-zh\"}}' ;; \
                          *'\"op\":\"translate\"'*) \
                            if [ ! -e '{flag_str}' ]; then touch '{flag_str}'; exit 1; fi; \
-                           printf '%s\\n' '{{\"ok\":true,\"pack_id\":\"en-zh\",\"req_id\":\"t-2\",\"items\":[{{\"key\":\"k1\",\"text\":\"你好\"}}]}}' ;; \
-                         *'\"op\":\"shutdown\"'*) printf '%s\\n' '{{\"ok\":true}}'; exit 0 ;; \
+                           printf '%s\\n' '{{\"ok\":true,\"version\":\"1\",\"pack_id\":\"en-zh\",\"req_id\":\"t-2\",\"items\":[{{\"key\":\"k1\",\"text\":\"你好\"}}]}}' ;; \
+                         *'\"op\":\"shutdown\"'*) printf '%s\\n' '{{\"ok\":true,\"version\":\"1\"}}'; exit 0 ;; \
                        esac; \
                      done"
                 );
@@ -895,5 +965,83 @@ mod tests {
             ErrorCode::Cancelled
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn worker_client_rejects_mismatched_protocol_pack_req_id_and_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ModelPaths {
+            model: dir.path().join("m"),
+            src_vocab: dir.path().join("s"),
+            trg_vocab: dir.path().join("t"),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // 1. Bad protocol version on probe.
+        let bad_probe = WorkerClient::with_command_factory(|_| {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"printf '%s\n' '{"ok":true,"version":"999","backend":"mock","vocab_mode":"full"}'"#,
+            ]);
+            cmd
+        });
+        assert_eq!(
+            bad_probe
+                .probe_with(&stop)
+                .unwrap_err()
+                .downcast_ref::<DomainError>()
+                .unwrap()
+                .code,
+            ErrorCode::TranslateFailed
+        );
+
+        // 2. Bad pack_id on load, bad req_id on translate, unknown key on translate.
+        for (load_resp, tr_resp) in [
+            (
+                r#"{"ok":true,"version":"1","pack_id":"zh-en"}"#,
+                r#"{"ok":true,"version":"1","pack_id":"en-zh","req_id":"t-1","items":[{"key":"k1","text":"你好"}]}"#,
+            ),
+            (
+                r#"{"ok":true,"version":"1","pack_id":"en-zh"}"#,
+                r#"{"ok":true,"version":"1","pack_id":"en-zh","req_id":"wrong","items":[{"key":"k1","text":"你好"}]}"#,
+            ),
+            (
+                r#"{"ok":true,"version":"1","pack_id":"en-zh"}"#,
+                r#"{"ok":true,"version":"1","pack_id":"en-zh","req_id":"t-1","items":[{"key":"foreign","text":"坏数据"}]}"#,
+            ),
+        ] {
+            let load_s = load_resp.to_owned();
+            let tr_s = tr_resp.to_owned();
+            let mut client = WorkerClient::with_command_factory(move |_| {
+                let mut cmd = Command::new("sh");
+                let script = format!(
+                    "while IFS= read -r line; do \
+                       case \"$line\" in \
+                         *'\"op\":\"load\"'*) printf '%s\\n' '{load_s}' ;; \
+                         *'\"op\":\"translate\"'*) printf '%s\\n' '{tr_s}' ;; \
+                         *'\"op\":\"shutdown\"'*) exit 0 ;; \
+                       esac; \
+                     done"
+                );
+                cmd.args(["-c", &script]);
+                cmd
+            });
+            let err = client
+                .translate_batch(
+                    PackId::EnZh,
+                    &paths,
+                    &[BatchItem {
+                        key: "k1".into(),
+                        text: "hello".into(),
+                    }],
+                    &stop,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<DomainError>().unwrap().code,
+                ErrorCode::TranslateFailed
+            );
+        }
     }
 }

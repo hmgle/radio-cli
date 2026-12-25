@@ -27,7 +27,7 @@ pub fn db_path(config: &Config) -> PathBuf {
     models::root(config).join("cache.sqlite3")
 }
 
-fn sha256_hex(input: &[u8]) -> String {
+pub(crate) fn sha256_hex(input: &[u8]) -> String {
     format!("{:x}", Sha256::digest(input))
 }
 
@@ -187,6 +187,93 @@ pub fn load_entries(
         let (k, v) = row?;
         if !k.is_empty() && !v.trim().is_empty() {
             out.insert(k, v);
+        }
+    }
+    Ok(out)
+}
+
+/// Pure-read lookup of cached translations strictly for the requested `keys`
+/// (chunked `IN (...)` queries), avoiding whole-episode scans on paginated CLI
+/// reads. Never creates `cache.sqlite3` or the `translation/` directory.
+#[allow(clippy::too_many_arguments)]
+pub fn load_entries_for_keys(
+    config: &Config,
+    item_kind: &str,
+    item_id: &str,
+    media_fingerprint: &str,
+    source_version: Option<&str>,
+    pack_id: PackId,
+    keys: &[&str],
+) -> Result<HashMap<String, String>> {
+    if keys.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let Some(conn) = open_readonly(config)? else {
+        return Ok(HashMap::new());
+    };
+    let hash = item_hash(item_id);
+    let item_row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT media_fingerprint, source_version FROM translation_items WHERE item_kind = ?1 AND item_hash = ?2",
+            params![item_kind, hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((stored_fp, stored_sv)) = item_row else {
+        return Ok(HashMap::new());
+    };
+    if stored_fp != media_fingerprint {
+        return Ok(HashMap::new());
+    }
+    if let Some(expected_sv) = source_version
+        && stored_sv != expected_sv
+    {
+        return Ok(HashMap::new());
+    }
+    let mut unique: Vec<&str> = Vec::with_capacity(keys.len());
+    let mut seen = std::collections::HashSet::with_capacity(keys.len());
+    for &k in keys {
+        if !k.is_empty() && seen.insert(k) {
+            unique.push(k);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let model_version = models::lookup_spec(pack_id).version;
+    let mut out = HashMap::with_capacity(unique.len());
+    for chunk in unique.chunks(400) {
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 7))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT cue_key, translated_text FROM translation_entries
+             WHERE item_kind = ?1 AND item_hash = ?2 AND media_fingerprint = ?3
+               AND pack_id = ?4 AND model_version = ?5 AND vocab_mode = ?6
+               AND cue_key IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(6 + chunk.len());
+        let pack_s = pack_id.as_str();
+        let vocab_s = VOCAB_MODE_FULL;
+        bind.push(&item_kind);
+        bind.push(&hash);
+        bind.push(&media_fingerprint);
+        bind.push(&pack_s);
+        bind.push(&model_version);
+        bind.push(&vocab_s);
+        for k in chunk {
+            bind.push(k);
+        }
+        let rows = stmt.query_map(bind.as_slice(), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            if !k.is_empty() && !v.trim().is_empty() {
+                out.insert(k, v);
+            }
         }
     }
     Ok(out)
@@ -400,6 +487,20 @@ mod tests {
             load_entries(&config, "episode", &ep.id, &fp, Some(&sv), PackId::EnZh).unwrap();
         assert_eq!(loaded.get("k1").map(String::as_str), Some("第一句"));
         assert_eq!(loaded.get("k2").map(String::as_str), Some("第二句"));
+
+        // Per-page key lookup returns strictly the requested keys without scanning unrelated ones.
+        let page_only = load_entries_for_keys(
+            &config,
+            "episode",
+            &ep.id,
+            &fp,
+            Some(&sv),
+            PackId::EnZh,
+            &["k2", "missing"],
+        )
+        .unwrap();
+        assert_eq!(page_only.len(), 1);
+        assert_eq!(page_only.get("k2").map(String::as_str), Some("第二句"));
 
         // Invalidation clears entries and blocks stale writers holding the old epoch.
         invalidate_item(&config, "episode", &ep.id).unwrap();

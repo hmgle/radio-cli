@@ -683,6 +683,7 @@ impl Controller {
         history: &Arc<VecDeque<Segment>>,
         source: Option<&str>,
         transcript_lang: Option<&str>,
+        source_revision: Option<&str>,
         asr_active: bool,
     ) {
         let settings = &config.settings.subtitles.translation;
@@ -720,15 +721,9 @@ impl Controller {
         }
 
         let media_fp = cache::episode_media_fingerprint(episode);
-        let source_version = cache::source_version_tag(
-            source.unwrap_or("episode"),
-            transcript_lang,
-            if source == Some("import") {
-                history.front().map_or("", |s| s.text.as_str())
-            } else {
-                source.unwrap_or("episode")
-            },
-        );
+        let src = source.unwrap_or("episode");
+        let source_version =
+            cache::source_version_tag(src, transcript_lang, source_revision.unwrap_or(src));
         let next_key = SessionKey {
             playback_gen,
             episode_id: episode.id.clone(),
@@ -971,13 +966,20 @@ pub fn translate_page_cues(
         });
     };
 
-    let cached = cache::load_entries(
+    let page_keys: Vec<String> = page_cues
+        .iter()
+        .filter(|c| !should_skip_translation(&c.text))
+        .map(|c| cue_key(c.start_ms, c.end_ms, &c.text))
+        .collect();
+    let page_key_refs: Vec<&str> = page_keys.iter().map(String::as_str).collect();
+    let cached = cache::load_entries_for_keys(
         config,
         item_kind,
         item_id,
         media_fingerprint,
         Some(source_version),
         pack,
+        &page_key_refs,
     )?;
 
     let mut page_translations = HashMap::new();
@@ -1048,7 +1050,7 @@ pub fn translate_page_cues(
         }
         if !pairs.is_empty() {
             verify_before_commit()?;
-            cache::upsert_entries(
+            let written = cache::upsert_entries(
                 config,
                 item_kind,
                 item_id,
@@ -1058,6 +1060,12 @@ pub fn translate_page_cues(
                 pack,
                 &pairs,
             )?;
+            if !written {
+                anyhow::bail!(
+                    DomainError::new(ErrorCode::TranslateFailed)
+                        .with("detail", "transcript changed during translation")
+                );
+            }
         }
     }
     client.close();

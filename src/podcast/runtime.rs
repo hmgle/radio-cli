@@ -161,7 +161,12 @@ impl Runtime {
                 {
                     episode.position_ms = player.position_ms;
                 }
-                Some(Arc::new(super::progressive::Captions::new(episode)))
+                let asr_lang = crate::transcript::parse_asr_language(
+                    &crate::transcript::asr_source_key(config),
+                );
+                Some(Arc::new(super::progressive::Captions::new_with_language(
+                    episode, asr_lang,
+                )))
             } else {
                 None
             };

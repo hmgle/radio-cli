@@ -681,9 +681,10 @@ impl Engine {
                     .subtitles
                     .publish_episode(generation, episode, update);
             }
-            let (source, lang) = self.session.subtitles.episode_metadata();
+            let (source, lang, source_rev) = self.session.subtitles.episode_metadata();
             let source_owned = source;
             let lang_owned = lang.map(str::to_owned);
+            let rev_owned = source_rev.map(str::to_owned);
             let asr_active = self.podcast_runtime.is_transcribing_episode(&episode.id);
             self.session.translation.update_episode(
                 &self.session.config,
@@ -693,6 +694,7 @@ impl Engine {
                 &self.session.subtitles.snapshot.history,
                 source_owned,
                 lang_owned.as_deref(),
+                rev_owned.as_deref(),
                 asr_active,
             );
             self.session
