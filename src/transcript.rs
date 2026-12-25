@@ -29,7 +29,16 @@ const EOF_PROBE_DURATION_MS: u64 = 1_000;
 
 pub(crate) fn asr_source_key(config: &Config) -> String {
     let s = &config.settings.subtitles;
-    format!("{}:{}:{}:v2", s.model, s.language, s.max_segment_secs)
+    let ver = if crate::speech::supports_token_timestamp_split(&s.model) {
+        "v3"
+    } else {
+        "v2"
+    };
+    let mut key = format!("{}:{}:{}:{ver}", s.model, s.language, s.max_segment_secs);
+    if s.effective_vad_profile() == crate::config::SubtitleVadProfile::HighRecall {
+        key.push_str(":vad-high-recall");
+    }
+    key
 }
 
 pub(crate) struct VerifiedWindow {
@@ -1197,7 +1206,11 @@ fn transcribe_recording_range_with<R>(
             }
             break;
         };
-        let audio = verified.audio;
+        let mut audio = verified.audio;
+        audio.clip_ms = Some((
+            origin.saturating_sub(audio.start_ms),
+            (origin + WINDOW).saturating_sub(audio.start_ms),
+        ));
         let chunk_end = start.saturating_add(audio.duration_ms);
         if reconcile_end_ms(
             &mut partial.end_ms,
@@ -3274,5 +3287,28 @@ for line in sys.stdin:
         let replayed_none = load_recording_transcript(&config, &rec).unwrap().unwrap();
         assert!(replayed_none.end_ms.is_none());
         assert_eq!(replayed_none.segments.len(), 2);
+    }
+
+    #[test]
+    fn asr_source_key_versions_sensevoice_and_vad_profile_while_preserving_qwen3_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        assert_eq!(asr_source_key(&config), "sensevoice-small-int8:auto:8:v3");
+
+        config.settings.subtitles.vad_profile = crate::config::SubtitleVadProfile::HighRecall;
+        assert_eq!(
+            asr_source_key(&config),
+            "sensevoice-small-int8:auto:8:v3:vad-high-recall"
+        );
+
+        config.settings.subtitles.model = "sensevoice-small-yue-int8".into();
+        assert_eq!(
+            asr_source_key(&config),
+            "sensevoice-small-yue-int8:auto:8:v3"
+        );
+
+        // Qwen3 retains `:v2` and ignores high-recall VAD profile.
+        config.settings.subtitles.model = "qwen3-asr-0.6b-int8".into();
+        assert_eq!(asr_source_key(&config), "qwen3-asr-0.6b-int8:auto:8:v2");
     }
 }

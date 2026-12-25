@@ -28,6 +28,7 @@ pub(crate) struct ChunkRecognizer {
     events: Option<Receiver<std::result::Result<Event, String>>>,
     reader: Option<JoinHandle<()>>,
     stderr: Option<JoinHandle<Vec<u8>>>,
+    supports_clip: bool,
     _lock: models::ResourceLock,
     _inference: Option<models::InferenceLock>,
 }
@@ -58,17 +59,19 @@ impl ChunkRecognizer {
         stop: &Arc<AtomicBool>,
     ) -> Result<Self> {
         let lock = prepare_runtime(config, stop, None)?;
+        let supports_clip = super::supports_token_timestamp_split(&config.settings.subtitles.model);
         Self::spawn_with_inference(
             worker_command_mode(config, 0, true, true),
             lock,
             Some(inference),
+            supports_clip,
             stop,
         )
     }
 
     #[cfg(test)]
     fn spawn(command: Command, lock: models::ResourceLock, stop: &AtomicBool) -> Result<Self> {
-        Self::spawn_with_inference(command, lock, None, stop)
+        Self::spawn_with_inference(command, lock, None, false, stop)
     }
 
     #[cfg(test)]
@@ -79,13 +82,15 @@ impl ChunkRecognizer {
         stop: &AtomicBool,
     ) -> Result<Self> {
         let lock = models::lock(config, false)?;
-        Self::spawn_with_inference(command, lock, inference, stop)
+        let supports_clip = super::supports_token_timestamp_split(&config.settings.subtitles.model);
+        Self::spawn_with_inference(command, lock, inference, supports_clip, stop)
     }
 
     fn spawn_with_inference(
         command: Command,
         lock: models::ResourceLock,
         inference: Option<models::InferenceLock>,
+        supports_clip: bool,
         stop: &AtomicBool,
     ) -> Result<Self> {
         let mut child = crate::process::spawn_owned(command)?;
@@ -96,6 +101,7 @@ impl ChunkRecognizer {
             events: Some(events),
             reader: Some(reader),
             stderr: Some(stderr),
+            supports_clip,
             _lock: lock,
             _inference: inference,
         };
@@ -144,7 +150,14 @@ impl ChunkRecognizer {
         stop: &AtomicBool,
         mut emit: impl FnMut(Segment) -> Result<()>,
     ) -> Result<()> {
-        let request = serde_json::json!({"path":audio.path});
+        let request = match audio.clip_ms.filter(|_| self.supports_clip) {
+            Some((clip_start_ms, clip_end_ms)) => serde_json::json!({
+                "path": audio.path,
+                "clip_start_ms": clip_start_ms,
+                "clip_end_ms": clip_end_ms,
+            }),
+            None => serde_json::json!({"path": audio.path}),
+        };
         writeln!(self.child.stdin.as_mut().unwrap(), "{request}")?;
         let mut deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -158,7 +171,7 @@ impl ChunkRecognizer {
                         "invalid speech segment time range"
                     );
                     let text = crate::clean_text(&event.text);
-                    if !text.trim().is_empty() && event.start_ms < audio.duration_ms {
+                    if super::has_speech_content(&text) && event.start_ms < audio.duration_ms {
                         emit(Segment {
                             epoch: 0,
                             start_ms: audio.start_ms + event.start_ms,
@@ -178,6 +191,7 @@ pub(crate) struct DecodedChunk {
     path: PathBuf,
     pub start_ms: u64,
     pub duration_ms: u64,
+    pub clip_ms: Option<(u64, u64)>,
 }
 #[cfg(test)]
 impl DecodedChunk {
@@ -186,6 +200,7 @@ impl DecodedChunk {
             path,
             start_ms,
             duration_ms,
+            clip_ms: None,
         }
     }
 }
@@ -257,6 +272,7 @@ pub(crate) fn decode_chunk_with_preroll(
         path,
         start_ms,
         duration_ms: 0,
+        clip_ms: None,
     };
     let mut command = Command::new(&config.settings.ffmpeg);
     command.args([
@@ -437,6 +453,7 @@ mod tests {
                 path: dir.path().join("unused"),
                 start_ms: start,
                 duration_ms: 100,
+                clip_ms: None,
             };
             worker
                 .recognize(&audio, &stop, |segment| {
@@ -466,6 +483,7 @@ mod tests {
             path: dir.path().join("unused"),
             start_ms: 0,
             duration_ms: 100,
+            clip_ms: None,
         };
         assert!(
             worker
@@ -555,5 +573,65 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn chunk_recognizer_filters_punctuation_only_and_sends_clip_only_for_sensevoice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        let stop = AtomicBool::new(false);
+        let req_log = dir.path().join("req.log");
+        let script = format!(
+            "printf '%s\\n' '{{\"v\":1,\"epoch\":0,\"type\":\"ready\"}}'; \
+             while IFS= read -r request; do \
+               printf '%s\\n' \"$request\" >> '{}'; \
+               printf '%s\\n' '{{\"v\":1,\"epoch\":0,\"type\":\"segment\",\"start_ms\":10,\"end_ms\":20,\"text\":\"...，。！\"}}'; \
+               printf '%s\\n' '{{\"v\":1,\"epoch\":0,\"type\":\"segment\",\"start_ms\":20,\"end_ms\":40,\"text\":\"嗯\"}}'; \
+               printf '%s\\n' '{{\"v\":1,\"epoch\":0,\"type\":\"segment\",\"start_ms\":40,\"end_ms\":60,\"text\":\"OK\"}}'; \
+               printf '%s\\n' '{{\"v\":1,\"epoch\":0,\"type\":\"done\"}}'; \
+             done",
+            req_log.display()
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut sv = ChunkRecognizer::spawn_for_test(&config, cmd, None, &stop).unwrap();
+        let audio = DecodedChunk {
+            path: dir.path().join("unused"),
+            start_ms: 14_000,
+            duration_ms: 100,
+            clip_ms: Some((1_000, 16_000)),
+        };
+        let mut texts = vec![];
+        sv.recognize(&audio, &stop, |s| {
+            texts.push(s.text);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(texts, ["嗯", "OK"]);
+        drop(sv);
+
+        config.settings.subtitles.model = "qwen3-asr-0.6b-int8".into();
+        let mut cmd2 = Command::new("sh");
+        cmd2.args(["-c", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut qwen = ChunkRecognizer::spawn_for_test(&config, cmd2, None, &stop).unwrap();
+        qwen.recognize(&audio, &stop, |_| Ok(())).unwrap();
+        drop(qwen);
+
+        let lines: Vec<serde_json::Value> = fs::read_to_string(&req_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["clip_start_ms"], 1_000);
+        assert_eq!(lines[0]["clip_end_ms"], 16_000);
+        assert!(lines[1].get("clip_start_ms").is_none());
+        assert!(lines[1].get("clip_end_ms").is_none());
     }
 }

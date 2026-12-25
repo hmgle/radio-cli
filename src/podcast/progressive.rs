@@ -547,7 +547,11 @@ fn generate_range_with_decoder(
             }
             break;
         };
-        let audio = verified.audio;
+        let mut audio = verified.audio;
+        audio.clip_ms = Some((
+            origin.saturating_sub(audio.start_ms),
+            (origin + WINDOW).saturating_sub(audio.start_ms),
+        ));
         let chunk_end = start.saturating_add(audio.duration_ms);
         if reconcile_end_ms(
             &mut partial.end_ms,
@@ -730,7 +734,11 @@ fn generate_with_decoder(
             past_eof_window = Some(past_eof_window.map_or(index, |prev| prev.min(index)));
             continue;
         };
-        let audio = verified.audio;
+        let mut audio = verified.audio;
+        audio.clip_ms = Some((
+            origin.saturating_sub(audio.start_ms),
+            (origin + WINDOW).saturating_sub(audio.start_ms),
+        ));
         let chunk_end = start.saturating_add(audio.duration_ms);
         if reconcile_end_ms(
             &mut partial.end_ms,

@@ -361,6 +361,7 @@ help_commands = """
 :set subtitles.model ID\t切换会话字幕模型
 :set subtitles.sync off|delayed\t切换会话直播字幕同步模式
 :set subtitles.sync_delay_secs 4-20\t修改会话字幕延迟同步缓冲秒数
+:set subtitles.vad_profile standard|high-recall\t修改官方 SenseVoice 会话语音检测灵敏度
 :doctor\t检查音频依赖与目录权限
 :focus sources|list|details|player|activity|map\t
 :quit / :q\t收尾并退出
@@ -438,7 +439,7 @@ command_nothing_playing = "尚未播放"
 command_nothing_playing_uuid = "尚未播放；请指定电台 UUID"
 command_unknown_help = "未知命令: {word}"
 command_unknown = "未知 TUI 命令；:help 查看帮助"
-command_usage_set = "用法: set language en|zh-CN / set mouse true|false / set subtitles.model ID / set subtitles.sync off|delayed / set subtitles.sync_delay_secs 4-20"
+command_usage_set = "用法: set language en|zh-CN / set mouse true|false / set subtitles.model ID / set subtitles.sync off|delayed / set subtitles.sync_delay_secs 4-20 / set subtitles.vad_profile standard|high-recall"
 command_usage_volume = "用法: volume <0–100>"
 command_usage_focus = "用法: focus sources|list|details|player|activity|map"
 command_process_options = "TUI 命令不接受进程级配置参数"

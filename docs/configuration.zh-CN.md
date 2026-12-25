@@ -344,6 +344,7 @@ model = "sensevoice-small-int8"
 language = "auto"
 threads = 0
 max_segment_secs = 8
+vad_profile = "standard"
 uv = "uv"
 # model_mirror = "https://mirror.example.com/radio-models/"
 ```
@@ -356,11 +357,12 @@ uv = "uv"
 | `model` | `"sensevoice-small-int8"` | 此模型、`"sensevoice-small-yue-int8"` 或 `"qwen3-asr-0.6b-int8"`，必须先安装。 |
 | `language` | `"auto"` | SenseVoice：`auto`、`zh`、`yue`、`en`、`ja`、`ko`；仅 `sensevoice-small-int8` 遵循此取值。Qwen3 仅接受 `auto`。 |
 | `threads` | `0` | 自动使用半数逻辑核心，限制在 1–4；显式值为 1–32。 |
-| `max_segment_secs` | `8` | VAD 语音目标段长，范围 2–20 秒，可能包含短暂的尾部停顿；延迟同步模式下上限收紧为 `clamp(sync_delay_secs - 2, 2, 5)` 秒（为尾静音与推理留出余量），同时尊重更短的显式值。 |
+| `max_segment_secs` | `8` | 单条字幕目标时长，范围 2–20 秒。离线 SenseVoice 转写保持至少 8 秒 Silero VAD 上下文并在识别后按 token 时间戳平衡断句（无可靠时间戳时保全原文）；直连直播与延迟同步模式保持各自延迟/活跃缓冲预算（延迟同步下上限为 `clamp(sync_delay_secs - 2, 2, 5)` 秒）。 |
+| `vad_profile` | `"standard"` | Silero VAD 语音检测灵敏度：`"standard"`（阈值 `0.50`、最短语音 `250ms`）或 `"high-recall"`（阈值 `0.30`、最短语音 `120ms`）；高召回仅对官方 `sensevoice-small-int8` 生效，其余模型自动保持 `"standard"`。 |
 | `uv` | `"uv"` | 仅 `setup` 使用的可执行文件名或路径。 |
 | `model_mirror` | 未设置 | 可选模型下载基础 URL，失败回退官方源，仍执行固定 SHA-256 校验。 |
 
-`:set subtitles.model ID` 切换会话模型并重启识别；`:subtitles toggle` 切换开关；
+`:set subtitles.model ID` 切换会话模型并重启识别；`:set subtitles.vad_profile standard|high-recall` 切换会话 VAD 灵敏度；`:subtitles toggle` 切换开关；
 `:subtitles sync [delayed|off|toggle]`、`:set subtitles.sync off|delayed` 和
 `:set subtitles.sync_delay_secs 4-20` 用于调整当前会话的延迟同步模式与缓冲秒数。
 这些命令不会改写配置文件。

@@ -727,6 +727,7 @@ pub(super) fn execute(
             _ => unreachable!(),
         },
         Command::SubtitleModel(id) => engine.set_subtitle_model(id)?,
+        Command::SubtitleVadProfile(profile) => engine.set_subtitle_vad_profile(profile)?,
         Command::SubtitleSync {
             mode,
             enable_subtitles,

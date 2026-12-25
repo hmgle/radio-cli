@@ -951,6 +951,7 @@ fn worker_command_synced(config: &Config, epoch: u64, active_delay_secs: u8) -> 
         "language": settings.language,
         "threads": settings.effective_threads(),
         "max_segment_secs": settings.effective_sync_max_segment_secs_for(active_delay_secs),
+        "vad_profile": settings.effective_vad_profile().as_str(),
     });
     let mut command = Command::new(models::python(config));
     command
@@ -1137,7 +1138,7 @@ fn run_synced_with_worker(
                         );
                         if event.lag_ms <= max_lag_ms {
                             let text = crate::clean_text(&event.text);
-                            if !text.trim().is_empty() {
+                            if super::has_speech_content(&text) {
                                 send(
                                     &sender,
                                     Notice::Segment(Segment {
@@ -1209,7 +1210,18 @@ pub(super) fn worker_command_mode(
     chunks: bool,
 ) -> Command {
     let settings = &config.settings.subtitles;
-    let args = serde_json::json!({"epoch":epoch,"offline":offline,"chunks":chunks,"model":settings.model,"model_dir":models::model_dir(config, &settings.model),"vad":models::model_dir(config,"silero-vad").join("silero_vad.onnx"),"language":settings.language,"threads":settings.effective_threads(),"max_segment_secs":settings.max_segment_secs.min(if chunks { 8 } else { 20 })});
+    let args = serde_json::json!({
+        "epoch": epoch,
+        "offline": offline,
+        "chunks": chunks,
+        "model": settings.model,
+        "model_dir": models::model_dir(config, &settings.model),
+        "vad": models::model_dir(config, "silero-vad").join("silero_vad.onnx"),
+        "language": settings.language,
+        "threads": settings.effective_threads(),
+        "max_segment_secs": settings.max_segment_secs.min(if chunks { 8 } else { 20 }),
+        "vad_profile": settings.effective_vad_profile().as_str(),
+    });
     let mut command = Command::new(models::python(config));
     command
         .args([
@@ -1403,7 +1415,7 @@ fn run_processes_with_inference(
                         );
                         if event.lag_ms <= 30000 {
                             let text = crate::clean_text(&event.text);
-                            if !text.trim().is_empty() {
+                            if super::has_speech_content(&text) {
                                 let end_ms = if output.is_some() {
                                     event.end_ms.max(event.start_ms.saturating_add(1))
                                 } else {

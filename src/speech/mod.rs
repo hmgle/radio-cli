@@ -13,3 +13,16 @@ pub(crate) use chunks::{
     decode_chunk_with_preroll,
 };
 pub(crate) use models::check_available as check_transcription;
+
+/// Reports whether ASR text contains at least one Unicode letter or number,
+/// filtering punctuation/symbol-only noise while keeping short replies like
+/// "嗯", "对", "OK", or "1".
+pub(crate) fn has_speech_content(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+}
+
+/// Reports whether `model` emits reliable per-token timestamps suitable for
+/// post-ASR segment duration splitting.
+pub(crate) fn supports_token_timestamp_split(model: &str) -> bool {
+    matches!(model, "sensevoice-small-int8" | "sensevoice-small-yue-int8")
+}

@@ -298,6 +298,7 @@ pub(super) enum Command {
     },
     Subtitles(String),
     SubtitleModel(String),
+    SubtitleVadProfile(crate::config::SubtitleVadProfile),
     SubtitleSync {
         mode: Option<crate::config::SubtitleSyncMode>,
         enable_subtitles: bool,
@@ -391,6 +392,8 @@ pub(super) const COMPLETIONS: &[&str] = &[
     "set subtitles.sync off",
     "set subtitles.sync delayed",
     "set subtitles.sync_delay_secs 8",
+    "set subtitles.vad_profile standard",
+    "set subtitles.vad_profile high-recall",
     "sync",
     "refresh",
     "sync-cancel",
@@ -596,6 +599,14 @@ pub(super) fn parse(
                     .filter(|n| (4..=20).contains(n))
                     .ok_or_else(|| anyhow::anyhow!(crate::t!("command_usage_set")))?;
                 return Ok(Parsed::Worker(Command::SubtitleSyncDelay(delay)));
+            }
+            "subtitles.vad_profile" => {
+                let profile = match words[2].as_str() {
+                    "standard" => crate::config::SubtitleVadProfile::Standard,
+                    "high-recall" => crate::config::SubtitleVadProfile::HighRecall,
+                    _ => bail!(crate::t!("command_usage_set")),
+                };
+                return Ok(Parsed::Worker(Command::SubtitleVadProfile(profile)));
             }
             "language" if matches!(words[2].as_str(), "en" | "zh-CN") => {
                 return Ok(Parsed::Worker(Command::SetLanguage(words[2].clone())));

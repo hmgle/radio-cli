@@ -362,6 +362,7 @@ The last 100 commands persist in command-history.json in the data directory
 :set subtitles.model ID\tChange the session subtitle model
 :set subtitles.sync off|delayed\tSwitch live subtitle synchronization mode for this session
 :set subtitles.sync_delay_secs 4-20\tChange delayed sync playback buffer for this session
+:set subtitles.vad_profile standard|high-recall\tSet VAD sensitivity for official SenseVoice in this session
 :doctor\tCheck media tools and directory permissions
 :focus sources|list|details|player|activity|map\t
 :quit / :q\tFinalize and quit
@@ -439,7 +440,7 @@ command_nothing_playing = "Nothing is playing"
 command_nothing_playing_uuid = "Nothing is playing; give a station UUID"
 command_unknown_help = "Unknown command: {word}"
 command_unknown = "Unknown TUI command; :help shows usage"
-command_usage_set = "Usage: set language en|zh-CN / set mouse true|false / set subtitles.model ID / set subtitles.sync off|delayed / set subtitles.sync_delay_secs 4-20"
+command_usage_set = "Usage: set language en|zh-CN / set mouse true|false / set subtitles.model ID / set subtitles.sync off|delayed / set subtitles.sync_delay_secs 4-20 / set subtitles.vad_profile standard|high-recall"
 command_usage_volume = "Usage: volume <0–100>"
 command_usage_focus = "Usage: focus sources|list|details|player|activity|map"
 command_process_options = "TUI commands do not accept process-level options"

@@ -12,14 +12,390 @@ import struct
 import sys
 import threading
 import time
+import unicodedata
 
 RATE = 16000
 WINDOW = 512
 FRAME_HEADER = struct.Struct("<QI")
 MAX_FRAMED_SAMPLES = RATE
+MAX_TOKENS = 16384
 
 # Both presets share the SenseVoice graph, inputs, and vocabulary.
 SENSE_VOICE = frozenset({"sensevoice-small-int8", "sensevoice-small-yue-int8"})
+OFFICIAL_SENSE_VOICE = "sensevoice-small-int8"
+
+SENTENCE_PUNCT = frozenset("。！？.!?;；…")
+CLAUSE_PUNCT = frozenset("，,、：:—")
+OPENING_PUNCT = frozenset("([{\"“‘（《「『【〈〔")
+
+
+def clean_text(text):
+    """Strip control characters and collapse whitespace."""
+    out = []
+    last_space = True
+    for ch in text:
+        if ch in ("\r", "\n", "\t") or ch.isspace():
+            if not last_space:
+                out.append(" ")
+                last_space = True
+            continue
+        if unicodedata.category(ch).startswith("C"):
+            continue
+        out.append(ch)
+        last_space = False
+    return "".join(out).strip()
+
+
+def has_speech_content(text):
+    """Return True if text has at least one Unicode letter or number."""
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat and cat[0] in ("L", "N"):
+            return True
+    return False
+
+
+def is_all_zero(samples):
+    """Skip all-zero PCM slices so silence never triggers recognizer hallucination."""
+    if not len(samples):
+        return True
+    if hasattr(samples, "any"):
+        return not bool(samples.any())
+    return not any(samples)
+
+
+def silero_vad_params(model, vad_profile):
+    """Return (threshold, min_silence_duration, min_speech_duration)."""
+    if model == OFFICIAL_SENSE_VOICE and vad_profile == "high-recall":
+        return 0.30, 0.5, 0.12
+    return 0.5, 0.5, 0.25
+
+
+def silero_max_speech_duration(model, max_segment_secs, offline):
+    """Keep offline SenseVoice VAD at >=8s and split post-ASR via token timestamps.
+
+    Direct live and delayed synced live keep the caller's latency budget.
+    """
+    if offline and model in SENSE_VOICE:
+        return max(8, max_segment_secs)
+    return max_segment_secs
+
+
+def _is_latin_or_digit(ch):
+    if "0" <= ch <= "9":
+        return True
+    if ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
+        return True
+    cat = unicodedata.category(ch)
+    if not cat:
+        return False
+    if cat[0] == "N":
+        return True
+    if cat[0] == "L":
+        return "LATIN" in unicodedata.name(ch, "")
+    return False
+
+
+def _is_punct(ch):
+    cat = unicodedata.category(ch)
+    return bool(cat) and cat[0] == "P"
+
+
+def _is_word_safe_cut(tokens, cut):
+    if cut <= 0 or cut >= len(tokens):
+        return False
+    prev = tokens[cut - 1]
+    nxt = tokens[cut]
+    if not prev or not nxt:
+        return True
+    last_ch = prev[-1]
+    first_ch = nxt[0]
+    if last_ch.isspace() or first_ch.isspace():
+        return True
+    # Protect decimal and thousands separators (e.g. 3.14, 1,000).
+    if last_ch in (".", ",") and first_ch.isdigit():
+        return False
+    if last_ch.isdigit() and first_ch in (".", ",") and cut + 1 < len(tokens):
+        if tokens[cut + 1] and tokens[cut + 1][0].isdigit():
+            return False
+    # Protect contractions and hyphenated terms (e.g. don't, co-op).
+    if first_ch in ("'", "’", "-"):
+        return False
+    if last_ch in ("'", "’", "-") and _is_latin_or_digit(first_ch):
+        return False
+    # Keep opening quotes/brackets with the following word and closing/trailing
+    # punctuation with the preceding word.
+    if last_ch in OPENING_PUNCT:
+        return False
+    if _is_punct(first_ch) and first_ch not in OPENING_PUNCT:
+        return False
+    # Never cut inside a Latin/alphanumeric BPE word.
+    if _is_latin_or_digit(last_ch) and _is_latin_or_digit(first_ch):
+        return False
+    return True
+
+
+def _timestamps_reliable(full_text, tokens, timestamps, seg_dur_secs):
+    if not tokens or not timestamps:
+        return False
+    n = len(tokens)
+    if n < 2 or n > MAX_TOKENS or len(timestamps) != n:
+        return False
+    prev = -1.0
+    for i, ts in enumerate(timestamps):
+        try:
+            val = float(ts)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(val) or val < -0.05 or val > seg_dur_secs + 0.50:
+            return False
+        if i > 0 and val < prev - 0.001:
+            return False
+        prev = val
+    if float(timestamps[-1]) - float(timestamps[0]) <= 0.05:
+        return False
+    return clean_text("".join(tokens)) == full_text
+
+
+def _adaptive_pause_threshold(tok_ms):
+    deltas = sorted(
+        tok_ms[i] - tok_ms[i - 1]
+        for i in range(1, len(tok_ms))
+        if tok_ms[i] > tok_ms[i - 1]
+    )
+    if not deltas:
+        return 450
+    median = deltas[len(deltas) // 2]
+    return max(450, median + 250)
+
+
+def _boundary_tier(prev_tok, gap_ms, pause_thresh):
+    stripped = prev_tok.rstrip()
+    if stripped:
+        tail = stripped[-1]
+        if tail in SENTENCE_PUNCT:
+            return 3
+        if tail in CLAUSE_PUNCT:
+            return 2
+    if gap_ms >= pause_thresh:
+        return 1
+    return 0
+
+
+def split_by_token_timestamps(start_ms, end_ms, max_dur_ms, text, tokens, timestamps):
+    """Split a decoded segment to <= max_dur_ms using token timestamps and DP.
+
+    Returns a list of (seg_start_ms, seg_end_ms, seg_text). Falls back to the
+    intact utterance whenever timestamps are absent/unreliable or an atomic unit
+    cannot be split without breaking a word or number.
+    """
+    full_text = clean_text(text)
+    if not has_speech_content(full_text) or end_ms <= start_ms:
+        return []
+    if max_dur_ms <= 0 or end_ms - start_ms <= max_dur_ms:
+        return [(start_ms, end_ms, full_text)]
+
+    seg_dur_secs = (end_ms - start_ms) / 1000.0
+    if not _timestamps_reliable(full_text, tokens, timestamps, seg_dur_secs):
+        return [(start_ms, end_ms, full_text)]
+
+    n = len(tokens)
+    tok_ms = []
+    for i, ts in enumerate(timestamps):
+        ms = start_ms + int(round(float(ts) * 1000.0))
+        ms = max(start_ms, min(end_ms, ms))
+        if i > 0 and ms < tok_ms[-1]:
+            ms = tok_ms[-1]
+        tok_ms.append(ms)
+
+    has_speech = [False] * n
+    speech_prefix = [0] * (n + 1)
+    prev_speech_ms = [start_ms] * (n + 1)
+    first_speech = -1
+    last_speech = -1
+    for i, tok in enumerate(tokens):
+        speech_prefix[i + 1] = speech_prefix[i]
+        prev_speech_ms[i + 1] = prev_speech_ms[i]
+        if has_speech_content(tok):
+            has_speech[i] = True
+            speech_prefix[i + 1] += 1
+            prev_speech_ms[i + 1] = tok_ms[i]
+            if first_speech < 0:
+                first_speech = i
+            last_speech = i
+    if first_speech < 0:
+        return []
+
+    lead_margin = 150
+    tail_margin = 500
+    eff_start = start_ms
+    if tok_ms[first_speech] - start_ms > lead_margin:
+        eff_start = tok_ms[first_speech] - lead_margin
+    eff_end = end_ms
+    if end_ms - tok_ms[last_speech] > tail_margin:
+        eff_end = tok_ms[last_speech] + tail_margin
+    if eff_end <= eff_start:
+        eff_start, eff_end = start_ms, end_ms
+    if eff_end - eff_start <= max_dur_ms:
+        return [(eff_start, eff_end, full_text)]
+
+    def range_has_speech(lo, hi):
+        return lo < hi and speech_prefix[hi] > speech_prefix[lo]
+
+    cuts = [0]
+    for c in range(1, n):
+        if _is_word_safe_cut(tokens, c) and range_has_speech(0, c) and range_has_speech(c, n):
+            cuts.append(c)
+    cuts.append(n)
+
+    m = len(cuts) - 1
+    if m <= 1:
+        return [(eff_start, eff_end, full_text)]
+
+    pause_thresh = _adaptive_pause_threshold(tok_ms)
+    pause_trim = 250
+
+    b_start = [eff_start] * (m + 1)
+    b_start[m] = eff_end
+    b_tier = [0] * (m + 1)
+    b_gap = [0] * (m + 1)
+    b_prev = [eff_start] * (m + 1)
+    for k in range(1, m):
+        c = cuts[k]
+        st = max(eff_start, min(eff_end - 1, tok_ms[c]))
+        b_start[k] = st
+        prev_t = tok_ms[c - 1]
+        if not has_speech[c - 1] and prev_t - prev_speech_ms[c] > tail_margin:
+            prev_t = prev_speech_ms[c] + tail_margin
+        if prev_t > st:
+            prev_t = st
+        b_prev[k] = prev_t
+        gap = max(0, st - prev_t)
+        b_gap[k] = gap
+        b_tier[k] = _boundary_tier(tokens[c - 1], gap, pause_thresh)
+
+    def piece_end(i, j):
+        if j == m:
+            return eff_end
+        p_start = b_start[i]
+        nxt = b_start[j]
+        gap = b_gap[j]
+        p_end = nxt
+        if gap > pause_trim and (gap >= pause_thresh or b_tier[j] >= 2 or nxt - p_start > max_dur_ms):
+            p_end = min(nxt, b_prev[j] + pause_trim)
+        if p_end <= p_start:
+            p_end = min(nxt, p_start + 1)
+        return p_end
+
+    total_dur = eff_end - eff_start
+    min_cues = max(1, (total_dur + max_dur_ms - 1) // max_dur_ms)
+    ideal_dur = total_dur / min_cues
+    min_good_dur = min(max_dur_ms // 3, 1200)
+
+    def cut_cost(k):
+        if k == m:
+            return 0
+        tier = b_tier[k]
+        if tier == 3:
+            return 0
+        if tier == 2:
+            return 350
+        if tier == 1:
+            return max(450, 800 - (b_gap[k] - pause_thresh) // 4)
+        return 2200
+
+    def edge_cost(j, dur):
+        cost = 1000 + cut_cost(j)
+        if dur > max_dur_ms:
+            cost += 1_000_000 + (dur - max_dur_ms) * 100
+        elif min_good_dur > 0 and dur < min_good_dur:
+            frac = (min_good_dur - dur) / min_good_dur
+            cost += 1500 + int(8000 * frac * frac)
+        diff = (dur - ideal_dur) / max_dur_ms
+        cost += int(300 * diff * diff)
+        return cost
+
+    inf = 1 << 60
+    dp = [inf] * (m + 1)
+    dp[m] = 0
+    nxt_cut = [-1] * (m + 1)
+    nxt_end = [eff_end] * (m + 1)
+
+    for i in range(m - 1, -1, -1):
+        p_start = b_start[i]
+        had_positive = False
+        for j in range(i + 1, m + 1):
+            if j < m and b_start[j] <= p_start:
+                continue
+            if not range_has_speech(cuts[i], cuts[j]):
+                continue
+            first_reachable = not had_positive
+            had_positive = True
+            p_end = piece_end(i, j)
+            dur = p_end - p_start
+            if dur > max_dur_ms and not first_reachable:
+                if j < m and b_prev[j] - p_start > max_dur_ms:
+                    break
+                continue
+            if dp[j] >= inf:
+                continue
+            cand = edge_cost(j, dur) + dp[j]
+            if cand < dp[i]:
+                dp[i] = cand
+                nxt_cut[i] = j
+                nxt_end[i] = p_end
+
+    if nxt_cut[0] < 0:
+        return [(eff_start, eff_end, full_text)]
+
+    out = []
+    idx = 0
+    while idx < m:
+        j = nxt_cut[idx]
+        if j <= idx or j > m:
+            seg_toks = tokens[cuts[idx]:n]
+            seg_s, seg_e = b_start[idx], eff_end
+            idx = m
+        else:
+            seg_toks = tokens[cuts[idx]:cuts[j]]
+            seg_s, seg_e = b_start[idx], nxt_end[idx]
+            idx = j
+        piece_text = clean_text("".join(seg_toks))
+        if not has_speech_content(piece_text):
+            continue
+        if out and seg_s < out[-1][1]:
+            seg_s = out[-1][1]
+        seg_e = min(seg_e, eff_end)
+        if seg_e <= seg_s:
+            if seg_s < eff_end:
+                seg_e = seg_s + 1
+            elif eff_end > start_ms:
+                seg_s = eff_end - 1
+                seg_e = eff_end
+        out.append((seg_s, seg_e, piece_text))
+
+    return out if out else [(start_ms, end_ms, full_text)]
+
+
+def decode_and_split(recognizer, samples, start_ms, end_ms, max_dur_ms, allow_split):
+    """Decode one PCM slice and return filtered (start_ms, end_ms, text) tuples."""
+    if is_all_zero(samples):
+        return []
+    stream = recognizer.create_stream()
+    stream.accept_waveform(RATE, samples)
+    recognizer.decode_stream(stream)
+    res = stream.result
+    raw_text = getattr(res, "text", "") or ""
+    if allow_split and max_dur_ms > 0:
+        tokens = getattr(res, "tokens", None)
+        timestamps = getattr(res, "timestamps", None)
+        return split_by_token_timestamps(
+            start_ms, end_ms, max_dur_ms, raw_text, tokens, timestamps
+        )
+    text = clean_text(raw_text)
+    if not has_speech_content(text):
+        return []
+    return [(start_ms, max(start_ms + 1, end_ms), text)]
 
 
 class AudioQueue:
@@ -196,28 +572,44 @@ def read_pcm(source, pcm, origin, emit):
         offset += len(samples)
 
 
-def run_file(source, vad, recognizer, emit, np, announce=True):
+def run_file(source, vad, recognizer, emit, np, announce=True,
+             max_segment_secs=0, allow_split=False,
+             clip_start_ms=None, clip_end_ms=None):
     """Backpressure retains every sample, independent of wall clock or speed."""
+    has_clip = clip_start_ms is not None and clip_end_ms is not None
+    clip_lo = (int(clip_start_ms) * RATE) // 1000 if has_clip else 0
+    clip_hi = (int(clip_end_ms) * RATE) // 1000 if has_clip else 0
+    max_dur_ms = int(max_segment_secs) * 1000 if max_segment_secs > 0 else 0
+
     def drain():
         while not vad.empty():
             item = vad.front
             samples = item.samples.copy()
             start = item.start
             vad.pop()
+            if not len(samples) or start < 0:
+                continue
+            if has_clip:
+                seg_end = start + len(samples)
+                eff_start = max(start, clip_lo)
+                eff_end = min(seg_end, clip_hi)
+                if eff_end <= eff_start:
+                    continue
+                samples = samples[eff_start - start:eff_end - start]
+                start = eff_start
             # VAD may include a short tail beyond max_speech_duration.
             for cut in range(0, len(samples), 20 * RATE):
                 chunk = samples[cut:cut + 20 * RATE]
+                if is_all_zero(chunk):
+                    continue
                 emit("decoding")
-                stream = recognizer.create_stream()
-                stream.accept_waveform(RATE, chunk)
-                recognizer.decode_stream(stream)
-                text = stream.result.text.strip()
-                if text:
-                    start_ms = (start + cut) * 1000 // RATE
-                    end_ms = max(start_ms + 1, (start + cut + len(chunk)) * 1000 // RATE)
-                    emit("segment", start_ms=start_ms,
-                         end_ms=end_ms,
-                         text=text, lag_ms=0)
+                start_ms = (start + cut) * 1000 // RATE
+                end_ms = max(start_ms + 1, (start + cut + len(chunk)) * 1000 // RATE)
+                for seg_s, seg_e, seg_text in decode_and_split(
+                    recognizer, chunk, start_ms, end_ms, max_dur_ms, allow_split
+                ):
+                    emit("segment", start_ms=seg_s, end_ms=seg_e,
+                         text=seg_text, lag_ms=0)
                 emit("listening")
 
     if announce:
@@ -241,7 +633,8 @@ def run_file(source, vad, recognizer, emit, np, announce=True):
     emit("done")
 
 
-def run_chunks(source, vad, recognizer, emit, np):
+def run_chunks(source, vad, recognizer, emit, np,
+               max_segment_secs=0, allow_split=False):
     """Keep the model warm across bounded, independently seekable PCM windows."""
     emit("ready")
     for line in source:
@@ -251,9 +644,18 @@ def run_chunks(source, vad, recognizer, emit, np):
         path = request["path"]
         if os.path.getsize(path) > 32 * RATE * 4 + 2048:
             raise ValueError("oversized PCM chunk")
+        clip_start_ms = request.get("clip_start_ms")
+        clip_end_ms = request.get("clip_end_ms")
         vad.reset()
         with open(path, "rb") as audio:
-            run_file(audio, vad, recognizer, emit, np, announce=False)
+            run_file(
+                audio, vad, recognizer, emit, np,
+                announce=False,
+                max_segment_secs=max_segment_secs,
+                allow_split=allow_split,
+                clip_start_ms=clip_start_ms,
+                clip_end_ms=clip_end_ms,
+            )
 
 
 def emit_event(epoch, kind, **fields):
@@ -272,9 +674,10 @@ def run(args):
         with output_lock:
             emit_event(args["epoch"], kind, **fields)
 
+    model_id = args["model"]
     model = args["model_dir"]
     common = dict(num_threads=args["threads"], provider="cpu")
-    if args["model"] in SENSE_VOICE:
+    if model_id in SENSE_VOICE:
         recognizer = sherpa.OfflineRecognizer.from_sense_voice(
             model=os.path.join(model, "model.int8.onnx"),
             tokens=os.path.join(model, "tokens.txt"),
@@ -287,24 +690,40 @@ def run(args):
             tokenizer=os.path.join(model, "tokenizer"),
             feature_dim=128, max_total_len=768, max_new_tokens=256, **common)
 
+    offline = bool(args.get("offline", False)) or bool(args.get("chunks", False))
+    max_seg_secs = int(args["max_segment_secs"])
+    allow_split = model_id in SENSE_VOICE
+    threshold, min_silence, min_speech = silero_vad_params(
+        model_id, args.get("vad_profile", "standard")
+    )
+
     config = sherpa.VadModelConfig()
     config.silero_vad.model = args["vad"]
-    config.silero_vad.threshold = 0.5
-    config.silero_vad.min_silence_duration = 0.5
-    config.silero_vad.min_speech_duration = 0.25
-    config.silero_vad.max_speech_duration = args["max_segment_secs"]
+    config.silero_vad.threshold = threshold
+    config.silero_vad.min_silence_duration = min_silence
+    config.silero_vad.min_speech_duration = min_speech
+    config.silero_vad.max_speech_duration = silero_max_speech_duration(
+        model_id, max_seg_secs, offline
+    )
     config.silero_vad.window_size = WINDOW
     config.sample_rate = RATE
     config.num_threads = 1
     vad = sherpa.VoiceActivityDetector(config, buffer_size_in_seconds=40)
     if args.get("chunks", False):
-        run_chunks(sys.stdin.buffer, vad, recognizer, emit, np)
+        run_chunks(
+            sys.stdin.buffer, vad, recognizer, emit, np,
+            max_segment_secs=max_seg_secs, allow_split=allow_split,
+        )
         return
     if args.get("offline", False):
-        run_file(sys.stdin.buffer, vad, recognizer, emit, np)
+        run_file(
+            sys.stdin.buffer, vad, recognizer, emit, np,
+            max_segment_secs=max_seg_secs, allow_split=allow_split,
+        )
         return
     framed = bool(args.get("framed", False))
     max_lag_ms = max(30000, int(args.get("max_lag_ms", 30000)))
+    max_dur_ms = max_seg_secs * 1000
     pcm = AudioQueue(30 * RATE)
     speech = AudioQueue(20 * RATE)
     origin = [None]
@@ -340,6 +759,8 @@ def run(args):
         if item is None:
             break
         start, samples = item
+        if is_all_zero(samples):
+            continue
         end = start + len(samples)
         if framed:
             if framed_lag_ms(end, latest_sample[0]) > max_lag_ms:
@@ -349,17 +770,19 @@ def run(args):
             emit("gap")
             continue
         emit("decoding")
-        stream = recognizer.create_stream()
-        stream.accept_waveform(RATE, samples)
-        recognizer.decode_stream(stream)
-        text = stream.result.text.strip()
+        start_ms = start * 1000 // RATE
+        end_ms = max(start_ms + 1, end * 1000 // RATE)
+        pieces = decode_and_split(
+            recognizer, samples, start_ms, end_ms, max_dur_ms, allow_split
+        )
         if framed:
             lag = framed_lag_ms(end, latest_sample[0])
         else:
             lag = max(0, int((time.monotonic() - origin[0] - end / RATE) * 1000))
-        if text and lag <= max_lag_ms:
-            emit("segment", start_ms=start * 1000 // RATE,
-                 end_ms=end * 1000 // RATE, text=text, lag_ms=lag)
+        if pieces and lag <= max_lag_ms:
+            for seg_s, seg_e, seg_text in pieces:
+                emit("segment", start_ms=seg_s, end_ms=seg_e,
+                     text=seg_text, lag_ms=lag)
         elif lag > max_lag_ms:
             emit("gap")
         emit("listening")

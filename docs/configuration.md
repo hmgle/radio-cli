@@ -417,6 +417,7 @@ model = "sensevoice-small-int8"
 language = "auto"
 threads = 0
 max_segment_secs = 8
+vad_profile = "standard"
 uv = "uv"
 # model_mirror = "https://mirror.example.com/radio-models/"
 ```
@@ -429,11 +430,13 @@ uv = "uv"
 | `model` | `"sensevoice-small-int8"` | This model, `"sensevoice-small-yue-int8"`, or `"qwen3-asr-0.6b-int8"`; must already be installed. |
 | `language` | `"auto"` | SenseVoice: `auto`, `zh`, `yue`, `en`, `ja`, `ko`; only `sensevoice-small-int8` follows this setting. Qwen3 requires `auto`. |
 | `threads` | `0` | Automatic: half the logical cores, limited to 1–4; explicit values: 1–32. |
-| `max_segment_secs` | `8` | VAD speech target, 2–20 seconds; a short trailing pause may be included. Delayed sync caps this to `clamp(sync_delay_secs - 2, 2, 5)` seconds (leaving headroom for trailing silence and inference) while respecting shorter explicit values. |
+| `max_segment_secs` | `8` | Speech segment duration target, 2–20 seconds. For offline SenseVoice transcription, Silero VAD keeps at least an 8-second context window and enforces shorter targets post-ASR via token timestamps (preserving intact text when timestamps are unavailable); live and delayed sync keep the latency/active-delay VAD budget (`clamp(sync_delay_secs - 2, 2, 5)` in delayed sync). |
+| `vad_profile` | `"standard"` | Silero VAD sensitivity preset: `"standard"` (`threshold=0.50`, `min_speech=250ms`) or `"high-recall"` (`threshold=0.30`, `min_speech=120ms`). High-recall applies only to the official `sensevoice-small-int8` model; other models always retain `"standard"`. |
 | `uv` | `"uv"` | Executable name/path used only by `setup`. |
 | `model_mirror` | unset | Optional model download base URL, with official fallback and fixed SHA-256 checks. |
 
 `:set subtitles.model ID` changes the session model and restarts recognition;
+`:set subtitles.vad_profile standard|high-recall` changes the session VAD sensitivity;
 `:subtitles toggle` changes the session switch; `:subtitles sync [delayed|off|toggle]`,
 `:set subtitles.sync off|delayed`, and `:set subtitles.sync_delay_secs 4-20` adjust
 delayed synchronization for the session. None of these commands rewrite your config.

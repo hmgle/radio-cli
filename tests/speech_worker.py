@@ -138,7 +138,7 @@ class Queues(unittest.TestCase):
         vad = types.SimpleNamespace(reset=lambda: resets.append(True))
         recognizer = object()
         events = []
-        def file_mode(audio, detector, model, emit, np, announce):
+        def file_mode(audio, detector, model, emit, np, announce, **kwargs):
             self.assertIs(detector, vad)
             self.assertIs(model, recognizer)
             self.assertFalse(announce)
@@ -348,6 +348,160 @@ class Queues(unittest.TestCase):
         self.assertEqual(vad.resets, 1)
         # Pre-gap full window [1000, 1512), then post-gap [10000, 10512) + EOF tail [10512, 10600).
         self.assertEqual(out, [(1000, 512), (10000, 512), (10512, 88)])
+
+    def test_filters_all_zero_slices_and_non_speech_punctuation(self):
+        self.assertTrue(worker.is_all_zero([0.0] * 16))
+        self.assertFalse(worker.is_all_zero([0.0, 0.001, 0.0]))
+        self.assertFalse(worker.has_speech_content("   ...，。！？—🎵  "))
+        self.assertTrue(worker.has_speech_content("嗯"))
+        self.assertTrue(worker.has_speech_content("OK"))
+        self.assertTrue(worker.has_speech_content("1"))
+
+        calls = []
+
+        class CountingRecognizer:
+            def __init__(self, text):
+                self.text = text
+
+            def create_stream(self):
+                calls.append(True)
+                return types.SimpleNamespace(
+                    result=types.SimpleNamespace(text=self.text),
+                    accept_waveform=lambda rate, samples: None,
+                )
+
+            def decode_stream(self, stream):
+                pass
+
+        # All-zero slice never invokes recognizer.
+        self.assertEqual(
+            worker.decode_and_split(CountingRecognizer("hello"), [0.0] * 512, 0, 1000, 8000, True),
+            [],
+        )
+        self.assertEqual(calls, [])
+
+        # Punctuation-only output is dropped; short valid speech is retained.
+        self.assertEqual(
+            worker.decode_and_split(CountingRecognizer("...，。！"), [0.1] * 512, 0, 1000, 8000, True),
+            [],
+        )
+        self.assertEqual(
+            worker.decode_and_split(CountingRecognizer("嗯。"), [0.1] * 512, 0, 1000, 8000, True),
+            [(0, 1000, "嗯。")],
+        )
+
+    def test_vad_profile_and_max_speech_duration_scoping(self):
+        self.assertEqual(
+            worker.silero_vad_params("sensevoice-small-int8", "high-recall"),
+            (0.30, 0.5, 0.12),
+        )
+        self.assertEqual(
+            worker.silero_vad_params("sensevoice-small-int8", "standard"),
+            (0.5, 0.5, 0.25),
+        )
+        # Non-official models always stay on conservative defaults.
+        self.assertEqual(
+            worker.silero_vad_params("sensevoice-small-yue-int8", "high-recall"),
+            (0.5, 0.5, 0.25),
+        )
+        self.assertEqual(
+            worker.silero_vad_params("qwen3-asr-0.6b-int8", "high-recall"),
+            (0.5, 0.5, 0.25),
+        )
+        # Offline SenseVoice uses >=8s VAD context; direct/delayed live keep caller budget.
+        self.assertEqual(worker.silero_max_speech_duration("sensevoice-small-int8", 3, True), 8)
+        self.assertEqual(worker.silero_max_speech_duration("sensevoice-small-yue-int8", 4, True), 8)
+        self.assertEqual(worker.silero_max_speech_duration("sensevoice-small-int8", 12, True), 12)
+        self.assertEqual(worker.silero_max_speech_duration("sensevoice-small-int8", 4, False), 4)
+        self.assertEqual(worker.silero_max_speech_duration("qwen3-asr-0.6b-int8", 4, True), 4)
+
+    def test_token_timestamp_dp_split_prefers_punctuation_and_protects_words(self):
+        # 8s utterance with sentence break at 3.8s; max_dur = 4500ms.
+        tokens = ["Hello", " ", "world", ".", " ", "Next", " ", "sentence", " ", "3", ".", "14", "."]
+        timestamps = [0.2, 0.6, 0.8, 1.5, 3.6, 4.0, 4.4, 4.8, 5.6, 6.0, 6.2, 6.4, 7.2]
+        text = "Hello world. Next sentence 3.14."
+        pieces = worker.split_by_token_timestamps(0, 8000, 4500, text, tokens, timestamps)
+        self.assertEqual([t for _, _, t in pieces], ["Hello world.", "Next sentence 3.14."])
+        for s, e, _ in pieces:
+            self.assertLessEqual(e - s, 4500)
+            self.assertGreater(e, s)
+        self.assertLessEqual(pieces[0][1], pieces[1][0])
+
+        # Unreliable / missing timestamps preserve full text intact.
+        fallback = worker.split_by_token_timestamps(0, 8000, 4000, text, None, None)
+        self.assertEqual(fallback, [(0, 8000, text)])
+        mismatch = worker.split_by_token_timestamps(0, 8000, 4000, text, ["wrong", "tok"], [0.5, 7.5])
+        self.assertEqual(mismatch, [(0, 8000, text)])
+
+        # Drifted trailing punctuation does not force a false split.
+        drifted = worker.split_by_token_timestamps(
+            0, 6000, 4000, "你好。", ["你", "好", "。"], [0.5, 1.2, 5.8]
+        )
+        self.assertEqual(len(drifted), 1)
+        self.assertEqual(drifted[0][2], "你好。")
+        self.assertLessEqual(drifted[0][1] - drifted[0][0], 4000)
+
+        # Indivisible long decimal/word exceeding max_dur is kept intact without truncation.
+        atomic = worker.split_by_token_timestamps(
+            0, 5000, 2000, "1,000,000", ["1", ",", "000", ",", "000"], [0.2, 1.0, 2.0, 3.5, 4.5]
+        )
+        self.assertEqual(len(atomic), 1)
+        self.assertEqual(atomic[0][2], "1,000,000")
+
+    def test_run_file_clips_vad_segments_to_window_without_overlap_or_drop(self):
+        class SpanVad:
+            def __init__(self):
+                self.pending = []
+                self.emitted = False
+
+            def accept_waveform(self, samples):
+                pass
+
+            def flush(self):
+                if not self.emitted:
+                    self.emitted = True
+                    # Continuous 4s speech spanning [13s, 17s) inside a 17s chunk [14s..31s)?
+                    # In chunk-local coords: [0.5s, 2.5s) crossing clip_start=1.0s.
+                    self.pending.append(types.SimpleNamespace(
+                        start=int(0.5 * worker.RATE),
+                        samples=[0.2] * int(2.0 * worker.RATE),
+                    ))
+
+            def empty(self):
+                return not self.pending
+
+            @property
+            def front(self):
+                return self.pending[0]
+
+            def pop(self):
+                self.pending.pop(0)
+
+        seen_lengths = []
+
+        class CaptureRecognizer:
+            def create_stream(self):
+                return types.SimpleNamespace(
+                    result=types.SimpleNamespace(text="clipped speech"),
+                    accept_waveform=lambda rate, samples: seen_lengths.append(len(samples)),
+                )
+
+            def decode_stream(self, stream):
+                pass
+
+        events = []
+        np = types.SimpleNamespace(pad=lambda samples, padding: list(samples))
+        data = struct.pack("<f", 0.2) * worker.WINDOW
+        worker.run_file(
+            io.BytesIO(data), SpanVad(), CaptureRecognizer(),
+            lambda kind, **fields: events.append((kind, fields)), np,
+            announce=False, max_segment_secs=8, allow_split=False,
+            clip_start_ms=1000, clip_end_ms=16000,
+        )
+        segs = [f for k, f in events if k == "segment"]
+        self.assertEqual(len(segs), 1)
+        self.assertEqual((segs[0]["start_ms"], segs[0]["end_ms"]), (1000, 2500))
+        self.assertEqual(seen_lengths, [int(1.5 * worker.RATE)])
 
 
 if __name__ == "__main__":

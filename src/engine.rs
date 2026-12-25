@@ -732,6 +732,18 @@ impl Engine {
         Ok(())
     }
 
+    pub fn set_subtitle_vad_profile(
+        &mut self,
+        profile: crate::config::SubtitleVadProfile,
+    ) -> Result<()> {
+        let mut settings = self.session.config.settings.subtitles.clone();
+        settings.vad_profile = profile;
+        settings.validate()?;
+        self.session.config.settings.subtitles = settings;
+        self.session.subtitles.retry();
+        Ok(())
+    }
+
     pub fn set_subtitle_sync(
         &mut self,
         mode: Option<crate::config::SubtitleSyncMode>,

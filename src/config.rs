@@ -82,6 +82,23 @@ impl SubtitleSyncMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitleVadProfile {
+    #[default]
+    Standard,
+    HighRecall,
+}
+
+impl SubtitleVadProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::HighRecall => "high-recall",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct SubtitleSettings {
@@ -92,6 +109,7 @@ pub struct SubtitleSettings {
     pub language: String,
     pub threads: u8,
     pub max_segment_secs: u8,
+    pub vad_profile: SubtitleVadProfile,
     pub uv: String,
     pub model_mirror: Option<String>,
 }
@@ -106,6 +124,7 @@ impl Default for SubtitleSettings {
             language: "auto".into(),
             threads: 0,
             max_segment_secs: 8,
+            vad_profile: SubtitleVadProfile::Standard,
             uv: "uv".into(),
             model_mirror: None,
         }
@@ -158,6 +177,18 @@ impl SubtitleSettings {
 
     pub fn effective_sync_max_segment_secs(&self) -> u8 {
         self.effective_sync_max_segment_secs_for(self.sync_delay_secs)
+    }
+
+    /// High-recall Silero VAD sensitivity is scoped strictly to the official
+    /// `sensevoice-small-int8` model; other models retain conservative defaults.
+    pub fn effective_vad_profile(&self) -> SubtitleVadProfile {
+        if self.model == "sensevoice-small-int8"
+            && self.vad_profile == SubtitleVadProfile::HighRecall
+        {
+            SubtitleVadProfile::HighRecall
+        } else {
+            SubtitleVadProfile::Standard
+        }
     }
 }
 
@@ -530,6 +561,40 @@ mod tests {
                 "delay={delay}"
             );
         }
+    }
+
+    #[test]
+    fn subtitle_vad_profile_defaults_standard_and_scopes_high_recall_to_official_sensevoice() {
+        let default = SubtitleSettings::default();
+        assert_eq!(default.vad_profile, SubtitleVadProfile::Standard);
+        assert_eq!(
+            default.effective_vad_profile(),
+            SubtitleVadProfile::Standard
+        );
+
+        let official: Settings =
+            toml::from_str("[subtitles]\nmodel='sensevoice-small-int8'\nvad_profile='high-recall'")
+                .unwrap();
+        official.subtitles.validate().unwrap();
+        assert_eq!(
+            official.subtitles.effective_vad_profile(),
+            SubtitleVadProfile::HighRecall
+        );
+
+        for model in ["sensevoice-small-yue-int8", "qwen3-asr-0.6b-int8"] {
+            let other: Settings = toml::from_str(&format!(
+                "[subtitles]\nmodel='{model}'\nvad_profile='high-recall'"
+            ))
+            .unwrap();
+            other.subtitles.validate().unwrap();
+            assert_eq!(
+                other.subtitles.effective_vad_profile(),
+                SubtitleVadProfile::Standard,
+                "model={model}"
+            );
+        }
+
+        assert!(toml::from_str::<Settings>("[subtitles]\nvad_profile='aggressive'").is_err());
     }
 
     #[test]

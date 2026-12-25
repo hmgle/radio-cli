@@ -1166,6 +1166,31 @@ fn subtitle_commands_toggle_and_select_models_without_running_management() {
     assert!(command::parse("set subtitles.sync_delay_secs 3", None, None, &data.filter).is_err());
     assert!(command::parse("set subtitles.sync_delay_secs 21", None, None, &data.filter).is_err());
     assert!(command::parse("set subtitles.sync live", None, None, &data.filter).is_err());
+    assert!(matches!(
+        command::parse(
+            "set subtitles.vad_profile high-recall",
+            None,
+            None,
+            &data.filter
+        )
+        .unwrap(),
+        Parsed::Worker(Command::SubtitleVadProfile(
+            crate::config::SubtitleVadProfile::HighRecall
+        ))
+    ));
+    assert!(matches!(
+        command::parse(
+            "set subtitles.vad_profile standard",
+            None,
+            None,
+            &data.filter
+        )
+        .unwrap(),
+        Parsed::Worker(Command::SubtitleVadProfile(
+            crate::config::SubtitleVadProfile::Standard
+        ))
+    ));
+    assert!(command::parse("set subtitles.vad_profile turbo", None, None, &data.filter).is_err());
 }
 
 #[test]
