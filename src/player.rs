@@ -659,6 +659,9 @@ impl Player {
     pub fn toggle_mute(&mut self) -> Result<()> {
         self.command(json!(["cycle", "mute"]))
     }
+    pub fn set_mute(&mut self, muted: bool) -> Result<u64> {
+        self.request(json!(["set_property", "mute", muted]))
+    }
     pub fn volume(&mut self, delta: i32) -> Result<()> {
         self.command(json!(["add", "volume", delta]))
     }

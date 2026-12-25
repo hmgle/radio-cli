@@ -26,6 +26,15 @@ fn main() {
         return;
     }
     let socket = args.iter().find_map(|s| s.strip_prefix("--input-ipc-server=")).unwrap();
+    if let Ok(gate_path) = fs::read_to_string(exe.with_extension("ipc-wait-file")) {
+        let gate_path = gate_path.trim().to_owned();
+        if !gate_path.is_empty() {
+            let _ = fs::write(exe.with_extension("ipc-started"), "1");
+            while !std::path::Path::new(&gate_path).exists() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
     let path = exe.with_extension("commands");
     let mut log = OpenOptions::new().create(true).append(true).open(path).unwrap();
     let listener = UnixListener::bind(socket).unwrap();
@@ -95,6 +104,7 @@ fn main() {
         .unwrap_or(48_000);
     let initial_paused = args.iter().any(|s| s == "--pause=yes");
     let mut muted = args.iter().any(|s| s == "--mute=yes");
+    let shared_muted = Arc::new(AtomicBool::new(muted));
     let rawaudio_paused = Arc::new(AtomicBool::new(initial_paused));
     let mut rawaudio_reader: Option<thread::JoinHandle<()>> = None;
     let mut episode_eof = false;
@@ -153,6 +163,7 @@ fn main() {
                 if rawaudio_reader.is_none() {
                     let writer_r = writer.clone();
                     let paused_r = rawaudio_paused.clone();
+                    let muted_r = shared_muted.clone();
                     let done_r = done.clone();
                     let exe_r = exe.clone();
                     let bytes_per_sec = rawaudio_rate * 4;
@@ -196,6 +207,12 @@ fn main() {
                                     break;
                                 }
                                 Ok(n) => {
+                                    if !started {
+                                        let _ = fs::write(
+                                            exe_r.with_extension("first-pcm-muted"),
+                                            if muted_r.load(Ordering::Acquire) { "true" } else { "false" },
+                                        );
+                                    }
                                     total += n as u64;
                                     let secs = total as f64 / bytes_per_sec as f64;
                                     if !started {
@@ -229,7 +246,24 @@ fn main() {
             else { "{\"event\":\"playback-restart\"}".to_owned() }
         } else if line.contains("\"cycle\",\"mute\"") {
             muted = !muted;
+            shared_muted.store(muted, Ordering::Release);
             format!("{{\"event\":\"property-change\",\"name\":\"mute\",\"data\":{muted}}}")
+        } else if line.contains("\"set_property\",\"mute\",true") {
+            muted = true;
+            shared_muted.store(true, Ordering::Release);
+            if let Some(id) = id {
+                format!("{{\"request_id\":{id},\"error\":\"success\"}}\n{{\"event\":\"property-change\",\"name\":\"mute\",\"data\":true}}")
+            } else {
+                "{\"event\":\"property-change\",\"name\":\"mute\",\"data\":true}".to_owned()
+            }
+        } else if line.contains("\"set_property\",\"mute\",false") {
+            muted = false;
+            shared_muted.store(false, Ordering::Release);
+            if let Some(id) = id {
+                format!("{{\"request_id\":{id},\"error\":\"success\"}}\n{{\"event\":\"property-change\",\"name\":\"mute\",\"data\":false}}")
+            } else {
+                "{\"event\":\"property-change\",\"name\":\"mute\",\"data\":false}".to_owned()
+            }
         } else if line.contains("\"cycle\",\"pause\"") {
             paused = !paused;
             rawaudio_paused.store(paused, Ordering::Release);

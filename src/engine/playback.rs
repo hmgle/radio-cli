@@ -10,7 +10,13 @@ enum TimeshiftPhase {
     Prebuffering,
     StartingPlayer {
         initial_volume: u8,
+        initial_muted: bool,
         task: Background<(Player, std::process::ChildStdin)>,
+    },
+    SyncingMute {
+        request_id: u64,
+        desired_muted: bool,
+        stdin: Option<std::process::ChildStdin>,
     },
     ConfirmingPlayer,
     Playing,
@@ -34,10 +40,6 @@ pub(super) struct TimeshiftSession {
 }
 
 impl TimeshiftSession {
-    pub(super) fn set_initial_muted(&mut self, muted: bool) {
-        self.initial_muted = muted;
-    }
-
     fn is_pause_overflowed(&self) -> bool {
         self.pause_overflowed
             || self
@@ -58,6 +60,7 @@ impl TimeshiftSession {
                     | TimeshiftPhase::Connecting
                     | TimeshiftPhase::Prebuffering
                     | TimeshiftPhase::StartingPlayer { .. }
+                    | TimeshiftPhase::SyncingMute { .. }
                     | TimeshiftPhase::ConfirmingPlayer
             )
         {
@@ -339,10 +342,11 @@ pub(super) struct PlaybackController {
     pub(super) refresh_task: Option<(u64, String, Background<Option<Station>>)>,
     pub(super) click_task: Option<Background<()>>,
     pub(super) player: Option<Player>,
-    pub(super) player_start: Option<(u64, u8, Background<Player>)>,
+    pub(super) player_start: Option<(u64, u8, bool, Background<Player>)>,
     pub(super) timeshift: Option<TimeshiftSession>,
     pub(super) delayed_pipeline: bool,
     pub(super) pending_direct_paused: bool,
+    pub(super) pending_direct_mute: Option<(u64, bool)>,
     pub(super) next_ingest_id: u64,
     #[cfg(test)]
     pub(super) timeshift_tuning_override: Option<timeshift::TimeshiftTuning>,
@@ -399,6 +403,7 @@ impl PlaybackController {
             timeshift: None,
             delayed_pipeline: false,
             pending_direct_paused: false,
+            pending_direct_mute: None,
             next_ingest_id: 0,
             #[cfg(test)]
             timeshift_tuning_override: None,
@@ -464,15 +469,21 @@ impl PlaybackController {
         })
     }
 
+    fn desired_paused(&self, session: &Session) -> bool {
+        session.status.paused()
+            || self.pending_direct_paused
+            || self.timeshift.as_ref().is_some_and(|ts| ts.initial_paused)
+    }
+
     pub(super) fn enter_delayed_sync(&mut self, session: &mut Session) -> Result<()> {
         if !self.is_live_radio_active() || self.timeshift.is_some() {
             return Ok(());
         }
         let keep_muted = session.status.muted;
-        let keep_paused = session.status.paused();
+        let keep_paused = self.desired_paused(session);
         self.delayed_pipeline = true;
         self.reconnect_due = None;
-        self.retire_player_inner(session, true);
+        self.retire_player(session);
         session.status.title.clear();
         self.start_timeshift_url_with_state(session, keep_muted, keep_paused)?;
         let delay = session.config.settings.subtitles.sync_delay_secs;
@@ -486,9 +497,9 @@ impl PlaybackController {
             return Ok(());
         }
         let keep_muted = session.status.muted;
-        let keep_paused = session.status.paused();
+        let keep_paused = self.desired_paused(session);
         self.reconnect_due = None;
-        self.retire_player_inner(session, true);
+        self.retire_player(session);
         session.status.title.clear();
         self.start_direct_url_with_state(session, keep_muted, keep_paused)?;
         session.status.message = crate::t!("playback_sync_exiting").into();
@@ -950,6 +961,7 @@ impl PlaybackController {
             self.player_start = Some((
                 self.generation,
                 requested_volume,
+                muted,
                 Background::start("radio-player-start", move |cancel| {
                     super::artwork::wait_for_handoff(
                         artwork_done.as_deref(),
@@ -1105,6 +1117,7 @@ impl PlaybackController {
             })?;
             ts.phase = TimeshiftPhase::StartingPlayer {
                 initial_volume: requested_volume,
+                initial_muted: muted,
                 task,
             };
         } else {
@@ -1213,7 +1226,7 @@ impl PlaybackController {
             IngestError(anyhow::Error),
             StreamFailed(String),
             StartPlayer,
-            PlayerReady(u8, Player, std::process::ChildStdin),
+            PlayerReady(u8, bool, Player, std::process::ChildStdin),
             PlayerFailed(anyhow::Error),
             PauseOverflowed(u8),
             JumpToLiveDelay,
@@ -1268,14 +1281,16 @@ impl PlaybackController {
                 }
                 TimeshiftPhase::StartingPlayer {
                     initial_volume,
+                    initial_muted,
                     task,
                 } => match task.poll() {
                     Some(Ok((player, stdin))) => {
-                        Action::PlayerReady(*initial_volume, player, stdin)
+                        Action::PlayerReady(*initial_volume, *initial_muted, player, stdin)
                     }
                     Some(Err(err)) => Action::PlayerFailed(err),
                     None => Action::None,
                 },
+                TimeshiftPhase::SyncingMute { .. } => Action::None,
                 TimeshiftPhase::ConfirmingPlayer => {
                     let overflowed = ts
                         .feeder
@@ -1329,31 +1344,43 @@ impl PlaybackController {
                     self.player_failed(session, recording, error)?;
                 }
             }
-            Action::PlayerReady(initial_volume, mut player, stdin) => {
+            Action::PlayerReady(initial_volume, initial_muted, mut player, stdin) => {
                 let target = self.volume.requested();
                 if target != initial_volume {
                     let id = player.set_volume(target)?;
                     self.volume.sent(id, Instant::now());
                 }
                 if let Some(ts) = self.timeshift.as_mut() {
-                    let ring = ts.ring.as_ref().unwrap().clone();
-                    let snap = ring.snapshot();
-                    if ts.overflow_resumed_notice || ts.origin_frame < snap.oldest_frame {
-                        let fresh_origin = timeshift::align_down_decimation(
-                            snap.written_frames
-                                .saturating_sub(ts.tuning.delay_frames)
-                                .max(snap.oldest_frame),
-                        );
-                        ts.origin_frame = fresh_origin;
-                        ts.playback_frame.store(fresh_origin, Ordering::Release);
+                    let desired_muted = ts.initial_muted;
+                    if desired_muted != initial_muted {
+                        // Hold `stdin` until mpv confirms the updated mute state so
+                        // no audio frame can leak before mute takes effect.
+                        let request_id = player.set_mute(desired_muted)?;
+                        ts.phase = TimeshiftPhase::SyncingMute {
+                            request_id,
+                            desired_muted,
+                            stdin: Some(stdin),
+                        };
+                    } else {
+                        let ring = ts.ring.as_ref().unwrap().clone();
+                        let snap = ring.snapshot();
+                        if ts.overflow_resumed_notice || ts.origin_frame < snap.oldest_frame {
+                            let fresh_origin = timeshift::align_down_decimation(
+                                snap.written_frames
+                                    .saturating_sub(ts.tuning.delay_frames)
+                                    .max(snap.oldest_frame),
+                            );
+                            ts.origin_frame = fresh_origin;
+                            ts.playback_frame.store(fresh_origin, Ordering::Release);
+                        }
+                        ts.feeder = Some(timeshift::PlaybackFeeder::start(
+                            ring,
+                            ts.origin_frame,
+                            stdin,
+                            ts.initial_paused,
+                        ));
+                        ts.phase = TimeshiftPhase::ConfirmingPlayer;
                     }
-                    ts.feeder = Some(timeshift::PlaybackFeeder::start(
-                        ring,
-                        ts.origin_frame,
-                        stdin,
-                        ts.initial_paused,
-                    ));
-                    ts.phase = TimeshiftPhase::ConfirmingPlayer;
                 }
                 self.player = Some(player);
                 self.started = Instant::now();
@@ -1619,6 +1646,52 @@ impl PlaybackController {
                                 }
                             }
                             Event::Reply(id, ok) => {
+                                if let Some(ts) = self.timeshift.as_mut()
+                                    && let TimeshiftPhase::SyncingMute {
+                                        request_id,
+                                        desired_muted,
+                                        stdin,
+                                    } = &mut ts.phase
+                                    && *request_id == id
+                                {
+                                    let desired = *desired_muted;
+                                    let pipe = stdin.take();
+                                    if ok {
+                                        session.status.muted = desired;
+                                        ts.initial_muted = desired;
+                                    }
+                                    if let Some(pipe) = pipe {
+                                        let ring = ts.ring.as_ref().unwrap().clone();
+                                        let snap = ring.snapshot();
+                                        if ts.overflow_resumed_notice
+                                            || ts.origin_frame < snap.oldest_frame
+                                        {
+                                            let fresh_origin = timeshift::align_down_decimation(
+                                                snap.written_frames
+                                                    .saturating_sub(ts.tuning.delay_frames)
+                                                    .max(snap.oldest_frame),
+                                            );
+                                            ts.origin_frame = fresh_origin;
+                                            ts.playback_frame
+                                                .store(fresh_origin, Ordering::Release);
+                                        }
+                                        ts.feeder = Some(timeshift::PlaybackFeeder::start(
+                                            ring,
+                                            ts.origin_frame,
+                                            pipe,
+                                            ts.initial_paused,
+                                        ));
+                                    }
+                                    ts.phase = TimeshiftPhase::ConfirmingPlayer;
+                                }
+                                if let Some((mute_id, desired)) = self.pending_direct_mute
+                                    && mute_id == id
+                                {
+                                    self.pending_direct_mute = None;
+                                    if ok {
+                                        session.status.muted = desired;
+                                    }
+                                }
                                 if let Some(unpause) = self.seek.reply(id, ok) {
                                     if !ok {
                                         session.status.message =
@@ -1692,6 +1765,9 @@ impl PlaybackController {
                             | Event::Duration(_)
                             | Event::Seekable(_) => {}
                             Event::Playing => {
+                                if self.pending_direct_paused {
+                                    continue;
+                                }
                                 if let Some(ts) = self.timeshift.as_mut()
                                     && matches!(ts.phase, TimeshiftPhase::ConfirmingPlayer)
                                 {
@@ -1808,9 +1884,15 @@ impl PlaybackController {
                                 }
                             }
                             Event::Muted(muted) => {
-                                session.status.muted = muted;
-                                if let Some(ts) = self.timeshift.as_mut() {
-                                    ts.initial_muted = muted;
+                                let syncing_timeshift_mute =
+                                    self.timeshift.as_ref().is_some_and(|ts| {
+                                        matches!(ts.phase, TimeshiftPhase::SyncingMute { .. })
+                                    });
+                                if !syncing_timeshift_mute && self.pending_direct_mute.is_none() {
+                                    session.status.muted = muted;
+                                    if let Some(ts) = self.timeshift.as_mut() {
+                                        ts.initial_muted = muted;
+                                    }
                                 }
                             }
                             Event::Volume(volume) => {
@@ -1936,6 +2018,52 @@ impl PlaybackController {
             .toggle_pause()
     }
 
+    pub(super) fn mute(&mut self, session: &mut Session) -> Result<()> {
+        if let Some(ts) = self.timeshift.as_mut()
+            && let TimeshiftPhase::SyncingMute {
+                request_id,
+                desired_muted,
+                ..
+            } = &mut ts.phase
+        {
+            let next = !*desired_muted;
+            let id = self
+                .player
+                .as_mut()
+                .context(DomainError::new(ErrorCode::NotPlaying))?
+                .set_mute(next)?;
+            *request_id = id;
+            *desired_muted = next;
+            ts.initial_muted = next;
+            session.status.muted = next;
+            return Ok(());
+        }
+        if let Some((_, desired)) = self.pending_direct_mute {
+            let next = !desired;
+            let id = self
+                .player
+                .as_mut()
+                .context(DomainError::new(ErrorCode::NotPlaying))?
+                .set_mute(next)?;
+            self.pending_direct_mute = Some((id, next));
+            session.status.muted = next;
+            return Ok(());
+        }
+        if let Some(player) = self.player.as_mut() {
+            return player.toggle_mute();
+        }
+        if let Some(ts) = self.timeshift.as_mut() {
+            session.status.muted = !session.status.muted;
+            ts.initial_muted = session.status.muted;
+            return Ok(());
+        }
+        if self.player_start.is_some() {
+            session.status.muted = !session.status.muted;
+            return Ok(());
+        }
+        bail!(DomainError::new(ErrorCode::NotPlaying))
+    }
+
     pub(super) fn set_volume(&mut self, session: &mut Session, value: u8) -> Result<()> {
         let value = value.min(100);
         if let Some(player) = &mut self.player {
@@ -1957,18 +2085,13 @@ impl PlaybackController {
     }
 
     fn retire_player(&mut self, session: &mut Session) {
-        self.retire_player_inner(session, false);
-    }
-
-    fn retire_player_inner(&mut self, session: &mut Session, keep_sleep: bool) {
         // Requests and load state belong to this player, including when it
         // retires after failure rather than an explicit stop.
-        if !keep_sleep {
-            self.sleep = SleepTimer::Off;
-            session.status.sleep_remaining = None;
-        }
+        self.sleep = SleepTimer::Off;
+        session.status.sleep_remaining = None;
         self.loaded = false;
         self.pending_direct_paused = false;
+        self.pending_direct_mute = None;
         self.seek = EpisodeSeek::Idle;
         self.volume.reset_player();
         self.local_recording_id = None;
@@ -1976,7 +2099,7 @@ impl PlaybackController {
         session.status.seekable = false;
         session.subtitles.cancel();
         session.artwork.cancel();
-        if let Some((_, _, task)) = self.player_start.take() {
+        if let Some((_, _, _, task)) = self.player_start.take() {
             // A completed task may already contain a Player. Drop it away
             // from controls so its child reaping cannot block cancellation.
             task.cancel();
@@ -2072,9 +2195,9 @@ impl PlaybackController {
         if let Some(result) = self
             .player_start
             .as_ref()
-            .and_then(|(_, _, task)| task.poll())
+            .and_then(|(_, _, _, task)| task.poll())
         {
-            let (generation, initial_volume, _) = self.player_start.take().unwrap();
+            let (generation, initial_volume, initial_muted, _) = self.player_start.take().unwrap();
             if generation == self.generation {
                 match result {
                     Ok(mut player) => {
@@ -2083,6 +2206,11 @@ impl PlaybackController {
                         if target != initial_volume {
                             let id = player.set_volume(target)?;
                             self.volume.sent(id, Instant::now());
+                        }
+                        if session.status.muted != initial_muted {
+                            let desired = session.status.muted;
+                            let id = player.set_mute(desired)?;
+                            self.pending_direct_mute = Some((id, desired));
                         }
                         self.player = Some(player);
                         self.started = Instant::now();
