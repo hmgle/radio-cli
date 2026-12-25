@@ -12,7 +12,7 @@
 | `--transcribe` | `false` | Opt into decoupled offline ASR (never acquires `media.lock`). Aligns `[from, to)` outward to 15-second windows plus 1s leading/trailing decode context (so `covered_ranges_ms` can extend past exact `--from`/`--to` while `items` stay filtered to `[from, to)`). Check `radio --lang en recordings transcript --help` (`"for the requested window"` vs `"for this stopped recording"`) rather than `--version` alone to confirm windowed recording ASR |
 | `--translation <MODE>` | `off` (omitted) | `off`, `bilingual`, or `translated`. Omitting both `--translation` and `--translate` keeps `off` and omits all optional translation JSON fields. Without `--translate`, reads `<data-dir>/translation/cache.sqlite3` read-only (never creating it) and falls back to original text on misses |
 | `--translation-direction <DIR>` | config (`auto`) | `auto`, `en-zh`, or `zh-en` |
-| `--translate` | `false` | Opt into offline page-only translation for missing cues on `items`. Bare `--translate` uses the configured non-off mode or defaults to `bilingual`; `--translation off --translate` fails with `usage_error` (exit `2`). Cache hits skip the model and `translate-inference.lock` |
+| `--translate` | `false` | Opt into offline page-only translation for missing cues on `items`. Bare `--translate` uses the configured non-off mode or defaults to `bilingual`; `--translation off --translate` fails with `usage_error` (exit `2`). Cache hits skip the model and `translation-inference.lock` |
 
 ## `TranscriptPage` Schema (`data` under `--json-v2`)
 

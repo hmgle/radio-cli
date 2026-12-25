@@ -2667,11 +2667,31 @@ fn subtitles_translate_management_doctor_and_hidden_worker() {
     );
     let doc: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
     assert_eq!(doc["ok"], true);
-    assert_eq!(doc["data"]["backend"], "scalar");
-    assert_eq!(doc["data"]["vocab_mode"], "full");
+    let doc_obj = doc["data"].as_object().unwrap();
+    let doc_keys: std::collections::BTreeSet<&str> = doc_obj.keys().map(String::as_str).collect();
+    assert_eq!(
+        doc_keys,
+        std::collections::BTreeSet::from([
+            "backend",
+            "models",
+            "ready",
+            "simd_compiled",
+            "vocab_mode",
+            "worker_ok",
+        ])
+    );
+    assert_eq!(doc_obj["ready"], false);
+    assert_eq!(doc_obj["worker_ok"], true);
+    assert_eq!(doc_obj["backend"], "scalar");
+    assert_eq!(doc_obj["simd_compiled"], false);
+    assert_eq!(doc_obj["vocab_mode"], "full");
+    let models_map = doc_obj["models"].as_object().unwrap();
+    assert_eq!(models_map.len(), 2);
+    assert_eq!(models_map["en-zh"], false);
+    assert_eq!(models_map["zh-en"], false);
     assert!(!dir.path().join("translation").exists());
 
-    // Listing models is pure-read and exposes en-zh and zh-en with present = false.
+    // Listing models is pure-read and exposes exact documented schema for en-zh and zh-en.
     let list_out = radio(dir.path())
         .args(["--json-v2", "subtitles", "translate", "models", "list"])
         .output()
@@ -2680,11 +2700,97 @@ fn subtitles_translate_management_doctor_and_hidden_worker() {
     let list: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
     let packs = list["data"].as_array().unwrap();
     assert_eq!(packs.len(), 2);
-    assert_eq!(packs[0]["id"], "en-zh");
-    assert_eq!(packs[0]["present"], false);
-    assert_eq!(packs[1]["id"], "zh-en");
-    assert_eq!(packs[1]["present"], false);
+    let expected_list_keys = std::collections::BTreeSet::from([
+        "architecture",
+        "download_bytes",
+        "id",
+        "installed_bytes",
+        "license",
+        "license_url",
+        "present",
+        "provenance",
+        "source_language",
+        "target_language",
+        "version",
+        "vocab_mode",
+    ]);
+    for (idx, (id, src, trg)) in [("en-zh", "en", "zh-Hans"), ("zh-en", "zh-Hans", "en")]
+        .into_iter()
+        .enumerate()
+    {
+        let obj = packs[idx].as_object().unwrap();
+        let keys: std::collections::BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+        assert_eq!(keys, expected_list_keys);
+        assert_eq!(obj["id"], id);
+        assert_eq!(obj["source_language"], src);
+        assert_eq!(obj["target_language"], trg);
+        assert_eq!(obj["vocab_mode"], "full");
+        assert!(obj["version"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(obj["architecture"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(obj["download_bytes"].as_u64().is_some_and(|n| n > 0));
+        assert!(obj["installed_bytes"].as_u64().is_some_and(|n| n > 0));
+        assert!(obj["license"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            obj["license_url"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("http"))
+        );
+        assert!(obj["provenance"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(obj["present"], false);
+    }
     assert!(!dir.path().join("translation").exists());
+
+    // Remove contract returns exact {id, removed}.
+    let rm_absent = radio(dir.path())
+        .args([
+            "--json-v2",
+            "subtitles",
+            "translate",
+            "models",
+            "remove",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(rm_absent.status.success());
+    let rm_j: serde_json::Value = serde_json::from_slice(&rm_absent.stdout).unwrap();
+    let rm_obj = rm_j["data"].as_object().unwrap();
+    assert_eq!(
+        rm_obj
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from(["id", "removed"])
+    );
+    assert_eq!(rm_obj["id"], "en-zh");
+    assert_eq!(rm_obj["removed"], false);
+
+    // Seed sparse pack and confirm doctor reports ready=true & remove reports removed=true.
+    seed_sparse_translation_pack(dir.path(), "en-zh");
+    let doc_ready = radio(dir.path())
+        .args(["--json-v2", "subtitles", "translate", "doctor"])
+        .output()
+        .unwrap();
+    assert!(doc_ready.status.success());
+    let doc_ready_j: serde_json::Value = serde_json::from_slice(&doc_ready.stdout).unwrap();
+    assert_eq!(doc_ready_j["data"]["ready"], true);
+    assert_eq!(doc_ready_j["data"]["models"]["en-zh"], true);
+    assert_eq!(doc_ready_j["data"]["models"]["zh-en"], false);
+    let rm_present = radio(dir.path())
+        .args([
+            "--json-v2",
+            "subtitles",
+            "translate",
+            "models",
+            "remove",
+            "en-zh",
+        ])
+        .output()
+        .unwrap();
+    assert!(rm_present.status.success());
+    let rm_present_j: serde_json::Value = serde_json::from_slice(&rm_present.stdout).unwrap();
+    assert_eq!(rm_present_j["data"]["id"], "en-zh");
+    assert_eq!(rm_present_j["data"]["removed"], true);
 
     // Error codes for verify missing & remove invalid pack.
     for (args, code) in [

@@ -134,16 +134,21 @@ model `resources.lock` and playback `media.lock`; competing inference returns
 Subtitle translation management (`subtitles translate doctor|models list|install|verify|remove`)
 also emits JSON. `subtitles translate doctor` probes the isolated internal
 translation worker (`current_exe()`) without creating `translation/` and returns
-`{version,backend,simd_compiled,vocab_mode,ready}` (with `vocab_mode: "full"`
-and `backend: "scalar"` for the built-in portable engine).
+`{ready,worker_ok,backend,simd_compiled,vocab_mode,models}` (where `models` is
+`{"en-zh":bool,"zh-en":bool}`, `ready` is true when the worker passes and at
+least one model pack is present, and the built-in portable engine reports
+`backend: "scalar"`, `simd_compiled: false`, `vocab_mode: "full"`).
 `subtitles translate models list` returns an array of
-`{id,name,version,bytes,license,license_url,present}` (`en-zh` and `zh-en`)
-without creating directories; `install`/`verify`/`remove` return `{id,removed}`.
+`{id,version,architecture,source_language,target_language,vocab_mode,download_bytes,installed_bytes,license,license_url,provenance,present}`
+(`en-zh` and `zh-en`) without creating directories; `install` and `verify`
+return `{id,version,vocab_mode,removed}` (`removed: false`), and `remove`
+returns `{id,removed}`.
 Translation error codes are `translate_settings`, `translate_model` (`id`),
 `translate_integrity` (`id`, `path`), `translate_space` (`available`,
 `required`), `translate_busy`, and `translate_failed` (`detail`), all exiting 1.
-Translation inference uses its own concurrency lock (`run/translate-inference.lock`),
-independent of speech inference, `resources.lock`, and `media.lock`.
+Translation inference uses its own concurrency lock
+(`run/translation-inference.lock`), independent of speech inference,
+`resources.lock`, and `media.lock`.
 
 Station objects include nullable `geo_lat` and `geo_long` coordinates. Older records default to `null`; run `sync` to populate coordinates provided by the directory. The map uses complete, valid coordinate pairs without inferring locations.
 

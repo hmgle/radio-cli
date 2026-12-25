@@ -117,14 +117,17 @@ CLI 离线 ASR 与 TUI 语音识别共用独立的跨进程推理并发锁（并
 
 字幕翻译管理命令（`subtitles translate doctor|models list|install|verify|remove`）
 同样输出 JSON。`subtitles translate doctor` 探测隔离的内部翻译子进程（`current_exe()`），
-不创建 `translation/` 目录，返回 `{version,backend,simd_compiled,vocab_mode,ready}`
-（内置 portable 引擎为 `backend: "scalar"`、`vocab_mode: "full"`）。
-`subtitles translate models list` 返回 `{id,name,version,bytes,license,license_url,present}`
-数组（`en-zh`、`zh-en`），同样不创建目录；`install`/`verify`/`remove` 返回 `{id,removed}`。
+不创建 `translation/` 目录，返回 `{ready,worker_ok,backend,simd_compiled,vocab_mode,models}`
+（其中 `models` 为 `{"en-zh":bool,"zh-en":bool}`，`ready` 在子进程正常且至少安装一个模型包时
+为 `true`；内置 portable 引擎报告 `backend: "scalar"`、`simd_compiled: false`、`vocab_mode: "full"`）。
+`subtitles translate models list` 返回
+`{id,version,architecture,source_language,target_language,vocab_mode,download_bytes,installed_bytes,license,license_url,provenance,present}`
+数组（`en-zh`、`zh-en`），同样不创建目录；`install` 与 `verify` 返回
+`{id,version,vocab_mode,removed}`（`removed: false`），`remove` 返回 `{id,removed}`。
 翻译错误码为 `translate_settings`、`translate_model`（`id`）、`translate_integrity`
 （`id`、`path`）、`translate_space`（`available`、`required`）、`translate_busy` 与
 `translate_failed`（`detail`），退出码均为 1。翻译推理使用独立并发锁
-（`run/translate-inference.lock`），与语音推理锁、`resources.lock` 和 `media.lock` 解耦。
+（`run/translation-inference.lock`），与语音推理锁、`resources.lock` 和 `media.lock` 解耦。
 
 Station 对象新增可空的 `geo_lat`、`geo_long` 经纬度字段。旧数据缺失时为 `null`；运行 `sync` 可补齐上游提供的坐标。地图仅使用完整、有效的坐标对，不推测位置。
 
