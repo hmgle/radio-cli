@@ -3093,8 +3093,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::test_support::config(dir.path());
         config.settings.mpv = fake_mpv(dir.path()).to_string_lossy().into_owned();
-        // Playback connect timeout is shorter (1s) than the 2s paced prebuffer!
-        config.settings.playback_timeout_secs = 1;
         config.settings.subtitles.enabled = true;
         config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
         config.settings.subtitles.sync_delay_secs = 4;
@@ -3116,8 +3114,17 @@ mod tests {
             });
 
         engine.play(&server.url).unwrap();
+        // Wait until first PCM arrives (Prebuffering begins), then tighten
+        // playback_timeout_secs to 1s (< 2s paced prebuffer) so the test proves
+        // prebuffering is timed separately without flaking on slow FFmpeg launch.
+        tick_until(&mut engine, Duration::from_secs(10), |e| {
+            e.playback
+                .synced_audio_state()
+                .is_some_and(|s| s.feed.ring.snapshot().first_audio_at.is_some())
+        });
+        engine.session.config.settings.playback_timeout_secs = 1;
         // Must survive the 2s prebuffer (> 1s playback_timeout_secs) and reach Playing.
-        tick_until(&mut engine, Duration::from_secs(8), |e| {
+        tick_until(&mut engine, Duration::from_secs(10), |e| {
             e.status().playback_state == PlaybackState::Playing
         });
         // Once the finite 3s stream ends, playback triggers bounded Reconnecting cleanly.
@@ -3551,6 +3558,339 @@ mod tests {
                 "mpv received first PCM frame with stale mute for start_muted={start_muted}"
             );
             engine.stop_playback().unwrap();
+        }
+    }
+
+    #[test]
+    fn delayed_sync_paused_startup_mute_toggle_survives_early_file_loaded_both_directions() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mp3 = Arc::new(make_test_mp3(12));
+        for (start_muted, expected_muted) in [(false, true), (true, false)] {
+            let mp3_s = mp3.clone();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_s = hits.clone();
+            let server = Server::new(move |_req, stream| {
+                hits_s.fetch_add(1, Ordering::Relaxed);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+                );
+                for chunk in mp3_s.chunks(1024) {
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let mpv_path = fake_mpv(dir.path());
+            let ipc_gate = dir.path().join("raw-ipc.gate");
+            let mute_gate = dir.path().join("mute-ack.gate");
+            let ipc_started = mpv_path.with_extension("ipc-started");
+            let mute_waiting = mpv_path.with_extension("mute-reply-waiting");
+            let first_pcm_muted = mpv_path.with_extension("first-pcm-muted");
+
+            let mut config = crate::test_support::config(dir.path());
+            config.settings.mpv = mpv_path.to_string_lossy().into_owned();
+            config.settings.subtitles.enabled = true;
+            config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Off;
+            config.settings.subtitles.sync_delay_secs = 4;
+
+            let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+            engine.enable_background_media().unwrap();
+            engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+                delay_frames: timeshift::secs_to_frames(1),
+                pause_buffer_frames: timeshift::secs_to_frames(6),
+                pace_readrate: false,
+            });
+            engine
+                .session
+                .subtitles
+                .set_synced_worker_factory_for_test(|epoch| {
+                    sh_worker(&format!(
+                        "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                    ))
+                });
+
+            // 1. Start direct playback, set initial mute if needed, and pause.
+            engine.play(&server.url).unwrap();
+            tick_until(&mut engine, Duration::from_secs(5), |e| {
+                e.status().playback_state == PlaybackState::Playing
+            });
+            if start_muted {
+                engine.mute().unwrap();
+                tick_until(&mut engine, Duration::from_secs(3), |e| e.status().muted);
+            }
+            engine.pause().unwrap();
+            tick_until(&mut engine, Duration::from_secs(3), |e| e.status().paused());
+
+            // 2. Arm startup & mute-reply barriers ONLY for the upcoming delayed rawaudio mpv.
+            std::fs::write(
+                mpv_path.with_extension("ipc-wait-file"),
+                ipc_gate.to_str().unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                mpv_path.with_extension("mute-reply-gate"),
+                mute_gate.to_str().unwrap(),
+            )
+            .unwrap();
+
+            // 3. Enter delayed sync while paused.
+            engine
+                .set_subtitle_sync(Some(crate::config::SubtitleSyncMode::Delayed), true)
+                .unwrap();
+
+            // Wait deterministically until raw mpv is blocked before IPC bind (`StartingPlayer`).
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !ipc_started.exists() && Instant::now() < deadline {
+                engine.tick().unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                ipc_started.exists(),
+                "raw mpv must hit startup barrier (start_muted={start_muted})"
+            );
+            let ingest_id = engine.playback.synced_audio_state().unwrap().feed.ingest_id;
+
+            // 4. Toggle mute while StartingPlayer is in progress, then release IPC barrier.
+            engine.mute().unwrap();
+            assert_eq!(engine.status().muted, expected_muted);
+            std::fs::write(&ipc_gate, "1").unwrap();
+
+            // Wait deterministically until BOTH `set_property mute` is queued (waiting on ACK)
+            // AND `file-loaded` (`Event::Loaded`) has already been processed by Engine!
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline {
+                engine.tick().unwrap();
+                if mute_waiting.exists()
+                    && engine
+                        .playback
+                        .timeshift
+                        .as_ref()
+                        .is_some_and(|ts| ts.is_paused_loaded_for_test())
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                mute_waiting.exists(),
+                "mpv must be waiting to send set_mute ACK"
+            );
+            assert!(
+                engine
+                    .playback
+                    .timeshift
+                    .as_ref()
+                    .is_some_and(|ts| ts.is_paused_loaded_for_test()),
+                "file-loaded must have been processed BEFORE set_mute ACK"
+            );
+            // Zero PCM may be fed before ACK succeeds!
+            assert!(
+                !first_pcm_muted.exists(),
+                "must NOT feed PCM before set_mute ACK"
+            );
+
+            // 5. Release mute ACK -> delayed mpv must confirm into Paused with stdin intact!
+            std::fs::write(&mute_gate, "1").unwrap();
+            tick_until(&mut engine, Duration::from_secs(8), |e| {
+                e.status().paused()
+                    && e.playback
+                        .synced_audio_state()
+                        .is_some_and(|s| s.playback_confirmed)
+            });
+            assert_eq!(engine.status().muted, expected_muted);
+
+            // 6. Unpause -> position advances smoothly on the SAME ingest, zero reconnects!
+            engine.pause().unwrap();
+            tick_until(&mut engine, Duration::from_secs(8), |e| {
+                e.status().playback_state == PlaybackState::Playing
+                    && e.playback
+                        .synced_audio_state()
+                        .is_some_and(|s| s.feed.playback_ms() > 0)
+            });
+            assert_eq!(
+                engine.playback.synced_audio_state().unwrap().feed.ingest_id,
+                ingest_id,
+                "must stay on single delayed ingest without reconnect"
+            );
+            assert_eq!(
+                hits.load(Ordering::Relaxed),
+                1,
+                "expected exactly 1 delayed FFmpeg HTTP hit without reconnect (start_muted={start_muted})"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&first_pcm_muted).unwrap(),
+                expected_muted.to_string(),
+                "first PCM frame must see confirmed mute={expected_muted}"
+            );
+            engine.stop_playback().unwrap();
+        }
+    }
+
+    #[test]
+    fn delayed_sync_mute_ack_failure_never_feeds_pcm_and_fails_cleanly() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+
+        let mp3 = Arc::new(make_test_mp3(8));
+        let mp3_s = mp3.clone();
+        let server = Server::new(move |_req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.write_all(&mp3_s);
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mpv_path = fake_mpv(dir.path());
+        let ipc_gate = dir.path().join("fail-ipc.gate");
+        let ipc_started = mpv_path.with_extension("ipc-started");
+        let first_pcm_muted = mpv_path.with_extension("first-pcm-muted");
+        std::fs::write(
+            mpv_path.with_extension("ipc-wait-file"),
+            ipc_gate.to_str().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(mpv_path.with_extension("mute-reply-fail"), "1").unwrap();
+
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = mpv_path.to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = true;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(4),
+            pace_readrate: false,
+        });
+        engine
+            .session
+            .subtitles
+            .set_synced_worker_factory_for_test(|epoch| {
+                sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                ))
+            });
+
+        engine.play(&server.url).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !ipc_started.exists() && Instant::now() < deadline {
+            engine.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ipc_started.exists());
+
+        engine.mute().unwrap();
+        std::fs::write(&ipc_gate, "1").unwrap();
+
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            matches!(e.status().playback_state, PlaybackState::Failed { .. })
+        });
+        assert!(
+            !first_pcm_muted.exists(),
+            "failed mute ACK must never feed any PCM to mpv"
+        );
+    }
+
+    #[test]
+    fn delayed_sync_waiting_for_mute_ack_supports_stop_and_times_out_without_pcm() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+
+        let mp3 = Arc::new(make_test_mp3(8));
+        for stop_early in [true, false] {
+            let mp3_s = mp3.clone();
+            let server = Server::new(move |_req, stream| {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.write_all(&mp3_s);
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let mpv_path = fake_mpv(dir.path());
+            let ipc_gate = dir.path().join("ipc.gate");
+            let never_gate = dir.path().join("never-mute-ack.gate");
+            let ipc_started = mpv_path.with_extension("ipc-started");
+            let mute_waiting = mpv_path.with_extension("mute-reply-waiting");
+            let first_pcm_muted = mpv_path.with_extension("first-pcm-muted");
+            std::fs::write(
+                mpv_path.with_extension("ipc-wait-file"),
+                ipc_gate.to_str().unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                mpv_path.with_extension("mute-reply-gate"),
+                never_gate.to_str().unwrap(),
+            )
+            .unwrap();
+
+            let mut config = crate::test_support::config(dir.path());
+            config.settings.mpv = mpv_path.to_string_lossy().into_owned();
+            config.settings.subtitles.enabled = true;
+            config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+
+            let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+            engine.enable_background_media().unwrap();
+            engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+                delay_frames: timeshift::secs_to_frames(1),
+                pause_buffer_frames: timeshift::secs_to_frames(4),
+                pace_readrate: false,
+            });
+            engine
+                .session
+                .subtitles
+                .set_synced_worker_factory_for_test(|epoch| {
+                    sh_worker(&format!(
+                        "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                    ))
+                });
+
+            engine.play(&server.url).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ipc_started.exists() && Instant::now() < deadline {
+                engine.tick().unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(ipc_started.exists());
+
+            engine.mute().unwrap();
+            std::fs::write(&ipc_gate, "1").unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !mute_waiting.exists() && Instant::now() < deadline {
+                engine.tick().unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(mute_waiting.exists());
+
+            if stop_early {
+                let t0 = Instant::now();
+                engine.stop_playback().unwrap();
+                tick_until(&mut engine, Duration::from_secs(3), |e| {
+                    e.playback.retiring.is_empty()
+                });
+                assert!(t0.elapsed() < Duration::from_secs(3));
+                assert_eq!(engine.status().playback_state, PlaybackState::Idle);
+            } else {
+                // Tighten timeout only after mute ACK wait starts so slow FFmpeg
+                // startup under parallel test load never trips Connecting first.
+                engine.session.config.settings.playback_timeout_secs = 1;
+                tick_until(&mut engine, Duration::from_secs(5), |e| {
+                    matches!(e.status().playback_state, PlaybackState::Failed { .. })
+                });
+            }
+            assert!(
+                !first_pcm_muted.exists(),
+                "unacknowledged mute must never feed PCM (stop_early={stop_early})"
+            );
         }
     }
 

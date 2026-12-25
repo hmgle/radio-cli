@@ -248,21 +248,70 @@ fn main() {
             muted = !muted;
             shared_muted.store(muted, Ordering::Release);
             format!("{{\"event\":\"property-change\",\"name\":\"mute\",\"data\":{muted}}}")
-        } else if line.contains("\"set_property\",\"mute\",true") {
-            muted = true;
-            shared_muted.store(true, Ordering::Release);
-            if let Some(id) = id {
-                format!("{{\"request_id\":{id},\"error\":\"success\"}}\n{{\"event\":\"property-change\",\"name\":\"mute\",\"data\":true}}")
-            } else {
-                "{\"event\":\"property-change\",\"name\":\"mute\",\"data\":true}".to_owned()
+        } else if line.contains("\"set_property\",\"mute\",true")
+            || line.contains("\"set_property\",\"mute\",false")
+        {
+            let target = line.contains("\"set_property\",\"mute\",true");
+            if let Ok(gate_path) = fs::read_to_string(exe.with_extension("mute-reply-gate")) {
+                let gate_path = gate_path.trim().to_owned();
+                if !gate_path.is_empty() {
+                    let _ = fs::write(exe.with_extension("mute-reply-waiting"), "1");
+                    let writer_m = writer.clone();
+                    let shared_m = shared_muted.clone();
+                    let exe_m = exe.clone();
+                    let done_m = done.clone();
+                    thread::spawn(move || {
+                        while !std::path::Path::new(&gate_path).exists()
+                            && !done_m.load(Ordering::Relaxed)
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        if done_m.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let fail = exe_m.with_extension("mute-reply-fail").exists();
+                        let mut out = writer_m.lock().unwrap();
+                        if fail {
+                            if let Some(id) = id {
+                                let _ = writeln!(
+                                    out,
+                                    "{{\"request_id\":{id},\"error\":\"property unavailable\"}}"
+                                );
+                            }
+                        } else {
+                            shared_m.store(target, Ordering::Release);
+                            if let Some(id) = id {
+                                let _ = writeln!(
+                                    out,
+                                    "{{\"request_id\":{id},\"error\":\"success\"}}"
+                                );
+                            }
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"property-change\",\"name\":\"mute\",\"data\":{target}}}"
+                            );
+                        }
+                        let _ = out.flush();
+                    });
+                    continue;
+                }
             }
-        } else if line.contains("\"set_property\",\"mute\",false") {
-            muted = false;
-            shared_muted.store(false, Ordering::Release);
-            if let Some(id) = id {
-                format!("{{\"request_id\":{id},\"error\":\"success\"}}\n{{\"event\":\"property-change\",\"name\":\"mute\",\"data\":false}}")
+            if exe.with_extension("mute-reply-fail").exists() {
+                if let Some(id) = id {
+                    format!("{{\"request_id\":{id},\"error\":\"property unavailable\"}}")
+                } else {
+                    continue;
+                }
             } else {
-                "{\"event\":\"property-change\",\"name\":\"mute\",\"data\":false}".to_owned()
+                muted = target;
+                shared_muted.store(target, Ordering::Release);
+                if let Some(id) = id {
+                    format!(
+                        "{{\"request_id\":{id},\"error\":\"success\"}}\n{{\"event\":\"property-change\",\"name\":\"mute\",\"data\":{target}}}"
+                    )
+                } else {
+                    format!("{{\"event\":\"property-change\",\"name\":\"mute\",\"data\":{target}}}")
+                }
             }
         } else if line.contains("\"cycle\",\"pause\"") {
             paused = !paused;
