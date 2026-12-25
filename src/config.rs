@@ -416,6 +416,23 @@ pub fn normalized_url(url: &str) -> Result<String> {
     Ok(parsed.into())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PodcastSettings {
+    pub country: Option<String>,
+    pub directory: Option<PathBuf>,
+    pub refresh_hours: u16,
+}
+impl Default for PodcastSettings {
+    fn default() -> Self {
+        Self {
+            country: None,
+            directory: None,
+            refresh_hours: 6,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,22 +661,5 @@ mod tests {
                 .recording_min_free_mb,
             1
         );
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct PodcastSettings {
-    pub country: Option<String>,
-    pub directory: Option<PathBuf>,
-    pub refresh_hours: u16,
-}
-impl Default for PodcastSettings {
-    fn default() -> Self {
-        Self {
-            country: None,
-            directory: None,
-            refresh_hours: 6,
-        }
     }
 }
