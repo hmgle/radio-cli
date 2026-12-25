@@ -1131,6 +1131,41 @@ fn subtitle_commands_toggle_and_select_models_without_running_management() {
         .unwrap(),
         Parsed::Worker(Command::SubtitleModel(_))
     ));
+    assert!(matches!(
+        command::parse("subtitles sync", None, None, &data.filter).unwrap(),
+        Parsed::Worker(Command::SubtitleSync {
+            mode: None,
+            enable_subtitles: true,
+        })
+    ));
+    assert!(matches!(
+        command::parse("subtitles sync delayed", None, None, &data.filter).unwrap(),
+        Parsed::Worker(Command::SubtitleSync {
+            mode: Some(crate::config::SubtitleSyncMode::Delayed),
+            enable_subtitles: true,
+        })
+    ));
+    assert!(matches!(
+        command::parse("subtitles sync off", None, None, &data.filter).unwrap(),
+        Parsed::Worker(Command::SubtitleSync {
+            mode: Some(crate::config::SubtitleSyncMode::Off),
+            enable_subtitles: false,
+        })
+    ));
+    assert!(matches!(
+        command::parse("set subtitles.sync delayed", None, None, &data.filter).unwrap(),
+        Parsed::Worker(Command::SubtitleSync {
+            mode: Some(crate::config::SubtitleSyncMode::Delayed),
+            enable_subtitles: false,
+        })
+    ));
+    assert!(matches!(
+        command::parse("set subtitles.sync_delay_secs 10", None, None, &data.filter).unwrap(),
+        Parsed::Worker(Command::SubtitleSyncDelay(10))
+    ));
+    assert!(command::parse("set subtitles.sync_delay_secs 3", None, None, &data.filter).is_err());
+    assert!(command::parse("set subtitles.sync_delay_secs 21", None, None, &data.filter).is_err());
+    assert!(command::parse("set subtitles.sync live", None, None, &data.filter).is_err());
 }
 
 #[test]

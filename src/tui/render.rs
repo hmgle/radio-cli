@@ -1553,7 +1553,11 @@ fn draw_content(frame: &mut Frame, app: &mut App, view: &View) {
         };
         app.popup = extent;
         let title = if app.subtitle_history && view.subtitles.timed {
-            crate::t!("podcast_subtitle_history")
+            if view.status.episode.is_some() {
+                crate::t!("podcast_subtitle_history")
+            } else {
+                crate::t!("subtitle_synced_history")
+            }
         } else {
             app.help_title.unwrap_or(crate::t!("help_title"))
         };

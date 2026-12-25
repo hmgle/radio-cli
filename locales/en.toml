@@ -355,11 +355,13 @@ help_commands = """
 :set language en|zh-CN\tSwitch UI language
 :set mouse true|false\tCapture the mouse; false allows terminal selection
 The last 100 commands persist in command-history.json in the data directory
-:subtitles [on|off|toggle|history|clear|retry|panel|follow]\tControl subtitles and their Details view
+:subtitles [on|off|toggle|sync [delayed|off|toggle]|history|clear|retry|panel|follow]\tControl subtitles and their Details view
 :subtitles transcribe|fetch|cancel\tPrepare or cancel captions for the playing episode
 :subtitles import FILE\tImport captions for the playing episode
 :podcast / :subtitles\tOpen the podcast action menu
 :set subtitles.model ID\tChange the session subtitle model
+:set subtitles.sync off|delayed\tSwitch live subtitle synchronization mode for this session
+:set subtitles.sync_delay_secs 4-20\tChange delayed sync playback buffer for this session
 :doctor\tCheck media tools and directory permissions
 :focus sources|list|details|player|activity|map\t
 :quit / :q\tFinalize and quit
@@ -437,7 +439,7 @@ command_nothing_playing = "Nothing is playing"
 command_nothing_playing_uuid = "Nothing is playing; give a station UUID"
 command_unknown_help = "Unknown command: {word}"
 command_unknown = "Unknown TUI command; :help shows usage"
-command_usage_set = "Usage: set language en|zh-CN / set mouse true|false / set subtitles.model ID"
+command_usage_set = "Usage: set language en|zh-CN / set mouse true|false / set subtitles.model ID / set subtitles.sync off|delayed / set subtitles.sync_delay_secs 4-20"
 command_usage_volume = "Usage: volume <0–100>"
 command_usage_focus = "Usage: focus sources|list|details|player|activity|map"
 command_process_options = "TUI commands do not accept process-level options"
@@ -446,7 +448,7 @@ language_set = "Language set to {language}"
 mouse_capture_on = "Mouse capture on"
 mouse_capture_off = "Mouse capture off; the terminal can select text"
 
-subtitle_settings = "Invalid subtitle settings: choose a supported model/language, threads 0–32, and max_segment_secs 2–20; Qwen3 requires language auto; model_mirror must be an HTTP(S) base URL without query or fragment"
+subtitle_settings = "Invalid subtitle settings: choose a supported model/language, threads 0–32, max_segment_secs 2–20, sync off|delayed, and sync_delay_secs 4–20; Qwen3 requires language auto; model_mirror must be an HTTP(S) base URL without query or fragment"
 subtitle_model = "Unknown subtitle model: {id}"
 subtitle_integrity = "Subtitle model is missing or damaged: {path}; run radio subtitles models install {id}"
 subtitle_runtime = "Subtitle runtime unavailable; run radio subtitles setup, then radio subtitles doctor"
@@ -467,9 +469,23 @@ subtitle_local = "Live subtitles do not support local recordings"
 subtitle_history = "Subtitle history · capture time"
 subtitle_empty = "No speech recognized yet"
 subtitle_interrupted = "Capture interrupted"
-subtitle_usage = "Usage: :subtitles [on|off|toggle|history|clear|retry|panel|follow|fetch|transcribe|cancel] or :subtitles import FILE"
+subtitle_usage = "Usage: :subtitles [on|off|toggle|sync [delayed|off|toggle]|history|clear|retry|panel|follow|fetch|transcribe|cancel] or :subtitles import FILE"
 subtitle_decoding = "Recognizing speech · delayed subtitles"
 subtitle_connection = "Subtitle connection ended; use :subtitles retry"
+playback_buffering_sync = "Buffering synchronized audio ({done}s/{total}s)…"
+playback_sync_entering = "Switching to delayed synchronized playback ({delay}s)…"
+playback_sync_exiting = "Returning to live direct playback…"
+playback_sync_overflow_paused = "Pause buffer overflowed; resume jumps to {delay}s behind live"
+playback_sync_overflow_resumed = "Pause buffer overflowed; jumped to {delay}s behind live"
+subtitle_synced_listening = "Listening · synchronized ({delay}s delay)"
+subtitle_synced_decoding = "Recognizing speech · synchronized ({delay}s delay)"
+subtitle_synced_buffering = "Buffering synchronized subtitles ({done}s/{total}s)"
+subtitle_synced_paused = "Paused · timeshift buffer active"
+subtitle_synced_overflow = "Pause buffer overflowed · timeline reset ({delay}s delay)"
+subtitle_synced_history = "Subtitle history · synced audio time"
+subtitle_synced_off_kept = "Subtitles off · delayed playback kept ({delay}s)"
+subtitle_sync_delay_updated = "Subtitle sync delay set to {delay}s"
+subtitle_sync_delay_pending = "Subtitle sync delay set to {delay}s (active: {active}s; applies on next reconnect or station change)"
 
 focus_map = "Map"
 source_explore = "Explore"

@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.17.0 — 2026-12-25
+
+- Add optional delayed live radio subtitle synchronization (`subtitles.sync = "off" | "delayed"`,
+  default `"off"`, with `subtitles.sync_delay_secs` configurable from `4` to `20` seconds,
+  default `8`) and TUI session controls (`:subtitles sync [delayed|off|toggle]`,
+  `:set subtitles.sync off|delayed`, and `:set subtitles.sync_delay_secs 4-20`).
+- Isolate playback and speech recognition over a single FFmpeg 48 kHz stereo PCM
+  decode feeding a bounded non-blocking ring buffer: `mpv` plays from a delayed
+  read cursor while local ASR independently downsamples to 16 kHz mono and runs
+  ahead in absolute-frame timestamps, so model loading, inference contention,
+  restarts, or worker failures never stall audio or recordings.
+- Support bounded timeshift pause (~60 s pause headroom above the configured
+  delay): resuming within the window continues cleanly from the paused position;
+  buffer overflow explicitly notifies the user, resets playback to the configured
+  delay behind live, and prunes stale captions while keeping the warmed speech
+  worker active.
+- Preserve delayed ICY `StreamTitle` updates on the single FFmpeg connection
+  (aligned to playback progress when reliable, with automatic fallback to the
+  station name when a stream emits burst probe titles at frame 0 or omits ICY
+  titles), and preserve pause/mute intent without audio leakage across mode
+  switches and overflow player swaps.
+- Fix VAD short-chunk timeline drift in the speech worker by accumulating exact
+  512-sample windows across arbitrary chunk boundaries with gap-safe resets and
+  single EOF tail padding, scale synchronized VAD segmentation caps to leave
+  margin within shorter delays, bound pending synced caption queues, preserve
+  real worker failure diagnostics during pre-buffering/pause/overflow, and show
+  model loading status when playback starts before a cold speech model is ready.
+- Update English and Chinese documentation (`README.md`, `README.zh-CN.md`,
+  `docs/configuration.md`, `docs/configuration.zh-CN.md`, `config.example.toml`)
+  for delayed live subtitle synchronization.
+
+### Compatibility
+
+- The database schema remains v11 and source builds require Rust 1.89 or newer.
+- Existing configurations keep direct live radio playback by default
+  (`subtitles.sync = "off"`).
+
 ## 0.16.1 — 2026-12-22
 
 - Fix premature EOF truncation in windowed offline ASR (`podcast transcript

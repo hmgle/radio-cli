@@ -63,10 +63,12 @@ jump_to_playing = "''"
 # Optional TUI live captions; installation is explicit (see configuration docs).
 [subtitles]
 enabled = false
+sync = "off" # off (live direct playback) | delayed (single-stream buffered sync)
+sync_delay_secs = 8 # 4–20; extra playback buffer when sync = "delayed"
 model = "sensevoice-small-int8" # alternative: "qwen3-asr-0.6b-int8"; legacy: "sensevoice-small-yue-int8"
 language = "auto" # upstream SenseVoice: auto/zh/yue/en/ja/ko; legacy ignores it; Qwen3: auto only
 threads = 0 # automatic: half the logical cores, capped at four; explicit: 1–32
-max_segment_secs = 8 # 2–20; VAD may include a short trailing pause
+max_segment_secs = 8 # 2–20; VAD may include a short trailing pause (capped by sync_delay_secs in delayed sync)
 uv = "uv"
 # Optional mirror: <base>/<model-id>/<file-path>; official source is fallback.
 # model_mirror = "https://mirror.example.com/radio-models/"

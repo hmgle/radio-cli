@@ -65,10 +65,29 @@ impl Default for Settings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleSyncMode {
+    #[default]
+    Off,
+    Delayed,
+}
+
+impl SubtitleSyncMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Delayed => "delayed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct SubtitleSettings {
     pub enabled: bool,
+    pub sync: SubtitleSyncMode,
+    pub sync_delay_secs: u8,
     pub model: String,
     pub language: String,
     pub threads: u8,
@@ -81,6 +100,8 @@ impl Default for SubtitleSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            sync: SubtitleSyncMode::Off,
+            sync_delay_secs: 8,
             model: "sensevoice-small-int8".into(),
             language: "auto".into(),
             threads: 0,
@@ -110,6 +131,7 @@ impl SubtitleSettings {
         ) || (self.model == "qwen3-asr-0.6b-int8" && self.language != "auto")
             || self.threads > 32
             || !(2..=20).contains(&self.max_segment_secs)
+            || !(4..=20).contains(&self.sync_delay_secs)
             || self.uv.trim().is_empty()
             || !mirror_valid
         {
@@ -124,6 +146,18 @@ impl SubtitleSettings {
         } else {
             usize::from(self.threads)
         }
+    }
+
+    /// Cap VAD segment length to leave headroom for trailing silence and
+    /// inference within `delay_secs`, while still respecting shorter explicit
+    /// `max_segment_secs` values.
+    pub fn effective_sync_max_segment_secs_for(&self, delay_secs: u8) -> u8 {
+        let budget = delay_secs.saturating_sub(2).clamp(2, 5);
+        self.max_segment_secs.min(budget)
+    }
+
+    pub fn effective_sync_max_segment_secs(&self) -> u8 {
+        self.effective_sync_max_segment_secs_for(self.sync_delay_secs)
     }
 }
 
@@ -421,6 +455,8 @@ mod tests {
             "threads=33",
             "max_segment_secs=1",
             "max_segment_secs=21",
+            "sync_delay_secs=3",
+            "sync_delay_secs=21",
             "model='qwen3-asr-0.6b-int8'\nlanguage='yue'",
             "model_mirror=''",
             "model_mirror='file:///tmp/models'",
@@ -438,6 +474,45 @@ mod tests {
                 .unwrap();
         settings.subtitles.validate().unwrap();
         assert!(toml::from_str::<Settings>("[subtitles]\nthread=2").is_err());
+        assert!(toml::from_str::<Settings>("[subtitles]\nsync='live'").is_err());
+    }
+
+    #[test]
+    fn subtitle_sync_settings_default_validate_and_respect_shorter_vad() {
+        let default = SubtitleSettings::default();
+        assert_eq!(default.sync, SubtitleSyncMode::Off);
+        assert_eq!(default.sync_delay_secs, 8);
+        assert_eq!(default.effective_sync_max_segment_secs(), 5);
+
+        for (sync, expected) in [
+            ("off", SubtitleSyncMode::Off),
+            ("delayed", SubtitleSyncMode::Delayed),
+        ] {
+            let settings: Settings =
+                toml::from_str(&format!("[subtitles]\nsync='{sync}'\nsync_delay_secs=10")).unwrap();
+            settings.subtitles.validate().unwrap();
+            assert_eq!(settings.subtitles.sync, expected);
+            assert_eq!(settings.subtitles.sync_delay_secs, 10);
+        }
+
+        let short_vad: Settings =
+            toml::from_str("[subtitles]\nsync='delayed'\nmax_segment_secs=3\nsync_delay_secs=8")
+                .unwrap();
+        short_vad.subtitles.validate().unwrap();
+        assert_eq!(short_vad.subtitles.effective_sync_max_segment_secs(), 3);
+
+        for (delay, expected_vad) in [(4, 2), (5, 3), (6, 4), (7, 5), (8, 5), (20, 5)] {
+            let settings: Settings = toml::from_str(&format!(
+                "[subtitles]\nsync='delayed'\nsync_delay_secs={delay}"
+            ))
+            .unwrap();
+            settings.subtitles.validate().unwrap();
+            assert_eq!(
+                settings.subtitles.effective_sync_max_segment_secs(),
+                expected_vad,
+                "delay={delay}"
+            );
+        }
     }
 
     #[test]

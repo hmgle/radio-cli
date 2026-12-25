@@ -411,6 +411,8 @@ package installation. Query strings and fragments are not supported.
 ```toml
 [subtitles]
 enabled = false
+sync = "off"
+sync_delay_secs = 8
 model = "sensevoice-small-int8"
 language = "auto"
 threads = 0
@@ -422,22 +424,50 @@ uv = "uv"
 | Setting | Default | Behavior |
 | --- | --- | --- |
 | `enabled` | `false` | Start live recognition or load episode captions during TUI playback. |
+| `sync` | `"off"` | `"off"` keeps direct live playback with a separate capture connection; `"delayed"` enables single-stream buffered live subtitle synchronization. |
+| `sync_delay_secs` | `8` | Extra playback buffer (4–20 seconds) used when `sync = "delayed"`. |
 | `model` | `"sensevoice-small-int8"` | This model, `"sensevoice-small-yue-int8"`, or `"qwen3-asr-0.6b-int8"`; must already be installed. |
 | `language` | `"auto"` | SenseVoice: `auto`, `zh`, `yue`, `en`, `ja`, `ko`; only `sensevoice-small-int8` follows this setting. Qwen3 requires `auto`. |
 | `threads` | `0` | Automatic: half the logical cores, limited to 1–4; explicit values: 1–32. |
-| `max_segment_secs` | `8` | VAD speech target, 2–20 seconds; a short trailing pause may be included. |
+| `max_segment_secs` | `8` | VAD speech target, 2–20 seconds; a short trailing pause may be included. Delayed sync caps this to `clamp(sync_delay_secs - 2, 2, 5)` seconds (leaving headroom for trailing silence and inference) while respecting shorter explicit values. |
 | `uv` | `"uv"` | Executable name/path used only by `setup`. |
 | `model_mirror` | unset | Optional model download base URL, with official fallback and fixed SHA-256 checks. |
 
 `:set subtitles.model ID` changes the session model and restarts recognition;
-`:subtitles toggle` changes the session switch. Neither rewrites your config.
+`:subtitles toggle` changes the session switch; `:subtitles sync [delayed|off|toggle]`,
+`:set subtitles.sync off|delayed`, and `:set subtitles.sync_delay_secs 4-20` adjust
+delayed synchronization for the session. None of these commands rewrite your config.
 
-Live subtitles use a separate FFmpeg connection to the current playback URL. Audio
-is not delayed to wait for recognition, and the subtitle time ranges refer to
-capture, not mpv's playback position. HLS offsets, network buffering and pauses
-can make captions describe a different live position. Pause stops capture;
-resume reconnects at the live edge even if mpv resumes buffered audio. Muting
-keeps recognition running. Reconnection boundaries appear in history.
+With `sync = "off"` (the default), live subtitles use a separate FFmpeg connection
+to the current playback URL. Audio is not delayed to wait for recognition, and the
+subtitle time ranges refer to capture, not mpv's playback position. HLS offsets,
+network buffering and pauses can make captions describe a different live position.
+Pause stops capture; resume reconnects at the live edge even if mpv resumes
+buffered audio. Muting keeps recognition running. Reconnection boundaries appear
+in history.
+
+With `sync = "delayed"`, playback owns a single FFmpeg connection decoding 48 kHz
+stereo PCM into a bounded ring buffer. mpv plays from this buffer after
+prebuffering `sync_delay_secs` (timed separately from `playback_timeout_secs`),
+while ASR reads and downsamples independently to 16 kHz mono so model loading,
+inference locks, backpressure, or crashes never stall audio. Captions align to
+mpv's `time-pos` (updated around ~100 ms; late captions never stall audio or steal
+the active highlight). Entering delayed sync from direct live playback notifies
+and rebuffers once; turning subtitles off (`:subtitles off`) or changing models
+keeps the delayed playback pipeline uninterrupted, while explicitly exiting
+(`:subtitles sync off` or `:set subtitles.sync off`) reconnects to direct live
+playback. Changing `:set subtitles.sync_delay_secs N` while a delayed session is active
+keeps the active session's delay, VAD budget, and ~60-second pause buffer
+unchanged and applies `N` on the next reconnect or station change. Pausing buffers up to ~60 seconds of live audio and resumes
+from the pause point if unpaused in time; if the buffer overflows, radio-cli
+notifies you and jumps to the active delay behind live on resume, rebuilding the
+timeline and discarding stale captions. ICY `StreamTitle` updates are read from
+the same FFmpeg connection's metadata log, cleaned with the normal title and
+AsiaFM rules, and delayed against decoded PCM progress: timing is therefore
+approximate (subject to FFmpeg demuxer read-ahead), degrades to the station name
+if multiple titles collapse during initial probing before PCM starts, and
+degrades to the station name on streams without reliable ICY updates (such as
+HLS) without leaving stale or premature titles.
 
 Speech queues are bounded; overload skips old audio and text rather than
 accumulating unlimited delay. Results more than 30 seconds behind capture are

@@ -4,6 +4,7 @@ mod playback;
 mod queue;
 mod recording;
 mod status;
+pub(crate) mod timeshift;
 use playback::PlaybackController;
 use recording::RecordingController;
 pub use status::{PlaybackState, RecordingState};
@@ -680,6 +681,22 @@ impl Engine {
             }
             return;
         }
+        if let Some(state) = self.playback.synced_audio_state() {
+            let session = &mut self.session;
+            session.subtitles.update_synced(
+                &session.config,
+                &state.feed,
+                state.buffering,
+                state.playback_confirmed,
+                paused,
+                state.overflow_notice,
+                &session.stop,
+            );
+            return;
+        }
+        if self.playback.timeshift_active() {
+            return;
+        }
         let session = &mut self.session;
         let key = (generation, session.status.source_url.as_str());
         session
@@ -689,6 +706,14 @@ impl Engine {
 
     pub fn set_subtitles(&mut self, enabled: bool) {
         self.session.subtitles.enabled(enabled);
+        if enabled
+            && self.session.config.settings.subtitles.sync
+                == crate::config::SubtitleSyncMode::Delayed
+            && self.playback.is_live_radio_active()
+            && !self.playback.timeshift_active()
+        {
+            let _ = self.playback.enter_delayed_sync(&mut self.session);
+        }
     }
     pub fn retry_subtitles(&mut self) {
         self.session.subtitles.retry();
@@ -704,6 +729,50 @@ impl Engine {
         self.session.config.settings.subtitles = settings;
         self.session.subtitles.retry();
         self.session.subtitles.clear();
+        Ok(())
+    }
+
+    pub fn set_subtitle_sync(
+        &mut self,
+        mode: Option<crate::config::SubtitleSyncMode>,
+        enable_subtitles: bool,
+    ) -> Result<()> {
+        let next = mode.unwrap_or(match self.session.config.settings.subtitles.sync {
+            crate::config::SubtitleSyncMode::Off => crate::config::SubtitleSyncMode::Delayed,
+            crate::config::SubtitleSyncMode::Delayed => crate::config::SubtitleSyncMode::Off,
+        });
+        self.session.config.settings.subtitles.sync = next;
+        match next {
+            crate::config::SubtitleSyncMode::Delayed => {
+                if enable_subtitles && !self.session.subtitles.snapshot.enabled {
+                    self.session.subtitles.enabled(true);
+                }
+                if self.session.subtitles.snapshot.enabled
+                    && self.playback.is_live_radio_active()
+                    && !self.playback.timeshift_active()
+                {
+                    self.playback.enter_delayed_sync(&mut self.session)?;
+                }
+            }
+            crate::config::SubtitleSyncMode::Off => {
+                if self.playback.timeshift_active() {
+                    self.playback.exit_delayed_sync(&mut self.session)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_subtitle_sync_delay(&mut self, delay_secs: u8) -> Result<()> {
+        let mut settings = self.session.config.settings.subtitles.clone();
+        settings.sync_delay_secs = delay_secs;
+        settings.validate()?;
+        self.session.config.settings.subtitles = settings;
+        self.session.status.message = if let Some(active) = self.playback.active_sync_delay() {
+            crate::t!("subtitle_sync_delay_pending", "delay" => delay_secs, "active" => active)
+        } else {
+            crate::t!("subtitle_sync_delay_updated", "delay" => delay_secs)
+        };
         Ok(())
     }
 
@@ -741,11 +810,7 @@ impl Engine {
         self.playback.pause(&mut self.session)
     }
     pub fn mute(&mut self) -> Result<()> {
-        self.playback
-            .player
-            .as_mut()
-            .context(DomainError::new(ErrorCode::NotPlaying))?
-            .toggle_mute()
+        self.playback.mute(&mut self.session)
     }
 
     pub fn volume(&mut self, delta: i32) -> Result<()> {
@@ -916,6 +981,7 @@ impl Engine {
         self.playback.resolving_url.is_some()
             || self.playback.player.is_some()
             || self.playback.player_start.is_some()
+            || self.playback.timeshift.is_some()
             || self.playback.refresh_task.is_some()
             || self.playback.reconnect_due.is_some()
             || self
@@ -2367,5 +2433,1767 @@ mod tests {
         engine.tick().unwrap();
         assert_eq!(engine.playback.generation, generation);
         assert!(engine.playback.player.is_none() && engine.playback.player_start.is_none());
+    }
+
+    fn make_test_mp3(duration_secs: u32) -> Vec<u8> {
+        let out = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=440:duration={duration_secs}"),
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "64k",
+                "-f",
+                "mp3",
+                "pipe:1",
+            ])
+            .output()
+            .expect("ffmpeg must be available for offline sync tests");
+        assert!(
+            out.status.success(),
+            "ffmpeg mp3 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    fn make_test_hls_ts(duration_secs: u32) -> Vec<u8> {
+        let out = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=440:duration={duration_secs}"),
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+                "-f",
+                "mpegts",
+                "pipe:1",
+            ])
+            .output()
+            .expect("ffmpeg must be available for offline HLS tests");
+        assert!(
+            out.status.success(),
+            "ffmpeg mpegts failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    fn sh_worker(script: &str) -> std::process::Command {
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command
+    }
+
+    fn tick_until(engine: &mut Engine, timeout: Duration, mut pred: impl FnMut(&Engine) -> bool) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            engine.tick().unwrap();
+            if pred(engine) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!(
+            "condition not met within {:?}; playback={:?}, msg={:?}, sub_msg={:?}, sub_hist={:?}, sub_cur={:?}",
+            timeout,
+            engine.status().playback_state,
+            engine.status().message,
+            engine.subtitles().message,
+            engine.subtitles().history,
+            engine.subtitles().current,
+        );
+    }
+
+    #[test]
+    fn delayed_sync_icy_aligns_subtitles_and_titles_on_single_connection() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mp3 = Arc::new(make_test_mp3(12));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_s = hits.clone();
+        let mp3_s = mp3.clone();
+        let server = Server::new(move |_req, stream| {
+            hits_s.fetch_add(1, Ordering::Relaxed);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nicy-metaint: 1024\r\nConnection: close\r\n\r\n",
+            );
+            let asiafm_gbk = encoding_rs::GB18030
+                .encode("张国荣 (AsiaFM亚洲粤语台)")
+                .0
+                .into_owned();
+            // Send first ~4s with Song 1, then pause briefly so FFmpeg decodes PCM past
+            // frame 0 before Song 2's ICY block arrives at a distinct later frame.
+            for (idx, chunk) in mp3_s.chunks(1024).enumerate() {
+                if chunk.len() < 1024 {
+                    break;
+                }
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                let meta = match idx {
+                    0 => {
+                        let mut m = b"StreamTitle='".to_vec();
+                        m.extend_from_slice(&asiafm_gbk);
+                        m.extend_from_slice(b"';");
+                        m
+                    }
+                    50 => b"StreamTitle='Later Track';".to_vec(),
+                    _ => Vec::new(),
+                };
+                if meta.is_empty() {
+                    if stream.write_all(&[0]).is_err() {
+                        break;
+                    }
+                } else {
+                    let blocks = meta.len().div_ceil(16);
+                    let mut packet = vec![0u8; 1 + blocks * 16];
+                    packet[0] = blocks as u8;
+                    packet[1..1 + meta.len()].copy_from_slice(&meta);
+                    if stream.write_all(&packet).is_err() {
+                        break;
+                    }
+                }
+                if idx == 35 {
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(250));
+                } else if idx > 50 {
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = fake_mpv(dir.path()).to_string_lossy().into_owned();
+        config.settings.asiafm_metadata_patch = true;
+        config.settings.subtitles.enabled = true;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+        config.settings.subtitles.sync_delay_secs = 8;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(6),
+            pace_readrate: false,
+        });
+        // Emit two ordered timed cues and one late cue after a short delay.
+        engine.session.subtitles.set_synced_worker_factory_for_test(|epoch| {
+            let script = format!(
+                "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; \
+                 printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"segment\",\"start_ms\":200,\"end_ms\":2000,\"lag_ms\":0,\"text\":\"First line\"}}\\n'; \
+                 printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"segment\",\"start_ms\":2100,\"end_ms\":11000,\"lag_ms\":0,\"text\":\"Active line\"}}\\n'; \
+                 sleep 0.25; \
+                 printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"segment\",\"start_ms\":50,\"end_ms\":150,\"lag_ms\":500,\"text\":\"Late cue\"}}\\n'; \
+                 cat >/dev/null"
+            );
+            sh_worker(&script)
+        });
+
+        let station = Station {
+            stationuuid: "fb1a81c7-cdf2-4ed8-912c-796918d0fa08".into(),
+            name: "AsiaFM".into(),
+            url: server.url.clone(),
+            url_resolved: server.url.clone(),
+            ..Station::default()
+        };
+        engine.session.store.upsert(&station).unwrap();
+        engine
+            .playback
+            .play_station(&mut engine.session, &mut engine.recording, station)
+            .unwrap();
+
+        // First verify the initial cleaned AsiaFM title appears BEFORE transitioning to Later Track.
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing && e.status().title == "张国荣"
+        });
+
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing
+                && e.subtitles().timed
+                && e.subtitles().history.iter().any(|s| s.text == "Late cue")
+                && e.subtitles()
+                    .history
+                    .iter()
+                    .any(|s| s.text == "Active line")
+                && e.status().title == "Later Track"
+                && e.playback
+                    .synced_audio_state()
+                    .is_some_and(|s| s.feed.playback_ms() >= 2500)
+        });
+
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "delayed sync must use a single remote connection"
+        );
+        // History must stay sorted by start_ms and the late cue must NOT steal highlight.
+        let hist = &engine.subtitles().history;
+        assert!(hist.iter().map(|s| s.start_ms).is_sorted());
+        let active_idx = hist.iter().position(|s| s.text == "Active line").unwrap();
+        let late_idx = hist.iter().position(|s| s.text == "Late cue").unwrap();
+        assert!(
+            engine.subtitles().current.contains(&active_idx),
+            "expected Active line highlighted, got {:?}",
+            engine.subtitles().current
+        );
+        assert!(
+            !engine.subtitles().current.contains(&late_idx),
+            "late cue must not steal highlight"
+        );
+        assert_eq!(engine.status().title, "Later Track");
+        engine.stop_playback().unwrap();
+    }
+
+    #[test]
+    fn delayed_sync_hls_degrades_title_cleanly_without_stale_title() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+
+        let ts = Arc::new(make_test_hls_ts(4));
+        let ts_s = ts.clone();
+        let server = Server::new(move |req, stream| {
+            if req.starts_with("GET /index.m3u8 ") {
+                let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                );
+            } else if req.starts_with("GET /seg0.ts ") {
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ts_s.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = stream.write_all(&ts_s);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = fake_mpv(dir.path()).to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = true;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(4),
+            pace_readrate: false,
+        });
+        engine.session.subtitles.set_synced_worker_factory_for_test(|epoch| {
+            let script = format!(
+                "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; \
+                 printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"segment\",\"start_ms\":100,\"end_ms\":3500,\"lag_ms\":0,\"text\":\"HLS caption\"}}\\n'; \
+                 cat >/dev/null"
+            );
+            sh_worker(&script)
+        });
+        // Seed a stale title from a previous station to ensure HLS clears it.
+        engine.session.status.title = "Stale Previous Track".into();
+        let url = format!("{}/index.m3u8", server.url);
+        engine.play(&url).unwrap();
+
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing
+                && e.subtitles().timed
+                && e.subtitles()
+                    .history
+                    .iter()
+                    .any(|s| s.text == "HLS caption")
+        });
+        assert!(
+            engine.status().title.is_empty(),
+            "HLS without ICY must degrade to station name (empty title), got {:?}",
+            engine.status().title
+        );
+        engine.stop_playback().unwrap();
+    }
+
+    #[test]
+    fn delayed_sync_lifecycle_keeps_pipeline_on_subtitles_off_and_model_switch_and_exits_explicitly()
+     {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mp3 = Arc::new(make_test_mp3(12));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_s = hits.clone();
+        let mp3_s = mp3.clone();
+        let server = Server::new(move |_req, stream| {
+            hits_s.fetch_add(1, Ordering::Relaxed);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            for chunk in mp3_s.chunks(1024) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = fake_mpv(dir.path()).to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = false;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Off;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(6),
+            pace_readrate: false,
+        });
+        engine
+            .session
+            .subtitles
+            .set_synced_worker_factory_for_test(|epoch| {
+                let script = format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                );
+                sh_worker(&script)
+            });
+
+        // 1. Start in direct live mode.
+        engine.play(&server.url).unwrap();
+        tick_until(&mut engine, Duration::from_secs(5), |e| {
+            e.status().playback_state == PlaybackState::Playing
+        });
+        assert!(!engine.playback.timeshift_active());
+
+        // 2. First transition into delayed sync rebuffers into timeshift pipeline.
+        engine
+            .set_subtitle_sync(Some(crate::config::SubtitleSyncMode::Delayed), true)
+            .unwrap();
+        assert!(engine.playback.timeshift_active());
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing
+                && e.playback.synced_audio_state().is_some()
+        });
+        let ingest_id = engine.playback.synced_audio_state().unwrap().feed.ingest_id;
+        let hits_after_enter = hits.load(Ordering::Relaxed);
+
+        // 3. Turning subtitles OFF keeps the delayed playback pipeline without reconnecting.
+        engine.set_subtitles(false);
+        for _ in 0..5 {
+            engine.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(engine.playback.timeshift_active());
+        assert_eq!(
+            engine.playback.synced_audio_state().unwrap().feed.ingest_id,
+            ingest_id
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), hits_after_enter);
+        assert_eq!(engine.status().playback_state, PlaybackState::Playing);
+
+        // 4. Re-enabling subtitles & switching model keep the exact same playback pipeline.
+        engine.set_subtitles(true);
+        engine
+            .set_subtitle_model("qwen3-asr-0.6b-int8".into())
+            .unwrap();
+        for _ in 0..5 {
+            engine.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(engine.playback.timeshift_active());
+        assert_eq!(
+            engine.playback.synced_audio_state().unwrap().feed.ingest_id,
+            ingest_id
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), hits_after_enter);
+
+        // 5. Explicit exit from delayed mode reconnects to direct playback.
+        engine
+            .set_subtitle_sync(Some(crate::config::SubtitleSyncMode::Off), false)
+            .unwrap();
+        assert!(!engine.playback.timeshift_active());
+        tick_until(&mut engine, Duration::from_secs(5), |e| {
+            e.status().playback_state == PlaybackState::Playing
+        });
+        engine.stop_playback().unwrap();
+    }
+
+    #[test]
+    fn delayed_sync_pause_timeshift_resumes_within_buffer_and_rebuilds_timeline_on_overflow() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mp3 = Arc::new(make_test_mp3(16));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let release_burst = Arc::new(AtomicBool::new(false));
+        let hits_s = hits.clone();
+        let mp3_s = mp3.clone();
+        let release_s = release_burst.clone();
+        let server = Server::new(move |_req, stream| {
+            hits_s.fetch_add(1, Ordering::Relaxed);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            // Send first ~3s right away, then hold until the test triggers overflow burst.
+            let split = mp3_s.len() / 5;
+            if stream.write_all(&mp3_s[..split]).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            while !release_s.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            for chunk in mp3_s[split..].chunks(4096) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Keep connection open until test ends so EOF does not trigger prematurely.
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = fake_mpv(dir.path()).to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = true;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+        config.settings.subtitles.sync_delay_secs = 4;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        // 1s delay + 2s pause buffer + 2s extra = 5s ring capacity.
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(2),
+            pace_readrate: false,
+        });
+        engine.session.subtitles.set_synced_worker_factory_for_test(|epoch| {
+            let script = format!(
+                "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; \
+                 printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"segment\",\"start_ms\":0,\"end_ms\":800,\"lag_ms\":0,\"text\":\"Stale before pause\"}}\\n'; \
+                 printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"segment\",\"start_ms\":13000,\"end_ms\":20000,\"lag_ms\":0,\"text\":\"Fresh after overflow\"}}\\n'; \
+                 cat >/dev/null"
+            );
+            sh_worker(&script)
+        });
+
+        engine.play(&server.url).unwrap();
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing
+                && e.subtitles()
+                    .history
+                    .iter()
+                    .any(|s| s.text == "Stale before pause")
+        });
+        let ingest_id = engine.playback.synced_audio_state().unwrap().feed.ingest_id;
+        let epoch_initial = engine
+            .playback
+            .synced_audio_state()
+            .unwrap()
+            .feed
+            .timeline_epoch;
+
+        // Part A: Short pause within buffer resumes on the same timeline epoch without overflow.
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(3), |e| e.status().paused());
+        std::thread::sleep(Duration::from_millis(80));
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(3), |e| {
+            e.status().playback_state == PlaybackState::Playing
+        });
+        assert_eq!(
+            engine
+                .playback
+                .synced_audio_state()
+                .unwrap()
+                .feed
+                .timeline_epoch,
+            epoch_initial
+        );
+
+        // Part B: Pause and overflow the ring buffer (>5s of audio arrives while paused).
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(3), |e| e.status().paused());
+        release_burst.store(true, Ordering::Release);
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.playback
+                .synced_audio_state()
+                .is_some_and(|s| s.overflow_notice)
+        });
+        assert_eq!(
+            engine.status().message,
+            crate::t!("playback_sync_overflow_paused", "delay" => 4)
+        );
+
+        // Resume jumps to live - D on the SAME FFmpeg ingest, rebuilding timeline & pruning stale cues.
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing
+                && e.playback
+                    .synced_audio_state()
+                    .is_some_and(|s| s.feed.timeline_epoch > epoch_initial)
+                && e.subtitles()
+                    .history
+                    .iter()
+                    .any(|s| s.text == "Fresh after overflow")
+        });
+        let after = engine.playback.synced_audio_state().unwrap();
+        assert_eq!(
+            after.feed.ingest_id, ingest_id,
+            "overflow jump must reuse live FFmpeg ingest without remote reconnect"
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert!(
+            !engine
+                .subtitles()
+                .history
+                .iter()
+                .any(|s| s.text == "Stale before pause"),
+            "stale captions from before pause overflow must not remain"
+        );
+        engine.stop_playback().unwrap();
+    }
+
+    #[test]
+    fn delayed_sync_isolates_asr_hang_and_crash_from_playback() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mp3 = Arc::new(make_test_mp3(12));
+        let mp3_s = mp3.clone();
+        let server = Server::new(move |_req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            for chunk in mp3_s.chunks(1024) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = fake_mpv(dir.path()).to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = true;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(6),
+            pace_readrate: false,
+        });
+
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_f = mode.clone();
+        engine
+            .session
+            .subtitles
+            .set_synced_worker_factory_for_test(move |epoch| match mode_f.load(Ordering::Acquire) {
+                // Mode 0: ASR hangs after ready without reading stdin at all.
+                0 => sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; exec sleep 30"
+                )),
+                // Mode 1: ASR exits with failure immediately.
+                1 => sh_worker("echo 'asr boom' >&2; exit 1"),
+                // Mode 2: Healthy ASR emits synced caption.
+                _ => sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; \
+                     printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"segment\",\"start_ms\":0,\"end_ms\":15000,\"lag_ms\":0,\"text\":\"Recovered caption\"}}\\n'; \
+                     cat >/dev/null"
+                )),
+            });
+
+        engine.play(&server.url).unwrap();
+        // Playback must progress smoothly even while ASR is completely stalled reading stdin.
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing
+                && e.playback
+                    .synced_audio_state()
+                    .is_some_and(|s| s.feed.playback_ms() >= 1500)
+        });
+        let ingest_id = engine.playback.synced_audio_state().unwrap().feed.ingest_id;
+
+        // Crash ASR -> subtitles fail, playback stays Playing on the same ingest.
+        mode.store(1, Ordering::Release);
+        engine.retry_subtitles();
+        tick_until(&mut engine, Duration::from_secs(5), |e| {
+            e.subtitles().failed && e.status().playback_state == PlaybackState::Playing
+        });
+        assert_eq!(
+            engine.playback.synced_audio_state().unwrap().feed.ingest_id,
+            ingest_id
+        );
+
+        // Retry with healthy ASR -> attaches back to the same ring and produces captions.
+        mode.store(2, Ordering::Release);
+        engine.retry_subtitles();
+        tick_until(&mut engine, Duration::from_secs(5), |e| {
+            !e.subtitles().failed
+                && e.subtitles()
+                    .history
+                    .iter()
+                    .any(|s| s.text == "Recovered caption")
+        });
+        assert_eq!(
+            engine.playback.synced_audio_state().unwrap().feed.ingest_id,
+            ingest_id
+        );
+        engine.stop_playback().unwrap();
+    }
+
+    #[test]
+    fn delayed_sync_prebuffer_is_separate_from_playback_timeout_and_reconnects_on_eof() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+
+        let mp3 = Arc::new(make_test_mp3(3));
+        let mp3_s = mp3.clone();
+        let server = Server::new(move |_req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.write_all(&mp3_s);
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = fake_mpv(dir.path()).to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = true;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+        config.settings.subtitles.sync_delay_secs = 4;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(2),
+            pause_buffer_frames: timeshift::secs_to_frames(4),
+            pace_readrate: true,
+        });
+        engine
+            .session
+            .subtitles
+            .set_synced_worker_factory_for_test(|epoch| {
+                sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                ))
+            });
+
+        engine.play(&server.url).unwrap();
+        // Wait until first PCM arrives (Prebuffering begins), then tighten
+        // playback_timeout_secs to 1s (< 2s paced prebuffer) so the test proves
+        // prebuffering is timed separately without flaking on slow FFmpeg launch.
+        tick_until(&mut engine, Duration::from_secs(10), |e| {
+            e.playback
+                .synced_audio_state()
+                .is_some_and(|s| s.feed.ring.snapshot().first_audio_at.is_some())
+        });
+        engine.session.config.settings.playback_timeout_secs = 1;
+        // Must survive the 2s prebuffer (> 1s playback_timeout_secs) and reach Playing.
+        tick_until(&mut engine, Duration::from_secs(10), |e| {
+            e.status().playback_state == PlaybackState::Playing
+        });
+        // Once the finite 3s stream ends, playback triggers bounded Reconnecting cleanly.
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            matches!(
+                e.status().playback_state,
+                PlaybackState::Reconnecting { .. }
+            )
+        });
+        engine.stop_playback().unwrap();
+    }
+
+    #[test]
+    fn delayed_sync_retiring_with_full_pipe_does_not_deadlock() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+
+        let mp3 = Arc::new(make_test_mp3(10));
+        let mp3_s = mp3.clone();
+        let server = Server::new(move |_req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.write_all(&mp3_s);
+        });
+
+        for background in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mpv_path = fake_mpv(dir.path());
+            // Force fake_mpv to never read stdin so PlaybackFeeder genuinely fills
+            // the OS pipe buffer (~64 KiB) and blocks in `pipe_write`.
+            std::fs::write(mpv_path.with_extension("rawaudio-hold-stdin"), "1").unwrap();
+
+            let mut config = crate::test_support::config(dir.path());
+            config.settings.mpv = mpv_path.to_string_lossy().into_owned();
+            config.settings.subtitles.enabled = true;
+            config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+
+            let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+            if background {
+                engine.enable_background_media().unwrap();
+            } else {
+                // `Engine::new` leaves subtitles disabled until enabled explicitly.
+                engine.set_subtitles(true);
+            }
+            engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+                delay_frames: timeshift::secs_to_frames(1),
+                pause_buffer_frames: timeshift::secs_to_frames(4),
+                pace_readrate: false,
+            });
+            engine.session.subtitles.set_synced_worker_factory_for_test(|epoch| {
+                sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; exec sleep 30"
+                ))
+            });
+
+            engine.play(&server.url).unwrap();
+            tick_until(&mut engine, Duration::from_secs(8), |e| {
+                e.status().playback_state == PlaybackState::Playing
+            });
+            assert!(
+                engine.playback.timeshift_active()
+                    && engine.playback.synced_audio_state().is_some(),
+                "full-pipe retirement test must exercise timeshift pipeline (background={background})"
+            );
+            // Give PlaybackFeeder enough time to stuff > 64 KiB into the unread OS pipe.
+            std::thread::sleep(Duration::from_millis(120));
+
+            let started_stop = Instant::now();
+            engine.stop_playback().unwrap();
+            if background {
+                tick_until(&mut engine, Duration::from_secs(3), |e| {
+                    e.playback.retiring.is_empty()
+                });
+            }
+            assert!(
+                started_stop.elapsed() < Duration::from_secs(3),
+                "retiring with blocked pipe_write deadlocked (background={background})"
+            );
+        }
+    }
+
+    #[test]
+    fn delayed_sync_preserves_mute_and_pause_across_transitions_and_overflow() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+
+        let mp3 = Arc::new(make_test_mp3(16));
+        let release_burst = Arc::new(AtomicBool::new(false));
+        let mp3_s = mp3.clone();
+        let release_s = release_burst.clone();
+        let server = Server::new(move |_req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            let split = mp3_s.len() / 5;
+            if stream.write_all(&mp3_s[..split]).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            while !release_s.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            for chunk in mp3_s[split..].chunks(4096) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mpv_path = fake_mpv(dir.path());
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = mpv_path.to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = false;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Off;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(2),
+            pace_readrate: false,
+        });
+        engine
+            .session
+            .subtitles
+            .set_synced_worker_factory_for_test(|epoch| {
+                sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                ))
+            });
+
+        // 1. Start direct playback, mute, and pause.
+        engine.play(&server.url).unwrap();
+        tick_until(&mut engine, Duration::from_secs(5), |e| {
+            e.status().playback_state == PlaybackState::Playing
+        });
+        engine.mute().unwrap();
+        tick_until(&mut engine, Duration::from_secs(3), |e| e.status().muted);
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(3), |e| e.status().paused());
+
+        // 2. Enter delayed sync on the same station: mute and pause survive!
+        engine
+            .set_subtitle_sync(Some(crate::config::SubtitleSyncMode::Delayed), true)
+            .unwrap();
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().paused()
+                && e.playback
+                    .synced_audio_state()
+                    .is_some_and(|s| s.playback_confirmed)
+        });
+        assert!(engine.status().muted, "mute must survive direct->delayed");
+        assert!(
+            engine.status().paused(),
+            "pause must survive direct->delayed"
+        );
+
+        // 3. Overflow pause buffer and resume: replacement mpv stays muted (never leaks sound).
+        release_burst.store(true, Ordering::Release);
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.playback
+                .synced_audio_state()
+                .is_some_and(|s| s.overflow_notice)
+        });
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing
+                && e.playback
+                    .synced_audio_state()
+                    .is_some_and(|s| s.playback_confirmed && s.feed.timeline_epoch == 2)
+        });
+        assert!(
+            engine.status().muted,
+            "mute must survive pause-overflow mpv replacement"
+        );
+
+        // 4. Pause again and explicitly exit delayed sync: mute and pause survive!
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(3), |e| e.status().paused());
+        engine
+            .set_subtitle_sync(Some(crate::config::SubtitleSyncMode::Off), false)
+            .unwrap();
+        tick_until(&mut engine, Duration::from_secs(5), |e| {
+            !e.playback.timeshift_active() && e.status().paused()
+        });
+        assert!(engine.status().muted, "mute must survive delayed->direct");
+        engine.stop_playback().unwrap();
+    }
+
+    #[test]
+    fn delayed_sync_preserves_paused_across_mid_connecting_mode_toggles() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+
+        let mp3 = Arc::new(make_test_mp3(12));
+        let release_stream = Arc::new(AtomicBool::new(false));
+        let mp3_s = mp3.clone();
+        let release_s = release_stream.clone();
+        let server = Server::new(move |_req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            // Send first ~1s right away (less than the 3s prebuffer target) and hold until released.
+            let split = mp3_s.len() / 10;
+            if stream.write_all(&mp3_s[..split]).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            while !release_s.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let _ = stream.write_all(&mp3_s[split..]);
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mpv_path = fake_mpv(dir.path());
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = mpv_path.to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = false;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Off;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        // 3s prebuffer ensures we stay in Prebuffering (Connecting) after the first ~1s arrives.
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(3),
+            pause_buffer_frames: timeshift::secs_to_frames(4),
+            pace_readrate: false,
+        });
+        engine
+            .session
+            .subtitles
+            .set_synced_worker_factory_for_test(|epoch| {
+                sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                ))
+            });
+
+        // 1. Direct playback -> pause.
+        engine.play(&server.url).unwrap();
+        tick_until(&mut engine, Duration::from_secs(5), |e| {
+            e.status().playback_state == PlaybackState::Playing
+        });
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(3), |e| e.status().paused());
+
+        // 2. Switch to delayed while paused -> wait until prebuffering (still Connecting, mpv not spawned).
+        engine
+            .set_subtitle_sync(Some(crate::config::SubtitleSyncMode::Delayed), true)
+            .unwrap();
+        tick_until(&mut engine, Duration::from_secs(5), |e| {
+            e.status().playback_state == PlaybackState::Connecting
+                && e.playback
+                    .synced_audio_state()
+                    .is_some_and(|s| s.buffering.is_some())
+        });
+
+        // 3. Immediately exit delayed mode BEFORE prebuffer finishes -> new direct mpv MUST stay paused!
+        engine
+            .set_subtitle_sync(Some(crate::config::SubtitleSyncMode::Off), false)
+            .unwrap();
+        tick_until(&mut engine, Duration::from_secs(5), |e| {
+            !e.playback.timeshift_active() && e.status().paused()
+        });
+
+        // 4. Reverse race: hold direct mpv behind IPC startup barrier while paused,
+        //    exit->enter delayed before direct mpv finishes loading -> delayed mpv MUST stay paused!
+        let gate = dir.path().join("direct-ipc.gate");
+        let started_flag = mpv_path.with_extension("ipc-started");
+        let _ = std::fs::remove_file(&started_flag);
+        std::fs::write(
+            mpv_path.with_extension("ipc-wait-file"),
+            gate.to_str().unwrap(),
+        )
+        .unwrap();
+
+        engine
+            .set_subtitle_sync(Some(crate::config::SubtitleSyncMode::Delayed), true)
+            .unwrap();
+        tick_until(&mut engine, Duration::from_secs(5), |e| {
+            e.playback.synced_audio_state().is_some()
+        });
+        engine
+            .set_subtitle_sync(Some(crate::config::SubtitleSyncMode::Off), false)
+            .unwrap();
+        // Wait deterministically until direct mpv process is blocked before IPC bind (Connecting).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started_flag.exists() && Instant::now() < deadline {
+            engine.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started_flag.exists(), "direct mpv must hit startup barrier");
+        assert_eq!(engine.status().playback_state, PlaybackState::Connecting);
+
+        // Switch back to delayed while direct mpv is still Connecting, then release both barriers.
+        let _ = std::fs::remove_file(mpv_path.with_extension("ipc-wait-file"));
+        std::fs::write(&gate, "1").unwrap();
+        release_stream.store(true, Ordering::Release);
+        engine
+            .set_subtitle_sync(Some(crate::config::SubtitleSyncMode::Delayed), true)
+            .unwrap();
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.playback
+                .synced_audio_state()
+                .is_some_and(|s| s.playback_confirmed)
+                && e.status().paused()
+        });
+        assert!(
+            engine.status().paused(),
+            "paused intent must survive Connecting direct->delayed toggle"
+        );
+        engine.stop_playback().unwrap();
+    }
+
+    #[test]
+    fn delayed_sync_applies_mute_toggled_during_mpv_startup_before_first_pcm_frame() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+
+        let mp3 = Arc::new(make_test_mp3(12));
+        for (start_muted, expected_muted) in [(false, true), (true, false)] {
+            let mp3_s = mp3.clone();
+            let server = Server::new(move |_req, stream| {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+                );
+                for chunk in mp3_s.chunks(1024) {
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let mpv_path = fake_mpv(dir.path());
+            let gate = dir.path().join("mpv-ipc.gate");
+            let started_flag = mpv_path.with_extension("ipc-started");
+            let first_pcm_muted = mpv_path.with_extension("first-pcm-muted");
+            std::fs::write(
+                mpv_path.with_extension("ipc-wait-file"),
+                gate.to_str().unwrap(),
+            )
+            .unwrap();
+
+            let mut config = crate::test_support::config(dir.path());
+            config.settings.mpv = mpv_path.to_string_lossy().into_owned();
+            config.settings.subtitles.enabled = true;
+            config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+            config.settings.subtitles.sync_delay_secs = 4;
+
+            let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+            engine.enable_background_media().unwrap();
+            engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+                delay_frames: timeshift::secs_to_frames(1),
+                pause_buffer_frames: timeshift::secs_to_frames(4),
+                pace_readrate: false,
+            });
+            engine
+                .session
+                .subtitles
+                .set_synced_worker_factory_for_test(|epoch| {
+                    sh_worker(&format!(
+                        "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                    ))
+                });
+
+            engine.play(&server.url).unwrap();
+            if start_muted {
+                // Mute while still in Prebuffering so mpv spawns with `--mute=yes`.
+                tick_until(&mut engine, Duration::from_secs(5), |e| {
+                    e.playback.timeshift.is_some()
+                });
+                engine.mute().unwrap();
+                assert!(engine.status().muted);
+            }
+
+            // Wait deterministically until mpv process has launched (captured old CLI mute)
+            // and is blocked before IPC bind (`StartingPlayer`).
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !started_flag.exists() && Instant::now() < deadline {
+                engine.tick().unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                started_flag.exists(),
+                "mpv must reach startup barrier (start_muted={start_muted})"
+            );
+            assert!(
+                engine.playback.player.is_none(),
+                "mpv IPC must not be ready yet"
+            );
+
+            // Toggle mute while mpv IPC is starting (must NOT block control thread).
+            let t0 = Instant::now();
+            engine.mute().unwrap();
+            assert!(t0.elapsed() < Duration::from_millis(200));
+            assert_eq!(engine.status().muted, expected_muted);
+
+            // Release the barrier so mpv binds IPC and PlayerReady runs.
+            std::fs::write(&gate, "1").unwrap();
+            tick_until(&mut engine, Duration::from_secs(8), |e| {
+                e.status().playback_state == PlaybackState::Playing
+                    && e.playback
+                        .synced_audio_state()
+                        .is_some_and(|s| s.playback_confirmed)
+            });
+
+            // Stale initial Event::Muted must NOT clobber expected_muted, and mpv must have
+            // confirmed the updated mute BEFORE reading the first PCM frame!
+            assert_eq!(
+                engine.status().muted,
+                expected_muted,
+                "status.muted drifted for start_muted={start_muted}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&first_pcm_muted).unwrap(),
+                expected_muted.to_string(),
+                "mpv received first PCM frame with stale mute for start_muted={start_muted}"
+            );
+            engine.stop_playback().unwrap();
+        }
+    }
+
+    #[test]
+    fn delayed_sync_paused_startup_mute_toggle_survives_early_file_loaded_both_directions() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mp3 = Arc::new(make_test_mp3(12));
+        for (start_muted, expected_muted) in [(false, true), (true, false)] {
+            let mp3_s = mp3.clone();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_s = hits.clone();
+            let server = Server::new(move |_req, stream| {
+                hits_s.fetch_add(1, Ordering::Relaxed);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+                );
+                for chunk in mp3_s.chunks(1024) {
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let mpv_path = fake_mpv(dir.path());
+            let ipc_gate = dir.path().join("raw-ipc.gate");
+            let mute_gate = dir.path().join("mute-ack.gate");
+            let ipc_started = mpv_path.with_extension("ipc-started");
+            let mute_waiting = mpv_path.with_extension("mute-reply-waiting");
+            let first_pcm_muted = mpv_path.with_extension("first-pcm-muted");
+
+            let mut config = crate::test_support::config(dir.path());
+            config.settings.mpv = mpv_path.to_string_lossy().into_owned();
+            config.settings.subtitles.enabled = true;
+            config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Off;
+            config.settings.subtitles.sync_delay_secs = 4;
+
+            let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+            engine.enable_background_media().unwrap();
+            engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+                delay_frames: timeshift::secs_to_frames(1),
+                pause_buffer_frames: timeshift::secs_to_frames(6),
+                pace_readrate: false,
+            });
+            engine
+                .session
+                .subtitles
+                .set_synced_worker_factory_for_test(|epoch| {
+                    sh_worker(&format!(
+                        "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                    ))
+                });
+
+            // 1. Start direct playback, set initial mute if needed, and pause.
+            engine.play(&server.url).unwrap();
+            tick_until(&mut engine, Duration::from_secs(5), |e| {
+                e.status().playback_state == PlaybackState::Playing
+            });
+            if start_muted {
+                engine.mute().unwrap();
+                tick_until(&mut engine, Duration::from_secs(3), |e| e.status().muted);
+            }
+            engine.pause().unwrap();
+            tick_until(&mut engine, Duration::from_secs(3), |e| e.status().paused());
+
+            // 2. Arm startup & mute-reply barriers ONLY for the upcoming delayed rawaudio mpv.
+            std::fs::write(
+                mpv_path.with_extension("ipc-wait-file"),
+                ipc_gate.to_str().unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                mpv_path.with_extension("mute-reply-gate"),
+                mute_gate.to_str().unwrap(),
+            )
+            .unwrap();
+
+            // 3. Enter delayed sync while paused.
+            engine
+                .set_subtitle_sync(Some(crate::config::SubtitleSyncMode::Delayed), true)
+                .unwrap();
+
+            // Wait deterministically until raw mpv is blocked before IPC bind (`StartingPlayer`).
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !ipc_started.exists() && Instant::now() < deadline {
+                engine.tick().unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                ipc_started.exists(),
+                "raw mpv must hit startup barrier (start_muted={start_muted})"
+            );
+            let ingest_id = engine.playback.synced_audio_state().unwrap().feed.ingest_id;
+
+            // 4. Toggle mute while StartingPlayer is in progress, then release IPC barrier.
+            engine.mute().unwrap();
+            assert_eq!(engine.status().muted, expected_muted);
+            std::fs::write(&ipc_gate, "1").unwrap();
+
+            // Wait deterministically until BOTH `set_property mute` is queued (waiting on ACK)
+            // AND `file-loaded` (`Event::Loaded`) has already been processed by Engine!
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline {
+                engine.tick().unwrap();
+                if mute_waiting.exists()
+                    && engine
+                        .playback
+                        .timeshift
+                        .as_ref()
+                        .is_some_and(|ts| ts.is_paused_loaded_for_test())
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                mute_waiting.exists(),
+                "mpv must be waiting to send set_mute ACK"
+            );
+            assert!(
+                engine
+                    .playback
+                    .timeshift
+                    .as_ref()
+                    .is_some_and(|ts| ts.is_paused_loaded_for_test()),
+                "file-loaded must have been processed BEFORE set_mute ACK"
+            );
+            // Zero PCM may be fed before ACK succeeds!
+            assert!(
+                !first_pcm_muted.exists(),
+                "must NOT feed PCM before set_mute ACK"
+            );
+
+            // 5. Release mute ACK -> delayed mpv must confirm into Paused with stdin intact!
+            std::fs::write(&mute_gate, "1").unwrap();
+            tick_until(&mut engine, Duration::from_secs(8), |e| {
+                e.status().paused()
+                    && e.playback
+                        .synced_audio_state()
+                        .is_some_and(|s| s.playback_confirmed)
+            });
+            assert_eq!(engine.status().muted, expected_muted);
+
+            // 6. Unpause -> position advances smoothly on the SAME ingest, zero reconnects!
+            engine.pause().unwrap();
+            tick_until(&mut engine, Duration::from_secs(8), |e| {
+                e.status().playback_state == PlaybackState::Playing
+                    && e.playback
+                        .synced_audio_state()
+                        .is_some_and(|s| s.feed.playback_ms() > 0)
+            });
+            assert_eq!(
+                engine.playback.synced_audio_state().unwrap().feed.ingest_id,
+                ingest_id,
+                "must stay on single delayed ingest without reconnect"
+            );
+            assert_eq!(
+                hits.load(Ordering::Relaxed),
+                1,
+                "expected exactly 1 delayed FFmpeg HTTP hit without reconnect (start_muted={start_muted})"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&first_pcm_muted).unwrap(),
+                expected_muted.to_string(),
+                "first PCM frame must see confirmed mute={expected_muted}"
+            );
+            engine.stop_playback().unwrap();
+        }
+    }
+
+    #[test]
+    fn delayed_sync_mute_ack_failure_never_feeds_pcm_and_fails_cleanly() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+
+        let mp3 = Arc::new(make_test_mp3(8));
+        let mp3_s = mp3.clone();
+        let server = Server::new(move |_req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.write_all(&mp3_s);
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mpv_path = fake_mpv(dir.path());
+        let ipc_gate = dir.path().join("fail-ipc.gate");
+        let ipc_started = mpv_path.with_extension("ipc-started");
+        let first_pcm_muted = mpv_path.with_extension("first-pcm-muted");
+        std::fs::write(
+            mpv_path.with_extension("ipc-wait-file"),
+            ipc_gate.to_str().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(mpv_path.with_extension("mute-reply-fail"), "1").unwrap();
+
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = mpv_path.to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = true;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(4),
+            pace_readrate: false,
+        });
+        engine
+            .session
+            .subtitles
+            .set_synced_worker_factory_for_test(|epoch| {
+                sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                ))
+            });
+
+        engine.play(&server.url).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !ipc_started.exists() && Instant::now() < deadline {
+            engine.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ipc_started.exists());
+
+        engine.mute().unwrap();
+        std::fs::write(&ipc_gate, "1").unwrap();
+
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            matches!(e.status().playback_state, PlaybackState::Failed { .. })
+        });
+        assert!(
+            !first_pcm_muted.exists(),
+            "failed mute ACK must never feed any PCM to mpv"
+        );
+    }
+
+    #[test]
+    fn delayed_sync_waiting_for_mute_ack_supports_stop_and_times_out_without_pcm() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+
+        let mp3 = Arc::new(make_test_mp3(8));
+        for stop_early in [true, false] {
+            let mp3_s = mp3.clone();
+            let server = Server::new(move |_req, stream| {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.write_all(&mp3_s);
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let mpv_path = fake_mpv(dir.path());
+            let ipc_gate = dir.path().join("ipc.gate");
+            let never_gate = dir.path().join("never-mute-ack.gate");
+            let ipc_started = mpv_path.with_extension("ipc-started");
+            let mute_waiting = mpv_path.with_extension("mute-reply-waiting");
+            let first_pcm_muted = mpv_path.with_extension("first-pcm-muted");
+            std::fs::write(
+                mpv_path.with_extension("ipc-wait-file"),
+                ipc_gate.to_str().unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                mpv_path.with_extension("mute-reply-gate"),
+                never_gate.to_str().unwrap(),
+            )
+            .unwrap();
+
+            let mut config = crate::test_support::config(dir.path());
+            config.settings.mpv = mpv_path.to_string_lossy().into_owned();
+            config.settings.subtitles.enabled = true;
+            config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+
+            let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+            engine.enable_background_media().unwrap();
+            engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+                delay_frames: timeshift::secs_to_frames(1),
+                pause_buffer_frames: timeshift::secs_to_frames(4),
+                pace_readrate: false,
+            });
+            engine
+                .session
+                .subtitles
+                .set_synced_worker_factory_for_test(|epoch| {
+                    sh_worker(&format!(
+                        "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                    ))
+                });
+
+            engine.play(&server.url).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ipc_started.exists() && Instant::now() < deadline {
+                engine.tick().unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(ipc_started.exists());
+
+            engine.mute().unwrap();
+            std::fs::write(&ipc_gate, "1").unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !mute_waiting.exists() && Instant::now() < deadline {
+                engine.tick().unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(mute_waiting.exists());
+
+            if stop_early {
+                let t0 = Instant::now();
+                engine.stop_playback().unwrap();
+                tick_until(&mut engine, Duration::from_secs(3), |e| {
+                    e.playback.retiring.is_empty()
+                });
+                assert!(t0.elapsed() < Duration::from_secs(3));
+                assert_eq!(engine.status().playback_state, PlaybackState::Idle);
+            } else {
+                // Tighten timeout only after mute ACK wait starts so slow FFmpeg
+                // startup under parallel test load never trips Connecting first.
+                engine.session.config.settings.playback_timeout_secs = 1;
+                tick_until(&mut engine, Duration::from_secs(5), |e| {
+                    matches!(e.status().playback_state, PlaybackState::Failed { .. })
+                });
+            }
+            assert!(
+                !first_pcm_muted.exists(),
+                "unacknowledged mute must never feed PCM (stop_early={stop_early})"
+            );
+        }
+    }
+
+    #[test]
+    fn delayed_sync_keeps_single_asr_worker_across_confirm_wait_and_overflow_swap() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mp3 = Arc::new(make_test_mp3(16));
+        let release_burst = Arc::new(AtomicBool::new(false));
+        let mp3_s = mp3.clone();
+        let release_s = release_burst.clone();
+        let server = Server::new(move |_req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            let split = mp3_s.len() / 5;
+            if stream.write_all(&mp3_s[..split]).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            while !release_s.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            for chunk in mp3_s[split..].chunks(4096) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mpv_path = fake_mpv(dir.path());
+        // Delay mpv's `playback-restart` by 350ms to exercise `ConfirmingPlayer`.
+        std::fs::write(mpv_path.with_extension("rawaudio-delay-ms"), "350").unwrap();
+
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = mpv_path.to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = true;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+        config.settings.subtitles.sync_delay_secs = 4;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(2),
+            pace_readrate: false,
+        });
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawns_f = spawns.clone();
+        engine
+            .session
+            .subtitles
+            .set_synced_worker_factory_for_test(move |epoch| {
+                spawns_f.fetch_add(1, Ordering::Relaxed);
+                sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; \
+                     printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"segment\",\"start_ms\":0,\"end_ms\":800,\"lag_ms\":0,\"text\":\"Warmed caption\"}}\\n'; \
+                     printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"segment\",\"start_ms\":13000,\"end_ms\":20000,\"lag_ms\":0,\"text\":\"Post-overflow caption\"}}\\n'; \
+                     cat >/dev/null"
+                ))
+            });
+
+        engine.play(&server.url).unwrap();
+
+        // Wait until mpv has been spawned and is waiting in ConfirmingPlayer (before playback-restart).
+        let mut saw_unconfirmed_with_player = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            engine.tick().unwrap();
+            if engine.playback.player.is_some()
+                && engine
+                    .playback
+                    .synced_audio_state()
+                    .is_some_and(|s| !s.playback_confirmed)
+            {
+                saw_unconfirmed_with_player = true;
+                assert!(
+                    engine.subtitles().history.is_empty(),
+                    "captions must NOT publish before mpv confirms playback-restart"
+                );
+            }
+            if engine.status().playback_state == PlaybackState::Playing
+                && engine
+                    .subtitles()
+                    .history
+                    .iter()
+                    .any(|s| s.text == "Warmed caption")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            saw_unconfirmed_with_player,
+            "test must observe ConfirmingPlayer before playback-restart"
+        );
+        assert_eq!(
+            spawns.load(Ordering::Relaxed),
+            1,
+            "ASR worker must NOT restart during playback-restart confirmation wait"
+        );
+
+        // Now pause, overflow, and resume (another 350ms ConfirmingPlayer swap): still 1 spawn!
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(3), |e| e.status().paused());
+        release_burst.store(true, Ordering::Release);
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.playback
+                .synced_audio_state()
+                .is_some_and(|s| s.overflow_notice)
+        });
+        engine.pause().unwrap();
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing
+                && e.subtitles()
+                    .history
+                    .iter()
+                    .any(|s| s.text == "Post-overflow caption")
+        });
+        assert_eq!(
+            spawns.load(Ordering::Relaxed),
+            1,
+            "ASR worker must NOT restart across pause-overflow mpv swap"
+        );
+        engine.stop_playback().unwrap();
+    }
+
+    #[test]
+    fn delayed_sync_reconnect_from_icy_to_non_icy_clears_stale_title() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mp3_short = Arc::new(make_test_mp3(3));
+        let mp3_long = Arc::new(make_test_mp3(8));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let close_first = Arc::new(AtomicBool::new(false));
+        let hits_s = hits.clone();
+        let close_s = close_first.clone();
+        let short_s = mp3_short.clone();
+        let long_s = mp3_long.clone();
+        let server = Server::new(move |_req, stream| {
+            let n = hits_s.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                // Connection 1: ICY stream with title; hold open until test observes title.
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nicy-metaint: 1024\r\nConnection: close\r\n\r\n",
+                );
+                for (idx, chunk) in short_s.chunks(1024).enumerate() {
+                    if chunk.len() < 1024 {
+                        break;
+                    }
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                    if idx == 0 {
+                        let meta = b"StreamTitle='Old ICY Track';";
+                        let blocks = meta.len().div_ceil(16);
+                        let mut packet = vec![0u8; 1 + blocks * 16];
+                        packet[0] = blocks as u8;
+                        packet[1..1 + meta.len()].copy_from_slice(meta);
+                        if stream.write_all(&packet).is_err() {
+                            break;
+                        }
+                    } else if stream.write_all(&[0]).is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.flush();
+                while !close_s.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            } else {
+                // Connection 2: plain non-ICY stream (no StreamTitle).
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+                );
+                for chunk in long_s.chunks(1024) {
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = fake_mpv(dir.path()).to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = true;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(4),
+            pace_readrate: false,
+        });
+        engine
+            .session
+            .subtitles
+            .set_synced_worker_factory_for_test(|epoch| {
+                sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                ))
+            });
+
+        engine.play(&server.url).unwrap();
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing
+                && e.status().title == "Old ICY Track"
+        });
+        let first_ingest = engine.playback.synced_audio_state().unwrap().feed.ingest_id;
+        close_first.store(true, Ordering::Release);
+
+        // Wait for EOF -> Reconnecting -> new ingest on Connection 2 (non-ICY).
+        tick_until(&mut engine, Duration::from_secs(10), |e| {
+            e.status().playback_state == PlaybackState::Playing
+                && e.playback
+                    .synced_audio_state()
+                    .is_some_and(|s| s.feed.ingest_id > first_ingest)
+        });
+        assert!(
+            engine.status().title.is_empty(),
+            "reconnecting from ICY to non-ICY must clear stale title, got {:?}",
+            engine.status().title
+        );
+        engine.stop_playback().unwrap();
+    }
+
+    #[test]
+    fn delayed_sync_runtime_delay_change_keeps_active_delay_until_reconnect() {
+        use crate::test_support::{Server, fake_mpv};
+        use std::io::Write;
+
+        let mp3 = Arc::new(make_test_mp3(12));
+        let mp3_s = mp3.clone();
+        let server = Server::new(move |_req, stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+            );
+            for chunk in mp3_s.chunks(1024) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.mpv = fake_mpv(dir.path()).to_string_lossy().into_owned();
+        config.settings.subtitles.enabled = true;
+        config.settings.subtitles.sync = crate::config::SubtitleSyncMode::Delayed;
+        config.settings.subtitles.sync_delay_secs = 8;
+
+        let mut engine = Engine::new(config, Arc::new(AtomicBool::new(false))).unwrap();
+        engine.enable_background_media().unwrap();
+        engine.playback.timeshift_tuning_override = Some(timeshift::TimeshiftTuning {
+            delay_frames: timeshift::secs_to_frames(1),
+            pause_buffer_frames: timeshift::secs_to_frames(4),
+            pace_readrate: false,
+        });
+        engine
+            .session
+            .subtitles
+            .set_synced_worker_factory_for_test(|epoch| {
+                sh_worker(&format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; cat >/dev/null"
+                ))
+            });
+
+        engine.play(&server.url).unwrap();
+        tick_until(&mut engine, Duration::from_secs(8), |e| {
+            e.status().playback_state == PlaybackState::Playing
+        });
+
+        // Increasing delay while already playing preserves active delay (8s) and reports pending.
+        engine.set_subtitle_sync_delay(16).unwrap();
+        assert_eq!(engine.config().settings.subtitles.sync_delay_secs, 16);
+        assert_eq!(
+            engine
+                .playback
+                .synced_audio_state()
+                .unwrap()
+                .feed
+                .delay_secs,
+            8
+        );
+        assert_eq!(
+            engine.status().message,
+            crate::t!("subtitle_sync_delay_pending", "delay" => 16, "active" => 8)
+        );
+        engine.stop_playback().unwrap();
     }
 }

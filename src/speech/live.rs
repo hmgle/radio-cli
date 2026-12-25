@@ -17,6 +17,9 @@ use std::{
 };
 
 const STABLE_SUBTITLE_PERIOD: Duration = Duration::from_secs(60);
+const SYNC_LEAD_TOLERANCE_MS: u64 = 100;
+const SYNC_ASR_CHUNK_FRAMES: usize = 1536; // 512 samples at 16 kHz (exact VAD window)
+const MAX_PENDING_SYNCED: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
@@ -196,12 +199,18 @@ pub struct Controller {
     episode: Option<EpisodeTask>,
     retiring: Vec<Background<bool>>,
     key: Option<(u64, String)>,
+    synced_key: Option<(u64, u64, u64)>,
+    synced_exhausted: bool,
+    synced_worker_status: Option<String>,
+    pending_synced: VecDeque<Segment>,
     epoch: u64,
     attempts: usize,
     due: Option<Instant>,
     status_key: Option<(StatusMessage, crate::messages::Locale)>,
     verification: Option<Arc<Mutex<models::VerificationCache>>>,
     intervals: IntervalIndex,
+    #[cfg(test)]
+    synced_worker_factory: Option<Arc<dyn Fn(u64) -> Command + Send + Sync>>,
 }
 
 impl Controller {
@@ -224,6 +233,7 @@ impl Controller {
         if let Some(episode) = &mut self.episode {
             episode.incremental = false;
         }
+        self.pending_synced.clear();
         if !self.snapshot.history.is_empty() {
             self.snapshot.history = Arc::default();
             self.snapshot.current.clear();
@@ -233,6 +243,7 @@ impl Controller {
     }
     pub fn retry(&mut self) {
         self.cancel();
+        self.synced_exhausted = false;
         if self.snapshot.failed {
             self.snapshot.failed = false;
             self.snapshot.revision += 1;
@@ -242,6 +253,7 @@ impl Controller {
     }
     pub fn cancel(&mut self) {
         self.episode = None;
+        self.synced_worker_status = None;
         self.epoch = self.epoch.wrapping_add(1);
         if let Some(task) = self.task.take() {
             self.retiring.push(task.job);
@@ -377,6 +389,296 @@ impl Controller {
             .is_some_and(|task| task.key == (generation, episode.media()) && task.incremental)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_synced_worker_factory_for_test(
+        &mut self,
+        factory: impl Fn(u64) -> Command + Send + Sync + 'static,
+    ) {
+        self.synced_worker_factory = Some(Arc::new(factory));
+    }
+
+    fn insert_timed_segment(&mut self, segment: Segment) {
+        let history = Arc::make_mut(&mut self.snapshot.history);
+        let key = (segment.start_ms, segment.end_ms);
+        let at = history.partition_point(|s| (s.start_ms, s.end_ms) <= key);
+        if at > 0
+            && history[at - 1].start_ms == segment.start_ms
+            && history[at - 1].end_ms == segment.end_ms
+            && history[at - 1].text == segment.text
+        {
+            return;
+        }
+        history.insert(at, segment);
+        while history.len() > 500 {
+            history.pop_front();
+        }
+        self.snapshot.revision += 1;
+    }
+
+    fn push_pending_synced(&mut self, seg: Segment, floor_ms: u64) {
+        if seg.end_ms <= floor_ms {
+            return;
+        }
+        let key = (seg.start_ms, seg.end_ms);
+        if self
+            .pending_synced
+            .back()
+            .is_none_or(|last| (last.start_ms, last.end_ms) <= key)
+        {
+            if self.pending_synced.back().is_some_and(|last| {
+                last.start_ms == seg.start_ms && last.end_ms == seg.end_ms && last.text == seg.text
+            }) {
+                return;
+            }
+            self.pending_synced.push_back(seg);
+        } else {
+            let at = self
+                .pending_synced
+                .partition_point(|s| (s.start_ms, s.end_ms) <= key);
+            if at > 0
+                && self.pending_synced[at - 1].start_ms == seg.start_ms
+                && self.pending_synced[at - 1].end_ms == seg.end_ms
+                && self.pending_synced[at - 1].text == seg.text
+            {
+                return;
+            }
+            self.pending_synced.insert(at, seg);
+        }
+        self.prune_pending_synced(floor_ms);
+    }
+
+    fn prune_pending_synced(&mut self, floor_ms: u64) {
+        while self
+            .pending_synced
+            .front()
+            .is_some_and(|seg| seg.end_ms <= floor_ms)
+        {
+            self.pending_synced.pop_front();
+        }
+        while self.pending_synced.len() > MAX_PENDING_SYNCED {
+            self.pending_synced.pop_front();
+        }
+    }
+
+    fn release_pending_synced(&mut self, playback_ms: u64, floor_ms: u64) {
+        self.prune_pending_synced(floor_ms);
+        let gate = playback_ms.saturating_add(SYNC_LEAD_TOLERANCE_MS);
+        while self
+            .pending_synced
+            .front()
+            .is_some_and(|seg| seg.start_ms <= gate)
+        {
+            let seg = self.pending_synced.pop_front().unwrap();
+            if seg.end_ms > floor_ms {
+                self.insert_timed_segment(seg);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_synced(
+        &mut self,
+        config: &Config,
+        feed: &crate::engine::timeshift::SyncedAudioFeed,
+        buffering: Option<(u64, u64)>,
+        playback_confirmed: bool,
+        paused: bool,
+        overflow_notice: bool,
+        stop: &Arc<AtomicBool>,
+    ) {
+        self.poll_retiring();
+        self.episode = None;
+        self.key = None;
+        let timeline_id = format!("sync:{}:{}", feed.ingest_id, feed.timeline_epoch);
+        self.snapshot.timeline(feed.generation, &timeline_id);
+        if !self.snapshot.timed {
+            self.cancel();
+            self.clear();
+            self.snapshot.timed = true;
+            self.snapshot.revision += 1;
+        }
+        let origin_ms = feed.origin_ms();
+        let playable_floor_ms = origin_ms.max(feed.oldest_ms());
+        let playback_ms = feed.playback_ms();
+        let next_key = (feed.generation, feed.ingest_id, feed.timeline_epoch);
+        if self.synced_key != Some(next_key) {
+            let same_ingest = self.synced_key.is_some_and(|(gen_id, ingest_id, _)| {
+                gen_id == feed.generation && ingest_id == feed.ingest_id
+            });
+            if same_ingest {
+                // Pause buffer overflow rebuilt the playback timeline on the
+                // same FFmpeg ingest: drop stale captions before `origin_ms`
+                // while keeping the warm ASR worker and any fresh cues >= origin.
+                let history = Arc::make_mut(&mut self.snapshot.history);
+                let before = history.len();
+                history.retain(|seg| seg.end_ms > playable_floor_ms);
+                self.pending_synced
+                    .retain(|seg| seg.end_ms > playable_floor_ms);
+                if history.len() != before {
+                    self.snapshot.current.clear();
+                    self.snapshot.anchor = None;
+                    self.snapshot.revision += 1;
+                }
+            } else {
+                self.clear();
+                self.retry();
+            }
+            self.synced_key = Some(next_key);
+        }
+        self.prune_pending_synced(playable_floor_ms);
+        if !self.snapshot.enabled {
+            self.cancel();
+            self.pending_synced.clear();
+            self.message(crate::t!("subtitle_synced_off_kept", "delay" => feed.delay_secs));
+            self.snapshot.seek(playback_ms, &mut self.intervals);
+            return;
+        }
+        if stop.load(Ordering::Relaxed) {
+            self.cancel();
+            self.status(StatusMessage::Waiting);
+            if playback_confirmed {
+                self.snapshot.seek(playback_ms, &mut self.intervals);
+            }
+            return;
+        }
+
+        // Poll completion before draining notices so final segments are not lost.
+        let finished = self.task.as_ref().and_then(|t| t.job.poll());
+        let suppress_worker_status = buffering.is_some() || paused || overflow_notice;
+        if let Some(task) = &self.task {
+            let notices: Vec<_> = task.events.try_iter().collect();
+            for notice in notices {
+                match notice {
+                    Notice::Message(message) => {
+                        self.synced_worker_status = Some(message.clone());
+                        if !suppress_worker_status {
+                            self.message(message);
+                        }
+                    }
+                    Notice::Segment(seg) if seg.epoch == self.epoch => {
+                        let first = self
+                            .task
+                            .as_mut()
+                            .unwrap()
+                            .first_segment_at
+                            .get_or_insert_with(Instant::now);
+                        if first.elapsed() >= STABLE_SUBTITLE_PERIOD {
+                            self.attempts = 0;
+                        }
+                        if seg.end_ms > playable_floor_ms {
+                            self.push_pending_synced(seg, playable_floor_ms);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(result) = finished {
+            self.task = None;
+            match result {
+                Ok(false) => {
+                    // Clean completion (e.g. exhausted ring EOF or explicit cancel):
+                    // do not mark failed or spin-restart the model on the same ring.
+                    self.synced_exhausted = true;
+                }
+                Ok(true) => {
+                    if self.attempts < 3 {
+                        let seconds = [1, 3, 7][self.attempts];
+                        self.attempts += 1;
+                        self.due = Some(Instant::now() + Duration::from_secs(seconds));
+                        self.message(crate::t!("subtitle_retrying", "attempt" => self.attempts));
+                    } else {
+                        self.snapshot.failed = true;
+                        self.snapshot.revision += 1;
+                        self.message(
+                            crate::t!("subtitle_failed", "detail" => crate::t!("subtitle_connection")),
+                        );
+                    }
+                }
+                Err(error) => {
+                    self.snapshot.failed = true;
+                    self.snapshot.revision += 1;
+                    self.message(crate::t!("subtitle_failed", "detail" => crate::redact::urls(&format!("{error:#}"))));
+                }
+            }
+        }
+        if self.task.is_none()
+            && self.retiring.is_empty()
+            && !self.snapshot.failed
+            && !self.synced_exhausted
+            && self.due.is_none_or(|d| Instant::now() >= d)
+        {
+            self.due = None;
+            self.synced_worker_status = None;
+            self.epoch = self.epoch.wrapping_add(1);
+            if !suppress_worker_status {
+                self.status(StatusMessage::Loading);
+            }
+            let (sender, events) = mpsc::sync_channel(64);
+            let config = config.clone();
+            let feed_clone = feed.clone();
+            let epoch = self.epoch;
+            let verification = self
+                .verification
+                .get_or_insert_with(Default::default)
+                .clone();
+            #[cfg(test)]
+            let factory = self.synced_worker_factory.clone();
+            match Background::start("radio-speech-synced", move |cancel| {
+                #[cfg(test)]
+                if let Some(factory) = factory {
+                    let command = factory(epoch);
+                    return run_synced_with_worker(
+                        &feed_clone,
+                        epoch,
+                        &cancel,
+                        sender,
+                        command,
+                        None,
+                        None,
+                    );
+                }
+                run_synced(&config, &feed_clone, epoch, &cancel, sender, &verification)
+            }) {
+                Ok(job) => {
+                    self.task = Some(Task {
+                        job,
+                        events,
+                        first_segment_at: None,
+                    });
+                }
+                Err(error) => {
+                    self.snapshot.failed = true;
+                    self.snapshot.revision += 1;
+                    self.message(format!("{error:#}"));
+                }
+            }
+        }
+
+        if !self.snapshot.failed && self.due.is_none() {
+            if let Some((done, total)) = buffering {
+                self.message(
+                    crate::t!("subtitle_synced_buffering", "done" => done, "total" => total),
+                );
+            } else if overflow_notice {
+                self.message(crate::t!("subtitle_synced_overflow", "delay" => feed.delay_secs));
+            } else if paused {
+                self.message(crate::t!("subtitle_synced_paused"));
+            } else if self.task.is_some() || !self.retiring.is_empty() {
+                if let Some(status) = self.synced_worker_status.clone() {
+                    self.message(status);
+                } else {
+                    self.status(StatusMessage::Loading);
+                }
+            }
+        }
+
+        if playback_confirmed {
+            self.release_pending_synced(playback_ms, playable_floor_ms);
+            self.snapshot.seek(playback_ms, &mut self.intervals);
+        }
+    }
+
     pub fn update(
         &mut self,
         config: &Config,
@@ -387,6 +689,7 @@ impl Controller {
         stop: &Arc<AtomicBool>,
     ) {
         self.poll_retiring();
+        self.synced_key = None;
         if playing {
             self.snapshot.timeline(key.0, key.1);
         }
@@ -489,6 +792,7 @@ impl Controller {
             && self.due.is_none_or(|d| Instant::now() >= d)
         {
             self.due = None;
+            self.synced_worker_status = None;
             self.epoch = self.epoch.wrapping_add(1);
             self.status(StatusMessage::Loading);
             let (sender, events) = mpsc::sync_channel(64);
@@ -522,7 +826,7 @@ impl Controller {
 struct OwnedChildren {
     worker: Child,
     ffmpeg: Option<Child>,
-    _lock: models::ResourceLock,
+    _lock: Option<models::ResourceLock>,
     _inference: Option<models::InferenceLock>,
 }
 impl Drop for OwnedChildren {
@@ -608,6 +912,271 @@ pub(super) fn prepare_runtime(
 
 fn send(sender: &SyncSender<Notice>, notice: Notice) {
     let _ = sender.try_send(notice);
+}
+
+fn run_synced(
+    config: &Config,
+    feed: &crate::engine::timeshift::SyncedAudioFeed,
+    epoch: u64,
+    cancel: &Arc<AtomicBool>,
+    sender: SyncSender<Notice>,
+    verification: &Mutex<models::VerificationCache>,
+) -> Result<bool> {
+    let inference = models::acquire_inference(config)?;
+    let lock = prepare_runtime(config, cancel, Some(verification))?;
+    let command = worker_command_synced(config, epoch, feed.delay_secs);
+    run_synced_with_worker(
+        feed,
+        epoch,
+        cancel,
+        sender,
+        command,
+        Some(lock),
+        Some(inference),
+    )
+}
+
+fn worker_command_synced(config: &Config, epoch: u64, active_delay_secs: u8) -> Command {
+    let settings = &config.settings.subtitles;
+    let max_lag_ms = (u64::from(active_delay_secs) + 15).max(30) * 1000;
+    let args = serde_json::json!({
+        "epoch": epoch,
+        "offline": false,
+        "chunks": false,
+        "framed": true,
+        "max_lag_ms": max_lag_ms,
+        "model": settings.model,
+        "model_dir": models::model_dir(config, &settings.model),
+        "vad": models::model_dir(config, "silero-vad").join("silero_vad.onnx"),
+        "language": settings.language,
+        "threads": settings.effective_threads(),
+        "max_segment_secs": settings.effective_sync_max_segment_secs_for(active_delay_secs),
+    });
+    let mut command = Command::new(models::python(config));
+    command
+        .args([
+            "-I",
+            "-u",
+            "-c",
+            include_str!("worker.py"),
+            &args.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_synced_with_worker(
+    feed: &crate::engine::timeshift::SyncedAudioFeed,
+    epoch: u64,
+    cancel: &Arc<AtomicBool>,
+    sender: SyncSender<Notice>,
+    command: Command,
+    lock: Option<models::ResourceLock>,
+    inference: Option<models::InferenceLock>,
+) -> Result<bool> {
+    use crate::engine::timeshift::{
+        BYTES_PER_FRAME, DECIMATION, Downsampler, ReadResult, align_down_decimation,
+        align_up_decimation, encode_framed_chunk,
+    };
+
+    let delay_secs = feed.delay_secs;
+    let max_lag_ms = (u64::from(delay_secs) + 15).max(30) * 1000;
+    let worker = crate::process::spawn_owned(command)?;
+    let mut children = OwnedChildren {
+        worker,
+        ffmpeg: None,
+        _lock: lock,
+        _inference: inference,
+    };
+    let stderr = crate::process::drain(children.worker.stderr.take().unwrap(), 16384);
+    let (receiver, reader) = spawn_event_reader(children.worker.stdout.take().unwrap());
+    let started = Instant::now();
+    let mut ready = false;
+    let mut decoding = None::<Instant>;
+    let mut pump = None;
+    let pump_stop = Arc::new(AtomicBool::new(false));
+    let ring_eof = Arc::new(AtomicBool::new(false));
+    let result = (|| -> Result<bool> {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            ensure!(
+                ready || started.elapsed() < Duration::from_secs(90),
+                "speech model loading timed out"
+            );
+            ensure!(
+                decoding.is_none_or(|t| t.elapsed() < Duration::from_secs(60)),
+                "speech inference timed out"
+            );
+            let incoming = match receiver.recv_timeout(Duration::from_millis(25)) {
+                Ok(event) => Some(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("speech worker closed its output; run radio subtitles doctor")
+                }
+            };
+            if let Some(event) = incoming {
+                let event = event.map_err(anyhow::Error::msg)?;
+                ensure!(
+                    event.v == 1 && event.epoch == epoch,
+                    "speech protocol version or epoch mismatch"
+                );
+                match event.kind.as_str() {
+                    "ready" if !ready => {
+                        ready = true;
+                        send(
+                            &sender,
+                            Notice::Message(
+                                crate::t!("subtitle_synced_listening", "delay" => delay_secs),
+                            ),
+                        );
+                        let mut output = children.worker.stdin.take().unwrap();
+                        let ring = feed.ring.clone();
+                        let playback_frame = feed.playback_frame.clone();
+                        let stop = pump_stop.clone();
+                        let cancel_p = cancel.clone();
+                        let ring_eof_p = ring_eof.clone();
+                        pump = Some(thread::spawn(move || {
+                            use std::io::Write;
+                            let mut cursor = align_down_decimation(
+                                playback_frame
+                                    .load(Ordering::Acquire)
+                                    .max(ring.oldest_frame()),
+                            );
+                            let mut raw = vec![0u8; SYNC_ASR_CHUNK_FRAMES * BYTES_PER_FRAME];
+                            let mut downsampler = Downsampler::new();
+                            let mut mono = Vec::with_capacity(SYNC_ASR_CHUNK_FRAMES / 3);
+                            let mut wire = Vec::with_capacity(12 + (SYNC_ASR_CHUNK_FRAMES / 3) * 4);
+                            while !stop.load(Ordering::Relaxed) && !cancel_p.load(Ordering::Relaxed)
+                            {
+                                match ring.read_frames(
+                                    cursor,
+                                    &mut raw,
+                                    SYNC_ASR_CHUNK_FRAMES,
+                                    Duration::from_millis(40),
+                                    &stop,
+                                ) {
+                                    ReadResult::Data(frames) => {
+                                        let aligned = align_down_decimation(frames as u64) as usize;
+                                        if aligned == 0 {
+                                            // If the ring has reached EOF with only 1-2 trailing
+                                            // 48kHz frames remaining (< 1 16kHz sample), finish
+                                            // cleanly instead of spinning forever.
+                                            let snap = ring.snapshot();
+                                            if snap.eof
+                                                && cursor.saturating_add(frames as u64)
+                                                    >= snap.written_frames
+                                            {
+                                                ring_eof_p.store(true, Ordering::Release);
+                                                let _ = output.write_all(&[0u8; 12]);
+                                                break;
+                                            }
+                                            thread::sleep(Duration::from_millis(5));
+                                            continue;
+                                        }
+                                        let start_sample = cursor / DECIMATION;
+                                        downsampler.process_stereo_s16le(
+                                            &raw[..aligned * BYTES_PER_FRAME],
+                                            &mut mono,
+                                        );
+                                        if !mono.is_empty() {
+                                            encode_framed_chunk(start_sample, &mono, &mut wire);
+                                            if output.write_all(&wire).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        cursor = cursor.saturating_add(aligned as u64);
+                                    }
+                                    ReadResult::Overflow { oldest_frame, .. } => {
+                                        let target = oldest_frame
+                                            .max(playback_frame.load(Ordering::Acquire));
+                                        cursor = align_up_decimation(target);
+                                        downsampler.reset();
+                                    }
+                                    ReadResult::Timeout => {}
+                                    ReadResult::Eof => {
+                                        ring_eof_p.store(true, Ordering::Release);
+                                        let _ = output.write_all(&[0u8; 12]);
+                                        break;
+                                    }
+                                    ReadResult::Cancelled => {
+                                        let _ = output.write_all(&[0u8; 12]);
+                                        break;
+                                    }
+                                }
+                            }
+                        }));
+                    }
+                    "decoding" => {
+                        decoding = Some(Instant::now());
+                        send(
+                            &sender,
+                            Notice::Message(
+                                crate::t!("subtitle_synced_decoding", "delay" => delay_secs),
+                            ),
+                        );
+                    }
+                    "listening" => {
+                        decoding = None;
+                        send(
+                            &sender,
+                            Notice::Message(
+                                crate::t!("subtitle_synced_listening", "delay" => delay_secs),
+                            ),
+                        );
+                    }
+                    "segment" => {
+                        ensure!(
+                            event.end_ms >= event.start_ms
+                                && event.end_ms - event.start_ms <= 20000,
+                            "invalid speech segment time range"
+                        );
+                        if event.lag_ms <= max_lag_ms {
+                            let text = crate::clean_text(&event.text);
+                            if !text.trim().is_empty() {
+                                send(
+                                    &sender,
+                                    Notice::Segment(Segment {
+                                        epoch,
+                                        start_ms: event.start_ms,
+                                        end_ms: event.end_ms.max(event.start_ms.saturating_add(1)),
+                                        text,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    "gap" => send(&sender, Notice::Message(crate::t!("subtitle_gap").into())),
+                    "done" => {
+                        ensure!(ready, "speech worker finished before ready");
+                        return Ok(!ring_eof.load(Ordering::Acquire));
+                    }
+                    _ => bail!("unexpected speech protocol event"),
+                }
+            }
+        }
+    })();
+    pump_stop.store(true, Ordering::Relaxed);
+    feed.ring.notify();
+    drop(children);
+    drop(receiver);
+    let _ = reader.join();
+    if let Some(pump) = pump {
+        let _ = pump.join();
+    }
+    let diagnostics = stderr.join().unwrap_or_default();
+    if !diagnostics.is_empty() {
+        return result.map_err(|e| {
+            e.context(crate::clean_text(&crate::redact::urls(
+                &String::from_utf8_lossy(&diagnostics),
+            )))
+        });
+    }
+    result
 }
 
 fn run(
@@ -723,7 +1292,7 @@ fn run_processes_with_inference(
     let mut children = OwnedChildren {
         worker,
         ffmpeg: None,
-        _lock: lock,
+        _lock: Some(lock),
         _inference: inference,
     };
     let stderr = crate::process::drain(children.worker.stderr.take().unwrap(), 16384);
@@ -1738,5 +2307,284 @@ mod tests {
         let revision = controller.snapshot.revision;
         controller.clear();
         assert_eq!(controller.snapshot.revision, revision);
+    }
+
+    #[test]
+    fn synced_ring_eof_with_unaligned_tail_frames_finishes_once_without_restart() {
+        use crate::engine::timeshift::{BYTES_PER_FRAME, SharedRing, SyncedAudioFeed};
+        use std::sync::atomic::AtomicUsize;
+
+        for tail_frames in [1usize, 2usize] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = crate::test_support::config(dir.path());
+            let stop = Arc::new(AtomicBool::new(false));
+            // 96 frames (32 samples at 16kHz) + 1 or 2 unaligned trailing 48kHz frames.
+            let ring = SharedRing::new(256);
+            ring.push_pcm(&vec![0u8; (96 + tail_frames) * BYTES_PER_FRAME]);
+            ring.finish(None);
+            let feed = SyncedAudioFeed {
+                generation: 1,
+                ingest_id: 1,
+                timeline_epoch: 1,
+                ring,
+                playback_frame: Arc::new(AtomicU64::new(0)),
+                origin_frame: 0,
+                delay_secs: 8,
+            };
+
+            let spawns = Arc::new(AtomicUsize::new(0));
+            let spawns_f = spawns.clone();
+            let mut controller = Controller::default();
+            controller.enabled(true);
+            controller.set_synced_worker_factory_for_test(move |epoch| {
+                spawns_f.fetch_add(1, Ordering::Relaxed);
+                let mut cmd = Command::new("sh");
+                cmd.args([
+                    "-c",
+                    &format!(
+                        "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; \
+                         cat >/dev/null; \
+                         printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"done\"}}\\n'"
+                    ),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+                cmd
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                controller.update_synced(&config, &feed, None, true, false, false, &stop);
+                if controller.synced_exhausted {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(
+                controller.synced_exhausted,
+                "tail_frames={tail_frames} must finish cleanly without spinning"
+            );
+            assert!(!controller.snapshot.failed);
+            // Further ticks on the same exhausted ring must NOT spawn another worker.
+            for _ in 0..10 {
+                controller.update_synced(&config, &feed, None, true, false, false, &stop);
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                spawns.load(Ordering::Relaxed),
+                1,
+                "exhausted ring must not restart speech worker"
+            );
+        }
+    }
+
+    #[test]
+    fn synced_pending_queue_prunes_by_playable_floor_and_cap_and_keeps_fresh_cues() {
+        use crate::engine::timeshift::{
+            BYTES_PER_FRAME, SharedRing, SyncedAudioFeed, secs_to_frames,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let ring = SharedRing::new(secs_to_frames(2));
+        // Advance ring so oldest_frame is 8s (written = 10s, capacity = 2s).
+        for _ in 0..10 {
+            ring.push_pcm(&vec![0u8; secs_to_frames(1) as usize * BYTES_PER_FRAME]);
+        }
+        let feed = SyncedAudioFeed {
+            generation: 1,
+            ingest_id: 1,
+            timeline_epoch: 1,
+            ring,
+            playback_frame: Arc::new(AtomicU64::new(secs_to_frames(8))),
+            origin_frame: secs_to_frames(8),
+            delay_secs: 4,
+        };
+
+        let mut controller = Controller::default();
+        controller.enabled(true);
+        // Push more than MAX_PENDING_SYNCED segments spanning expired (< 8s) and fresh (>= 8s).
+        for i in 0..(MAX_PENDING_SYNCED + 100) as u64 {
+            controller.push_pending_synced(
+                Segment {
+                    epoch: 1,
+                    start_ms: 8_500 + i * 10,
+                    end_ms: 8_505 + i * 10,
+                    text: format!("cue {i}"),
+                },
+                feed.oldest_ms(),
+            );
+        }
+        assert_eq!(controller.pending_synced.len(), MAX_PENDING_SYNCED);
+        // Expired segments <= oldest_ms are rejected immediately.
+        controller.push_pending_synced(
+            Segment {
+                epoch: 1,
+                start_ms: 1_000,
+                end_ms: 7_500,
+                text: "expired".into(),
+            },
+            feed.oldest_ms(),
+        );
+        assert!(
+            !controller
+                .pending_synced
+                .iter()
+                .any(|s| s.text == "expired")
+        );
+
+        // Fresh cue at playback position releases cleanly when update_synced runs.
+        controller.set_synced_worker_factory_for_test(|epoch| {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                &format!(
+                    "printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; exec sleep 30"
+                ),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            cmd
+        });
+        // Jump playback to cover the newest retained cue and confirm release works.
+        let latest_start = controller.pending_synced.back().unwrap().start_ms;
+        feed.playback_frame
+            .store(latest_start * 48, Ordering::Release);
+        controller.synced_key = Some((1, 1, 1));
+        controller.snapshot.timed = true;
+        controller.update_synced(&config, &feed, None, true, false, false, &stop);
+        assert!(controller.pending_synced.is_empty());
+        assert!(!controller.snapshot.history.is_empty());
+        controller.cancel();
+    }
+
+    #[test]
+    fn synced_worker_failure_during_prebuffer_is_not_overwritten_by_buffering_or_pause() {
+        use crate::engine::timeshift::{SharedRing, SyncedAudioFeed};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let feed = SyncedAudioFeed {
+            generation: 1,
+            ingest_id: 1,
+            timeline_epoch: 1,
+            ring: SharedRing::new(48_000 * 4),
+            playback_frame: Arc::new(AtomicU64::new(0)),
+            origin_frame: 0,
+            delay_secs: 4,
+        };
+
+        let mut controller = Controller::default();
+        controller.enabled(true);
+        // No factory injected -> real `run_synced` runs against empty tempdir without
+        // installed Python speech runtime, failing immediately with `subtitle_runtime`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            controller.update_synced(&config, &feed, Some((0, 4)), false, false, false, &stop);
+            if controller.snapshot.failed {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(controller.snapshot.failed);
+        let expected_err = crate::t!("subtitle_runtime");
+        assert!(
+            controller.snapshot.message.contains(expected_err),
+            "expected runtime error preserved during prebuffer, got {:?}",
+            controller.snapshot.message
+        );
+        // Subsequent ticks while buffering, paused, or overflowed must NOT clobber the error.
+        controller.update_synced(&config, &feed, Some((2, 4)), false, false, false, &stop);
+        assert!(controller.snapshot.message.contains(expected_err));
+        controller.update_synced(&config, &feed, None, true, true, false, &stop);
+        assert!(controller.snapshot.message.contains(expected_err));
+        controller.update_synced(&config, &feed, None, true, false, true, &stop);
+        assert!(controller.snapshot.message.contains(expected_err));
+    }
+
+    #[test]
+    fn worker_command_synced_uses_active_delay_not_pending_config_delay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.sync_delay_secs = 20;
+        config.settings.subtitles.max_segment_secs = 8;
+
+        let command = worker_command_synced(&config, 7, 4);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let payload: serde_json::Value = serde_json::from_str(args.last().unwrap()).unwrap();
+        assert_eq!(payload["framed"], true);
+        assert_eq!(payload["max_segment_secs"], 2);
+        assert_eq!(payload["max_lag_ms"], 30_000);
+    }
+
+    #[test]
+    fn synced_cold_model_start_shows_loading_after_prebuffer_completes() {
+        use crate::engine::timeshift::{SharedRing, SyncedAudioFeed};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let release_ready = dir.path().join("release-ready");
+        let release_ready_s = release_ready.to_string_lossy().into_owned();
+        let feed = SyncedAudioFeed {
+            generation: 1,
+            ingest_id: 1,
+            timeline_epoch: 1,
+            ring: SharedRing::new(48_000 * 4),
+            playback_frame: Arc::new(AtomicU64::new(0)),
+            origin_frame: 0,
+            delay_secs: 4,
+        };
+
+        let mut controller = Controller::default();
+        controller.enabled(true);
+        controller.set_synced_worker_factory_for_test(move |epoch| {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                &format!(
+                    "while [ ! -f '{release_ready_s}' ]; do sleep 0.02; done; \
+                     printf '{{\"v\":1,\"epoch\":{epoch},\"type\":\"ready\"}}\\n'; \
+                     exec sleep 30"
+                ),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            cmd
+        });
+
+        // While pre-buffering, progress message takes precedence over model loading.
+        controller.update_synced(&config, &feed, Some((4, 4)), false, false, false, &stop);
+        assert_eq!(
+            controller.snapshot.message,
+            crate::t!("subtitle_synced_buffering", "done" => 4, "total" => 4)
+        );
+
+        // Once playback begins before the model has signaled ready, show loading
+        // rather than leaving the full buffering counter on screen.
+        controller.update_synced(&config, &feed, None, true, false, false, &stop);
+        assert_eq!(controller.snapshot.message, crate::t!("subtitle_loading"));
+
+        // Once the model signals ready, switch to the listening status.
+        std::fs::write(&release_ready, b"go").unwrap();
+        let expected_listening = crate::t!("subtitle_synced_listening", "delay" => 4);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            controller.update_synced(&config, &feed, None, true, false, false, &stop);
+            if controller.snapshot.message == expected_listening {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(controller.snapshot.message, expected_listening);
+        controller.cancel();
     }
 }

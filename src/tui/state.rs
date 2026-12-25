@@ -2347,6 +2347,13 @@ impl App {
                     }
                     Parsed::Worker(mut command) => {
                         if matches!(&command, Command::Subtitles(action) if action == "on" || action == "toggle" && !view.subtitles.enabled)
+                            || matches!(
+                                &command,
+                                Command::SubtitleSync {
+                                    mode: Some(crate::config::SubtitleSyncMode::Delayed) | None,
+                                    enable_subtitles: true,
+                                }
+                            )
                         {
                             self.show_subtitle_panel();
                         }

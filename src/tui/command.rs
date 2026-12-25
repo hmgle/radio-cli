@@ -298,6 +298,11 @@ pub(super) enum Command {
     },
     Subtitles(String),
     SubtitleModel(String),
+    SubtitleSync {
+        mode: Option<crate::config::SubtitleSyncMode>,
+        enable_subtitles: bool,
+    },
+    SubtitleSyncDelay(u8),
     LocateEpisode {
         id: String,
         request: u64,
@@ -371,6 +376,10 @@ pub(super) const COMPLETIONS: &[&str] = &[
     "subtitles on",
     "subtitles off",
     "subtitles toggle",
+    "subtitles sync",
+    "subtitles sync delayed",
+    "subtitles sync off",
+    "subtitles sync toggle",
     "subtitles history",
     "subtitles panel",
     "subtitles follow",
@@ -379,6 +388,9 @@ pub(super) const COMPLETIONS: &[&str] = &[
     "set subtitles.model sensevoice-small-int8",
     "set subtitles.model sensevoice-small-yue-int8",
     "set subtitles.model qwen3-asr-0.6b-int8",
+    "set subtitles.sync off",
+    "set subtitles.sync delayed",
+    "set subtitles.sync_delay_secs 8",
     "sync",
     "refresh",
     "sync-cancel",
@@ -515,6 +527,25 @@ pub(super) fn parse(
                 {
                     Ok(Parsed::Worker(Command::Subtitles(words[1].clone())))
                 }
+                Some("sync") if words.len() == 2 => Ok(Parsed::Worker(Command::SubtitleSync {
+                    mode: None,
+                    enable_subtitles: true,
+                })),
+                Some("sync") if words.len() == 3 => match words[2].as_str() {
+                    "delayed" | "on" => Ok(Parsed::Worker(Command::SubtitleSync {
+                        mode: Some(crate::config::SubtitleSyncMode::Delayed),
+                        enable_subtitles: true,
+                    })),
+                    "off" => Ok(Parsed::Worker(Command::SubtitleSync {
+                        mode: Some(crate::config::SubtitleSyncMode::Off),
+                        enable_subtitles: false,
+                    })),
+                    "toggle" => Ok(Parsed::Worker(Command::SubtitleSync {
+                        mode: None,
+                        enable_subtitles: true,
+                    })),
+                    _ => bail!(crate::t!("subtitle_usage")),
+                },
                 _ => bail!(crate::t!("subtitle_usage")),
             };
         }
@@ -546,6 +577,25 @@ pub(super) fn parse(
         "set" if words.len() == 3 => match words[1].as_str() {
             "subtitles.model" => {
                 return Ok(Parsed::Worker(Command::SubtitleModel(words[2].clone())));
+            }
+            "subtitles.sync" => {
+                let mode = match words[2].as_str() {
+                    "off" => crate::config::SubtitleSyncMode::Off,
+                    "delayed" => crate::config::SubtitleSyncMode::Delayed,
+                    _ => bail!(crate::t!("command_usage_set")),
+                };
+                return Ok(Parsed::Worker(Command::SubtitleSync {
+                    mode: Some(mode),
+                    enable_subtitles: false,
+                }));
+            }
+            "subtitles.sync_delay_secs" => {
+                let delay = words[2]
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| (4..=20).contains(n))
+                    .ok_or_else(|| anyhow::anyhow!(crate::t!("command_usage_set")))?;
+                return Ok(Parsed::Worker(Command::SubtitleSyncDelay(delay)));
             }
             "language" if matches!(words[2].as_str(), "en" | "zh-CN") => {
                 return Ok(Parsed::Worker(Command::SetLanguage(words[2].clone())));

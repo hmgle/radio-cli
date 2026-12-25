@@ -396,6 +396,58 @@ fn playback_command(config: &Config, socket: &Path) -> Command {
     command
 }
 
+fn rawaudio_command(
+    config: &Config,
+    socket: &Path,
+    rate: u32,
+    channels: &str,
+    format: &str,
+    muted: bool,
+    paused: bool,
+) -> Command {
+    let mut command = Command::new(&config.settings.mpv);
+    command
+        .args([
+            "--no-config",
+            "--load-scripts=no",
+            "--no-video",
+            "--no-audio-display",
+            "--terminal=no",
+            "--input-default-bindings=no",
+            "--idle=yes",
+            "--keep-open=no",
+            "--cache=no",
+            "--audio-buffer=0.2",
+            "--demuxer=rawaudio",
+        ])
+        .arg(format!("--demuxer-rawaudio-rate={rate}"))
+        .arg(format!("--demuxer-rawaudio-channels={channels}"))
+        .arg(format!("--demuxer-rawaudio-format={format}"))
+        .arg(format!("--volume={}", config.settings.volume))
+        .arg(format!("--input-ipc-server={}", socket.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if muted {
+        command.arg("--mute=yes");
+    }
+    if paused {
+        command.arg("--pause=yes");
+    }
+    if config.settings.normalize_loudness {
+        command.arg("--af=dynaudnorm=f=150:g=5");
+    }
+    if let Some(device) = config
+        .settings
+        .audio_device
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        command.arg(format!("--audio-device={device}"));
+    }
+    command
+}
+
 impl Player {
     pub fn start(config: &Config, url: &str, stop: &Arc<AtomicBool>) -> Result<Self> {
         Self::start_station(config, url, "", stop)
@@ -407,13 +459,25 @@ impl Player {
         stationuuid: &str,
         stop: &Arc<AtomicBool>,
     ) -> Result<Self> {
+        Self::start_station_with_state(config, url, stationuuid, stop, false, false)
+    }
+
+    pub(crate) fn start_station_with_state(
+        config: &Config,
+        url: &str,
+        stationuuid: &str,
+        stop: &Arc<AtomicBool>,
+        muted: bool,
+        paused: bool,
+    ) -> Result<Self> {
         validate_url(url)?;
-        Self::start_input(
+        Self::start_input_with_state(
             config,
             url,
             stop,
             asiafm::enabled(&config.settings, stationuuid, url),
-            false,
+            paused,
+            muted,
         )
     }
 
@@ -440,12 +504,80 @@ impl Player {
         Self::start_input(config, &input, stop, false, true)
     }
 
+    pub(crate) fn start_rawaudio(
+        config: &Config,
+        stop: &Arc<AtomicBool>,
+        rate: u32,
+        channels: &str,
+        format: &str,
+        muted: bool,
+        paused: bool,
+    ) -> Result<(Self, std::process::ChildStdin)> {
+        let socket = ipc_socket_path(&config.runtime_dir);
+        if socket.as_os_str().len() > SOCKET_PATH_LIMIT {
+            bail!(DomainError::new(ErrorCode::RuntimePathTooLong).with("path", socket.display()));
+        }
+        if config.settings.normalize_loudness && !supports_normalization(config, stop)? {
+            bail!(DomainError::new(ErrorCode::NormalizationUnavailable));
+        }
+        let command = rawaudio_command(config, &socket, rate, channels, format, muted, paused);
+        let mut child = crate::process::spawn_owned(command)
+            .context(DomainError::new(ErrorCode::MissingDependency).with("program", "mpv"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .context(DomainError::new(ErrorCode::PlayerStartup))?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stream = loop {
+            if let Ok(stream) = UnixStream::connect(&socket) {
+                break stream;
+            }
+            if child.try_wait()?.is_some()
+                || Instant::now() >= deadline
+                || stop.load(Ordering::Relaxed)
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&socket);
+                bail!(DomainError::new(ErrorCode::PlayerStartup));
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        stream.set_read_timeout(Some(Duration::from_millis(1)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+        let mut player = Self {
+            child,
+            stream,
+            socket,
+            buffer: vec![],
+            request: 0,
+            audio_device: config.settings.audio_device.clone(),
+            asiafm_metadata_patch: false,
+        };
+        for (id, property) in [(2, "pause"), (3, "volume"), (4, "mute"), (5, "time-pos")] {
+            player.command(json!(["observe_property", id, property]))?;
+        }
+        player.command(json!(["loadfile", "-", "replace"]))?;
+        Ok((player, stdin))
+    }
+
     fn start_input(
         config: &Config,
         url: &str,
         stop: &Arc<AtomicBool>,
         asiafm_metadata_patch: bool,
         paused: bool,
+    ) -> Result<Self> {
+        Self::start_input_with_state(config, url, stop, asiafm_metadata_patch, paused, false)
+    }
+
+    fn start_input_with_state(
+        config: &Config,
+        url: &str,
+        stop: &Arc<AtomicBool>,
+        asiafm_metadata_patch: bool,
+        paused: bool,
+        muted: bool,
     ) -> Result<Self> {
         let socket = ipc_socket_path(&config.runtime_dir);
         if socket.as_os_str().len() > SOCKET_PATH_LIMIT {
@@ -457,6 +589,9 @@ impl Player {
             bail!(DomainError::new(ErrorCode::NormalizationUnavailable));
         }
         let mut command = playback_command(config, &socket);
+        if muted {
+            command.arg("--mute=yes");
+        }
         if paused {
             command.arg("--pause=yes");
         }
@@ -523,6 +658,9 @@ impl Player {
     }
     pub fn toggle_mute(&mut self) -> Result<()> {
         self.command(json!(["cycle", "mute"]))
+    }
+    pub fn set_mute(&mut self, muted: bool) -> Result<u64> {
+        self.request(json!(["set_property", "mute", muted]))
     }
     pub fn volume(&mut self, delta: i32) -> Result<()> {
         self.command(json!(["add", "volume", delta]))
@@ -690,6 +828,7 @@ mod socket_path_tests {
 mod tests {
     use super::{
         icy_title_bytes, metadata_title, parse_audio_devices, parse_ipc_message, playback_command,
+        rawaudio_command,
     };
     use serde_json::json;
 
@@ -798,6 +937,37 @@ mod tests {
             .collect();
         assert_eq!(&enabled[..original.len()], original);
         assert_eq!(&enabled[original.len()..], ["--af=dynaudnorm=f=150:g=5"]);
+    }
+
+    #[test]
+    fn rawaudio_command_sets_explicit_pcm_parameters() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::config(dir.path());
+        let command = rawaudio_command(
+            &config,
+            &dir.path().join("mpv.sock"),
+            48_000,
+            "stereo",
+            "s16le",
+            true,
+            true,
+        );
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        for required in [
+            "--cache=no",
+            "--audio-buffer=0.2",
+            "--demuxer=rawaudio",
+            "--demuxer-rawaudio-rate=48000",
+            "--demuxer-rawaudio-channels=stereo",
+            "--demuxer-rawaudio-format=s16le",
+            "--mute=yes",
+            "--pause=yes",
+        ] {
+            assert!(args.iter().any(|arg| arg == required), "missing {required}");
+        }
     }
 
     #[test]

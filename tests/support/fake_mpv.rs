@@ -26,6 +26,15 @@ fn main() {
         return;
     }
     let socket = args.iter().find_map(|s| s.strip_prefix("--input-ipc-server=")).unwrap();
+    if let Ok(gate_path) = fs::read_to_string(exe.with_extension("ipc-wait-file")) {
+        let gate_path = gate_path.trim().to_owned();
+        if !gate_path.is_empty() {
+            let _ = fs::write(exe.with_extension("ipc-started"), "1");
+            while !std::path::Path::new(&gate_path).exists() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
     let path = exe.with_extension("commands");
     let mut log = OpenOptions::new().create(true).append(true).open(path).unwrap();
     let listener = UnixListener::bind(socket).unwrap();
@@ -86,9 +95,20 @@ fn main() {
         None
     };
     let mut volume_cmds = 0usize;
-    let episode=args.iter().any(|s|s=="--pause=yes");
-    let mut episode_eof=false;
-    let mut paused = episode;
+    let rawaudio = args.iter().any(|s| s == "--demuxer=rawaudio");
+    let episode = !rawaudio && args.iter().any(|s| s == "--pause=yes");
+    let rawaudio_rate = args
+        .iter()
+        .find_map(|s| s.strip_prefix("--demuxer-rawaudio-rate="))
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(48_000);
+    let initial_paused = args.iter().any(|s| s == "--pause=yes");
+    let mut muted = args.iter().any(|s| s == "--mute=yes");
+    let shared_muted = Arc::new(AtomicBool::new(muted));
+    let rawaudio_paused = Arc::new(AtomicBool::new(initial_paused));
+    let mut rawaudio_reader: Option<thread::JoinHandle<()>> = None;
+    let mut episode_eof = false;
+    let mut paused = initial_paused;
     let send = |text: &str| -> std::io::Result<()> {
         let mut out = writer.lock().unwrap();
         writeln!(out, "{text}")?;
@@ -130,17 +150,181 @@ fn main() {
         }
         let event = if defer_events && line.contains("\"observe_property\",3,\"volume\"") {
             format!("{{\"event\":\"property-change\",\"name\":\"volume\",\"data\":{volume}}}")
+        } else if line.contains("\"observe_property\",4,\"mute\"") {
+            format!("{{\"event\":\"property-change\",\"name\":\"mute\",\"data\":{muted}}}")
+        } else if rawaudio && line.contains("\"observe_property\",2,\"pause\"") {
+            format!("{{\"event\":\"property-change\",\"name\":\"pause\",\"data\":{paused}}}")
         } else if line.contains("\"loadfile\"") {
             if args.iter().any(|s| s == "--audio-device=test/fail") {
                 let _ = send("{\"event\":\"end-file\",\"reason\":\"error\",\"file_error\":\"audio output initialization failed\"}");
                 break;
             }
+            else if rawaudio && line.contains("\"-\"") {
+                if rawaudio_reader.is_none() {
+                    let writer_r = writer.clone();
+                    let paused_r = rawaudio_paused.clone();
+                    let muted_r = shared_muted.clone();
+                    let done_r = done.clone();
+                    let exe_r = exe.clone();
+                    let bytes_per_sec = rawaudio_rate * 4;
+                    rawaudio_reader = Some(thread::spawn(move || {
+                        use std::io::Read;
+                        let delay_ms = fs::read_to_string(exe_r.with_extension("rawaudio-delay-ms"))
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .unwrap_or(0);
+                        let hold_stdin = exe_r.with_extension("rawaudio-hold-stdin").exists();
+                        if paused_r.load(Ordering::Acquire) {
+                            let mut out = writer_r.lock().unwrap();
+                            let _ = writeln!(out, "{{\"event\":\"file-loaded\"}}");
+                            let _ = writeln!(out, "{{\"event\":\"property-change\",\"name\":\"pause\",\"data\":true}}");
+                            let _ = out.flush();
+                        }
+                        if hold_stdin {
+                            let mut out = writer_r.lock().unwrap();
+                            let _ = writeln!(out, "{{\"event\":\"file-loaded\"}}");
+                            let _ = writeln!(out, "{{\"event\":\"playback-restart\"}}");
+                            let _ = out.flush();
+                            while !done_r.load(Ordering::Relaxed) {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            return;
+                        }
+                        let mut stdin = std::io::stdin();
+                        let mut buf = [0u8; 3840];
+                        let mut total: u64 = 0;
+                        let mut started = false;
+                        while !done_r.load(Ordering::Relaxed) {
+                            if paused_r.load(Ordering::Acquire) {
+                                thread::sleep(Duration::from_millis(10));
+                                continue;
+                            }
+                            match stdin.read(&mut buf) {
+                                Ok(0) => {
+                                    let mut out = writer_r.lock().unwrap();
+                                    let _ = writeln!(out, "{{\"event\":\"end-file\",\"reason\":\"eof\"}}");
+                                    let _ = out.flush();
+                                    break;
+                                }
+                                Ok(n) => {
+                                    if !started {
+                                        let _ = fs::write(
+                                            exe_r.with_extension("first-pcm-muted"),
+                                            if muted_r.load(Ordering::Acquire) { "true" } else { "false" },
+                                        );
+                                    }
+                                    total += n as u64;
+                                    let secs = total as f64 / bytes_per_sec as f64;
+                                    if !started {
+                                        if delay_ms > 0 {
+                                            thread::sleep(Duration::from_millis(delay_ms));
+                                            if done_r.load(Ordering::Relaxed) {
+                                                break;
+                                            }
+                                        }
+                                        started = true;
+                                        let mut out = writer_r.lock().unwrap();
+                                        let _ = writeln!(out, "{{\"event\":\"file-loaded\"}}");
+                                        let _ = writeln!(out, "{{\"event\":\"playback-restart\"}}");
+                                        let _ = writeln!(out, "{{\"event\":\"property-change\",\"name\":\"time-pos\",\"data\":{secs:.6}}}");
+                                        let _ = out.flush();
+                                    } else {
+                                        let mut out = writer_r.lock().unwrap();
+                                        let _ = writeln!(out, "{{\"event\":\"property-change\",\"name\":\"time-pos\",\"data\":{secs:.6}}}");
+                                        let _ = out.flush();
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }));
+                }
+                continue;
+            }
             else if line.contains("/fail") { "{\"event\":\"end-file\",\"reason\":\"error\"}".to_owned() }
             else if line.contains("/live-eof") { "{\"event\":\"playback-restart\"}\n{\"event\":\"end-file\",\"reason\":\"eof\"}".to_owned() }
             else { "{\"event\":\"playback-restart\"}".to_owned() }
+        } else if line.contains("\"cycle\",\"mute\"") {
+            muted = !muted;
+            shared_muted.store(muted, Ordering::Release);
+            format!("{{\"event\":\"property-change\",\"name\":\"mute\",\"data\":{muted}}}")
+        } else if line.contains("\"set_property\",\"mute\",true")
+            || line.contains("\"set_property\",\"mute\",false")
+        {
+            let target = line.contains("\"set_property\",\"mute\",true");
+            if let Ok(gate_path) = fs::read_to_string(exe.with_extension("mute-reply-gate")) {
+                let gate_path = gate_path.trim().to_owned();
+                if !gate_path.is_empty() {
+                    let _ = fs::write(exe.with_extension("mute-reply-waiting"), "1");
+                    let writer_m = writer.clone();
+                    let shared_m = shared_muted.clone();
+                    let exe_m = exe.clone();
+                    let done_m = done.clone();
+                    thread::spawn(move || {
+                        while !std::path::Path::new(&gate_path).exists()
+                            && !done_m.load(Ordering::Relaxed)
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        if done_m.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let fail = exe_m.with_extension("mute-reply-fail").exists();
+                        let mut out = writer_m.lock().unwrap();
+                        if fail {
+                            if let Some(id) = id {
+                                let _ = writeln!(
+                                    out,
+                                    "{{\"request_id\":{id},\"error\":\"property unavailable\"}}"
+                                );
+                            }
+                        } else {
+                            shared_m.store(target, Ordering::Release);
+                            if let Some(id) = id {
+                                let _ = writeln!(
+                                    out,
+                                    "{{\"request_id\":{id},\"error\":\"success\"}}"
+                                );
+                            }
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"property-change\",\"name\":\"mute\",\"data\":{target}}}"
+                            );
+                        }
+                        let _ = out.flush();
+                    });
+                    continue;
+                }
+            }
+            if exe.with_extension("mute-reply-fail").exists() {
+                if let Some(id) = id {
+                    format!("{{\"request_id\":{id},\"error\":\"property unavailable\"}}")
+                } else {
+                    continue;
+                }
+            } else {
+                muted = target;
+                shared_muted.store(target, Ordering::Release);
+                if let Some(id) = id {
+                    format!(
+                        "{{\"request_id\":{id},\"error\":\"success\"}}\n{{\"event\":\"property-change\",\"name\":\"mute\",\"data\":{target}}}"
+                    )
+                } else {
+                    format!("{{\"event\":\"property-change\",\"name\":\"mute\",\"data\":{target}}}")
+                }
+            }
         } else if line.contains("\"cycle\",\"pause\"") {
             paused = !paused;
+            rawaudio_paused.store(paused, Ordering::Release);
             format!("{{\"event\":\"property-change\",\"name\":\"pause\",\"data\":{paused}}}")
+        } else if line.contains("\"set_property\",\"pause\",true") {
+            paused = true;
+            rawaudio_paused.store(true, Ordering::Release);
+            "{\"event\":\"property-change\",\"name\":\"pause\",\"data\":true}".to_owned()
+        } else if line.contains("\"set_property\",\"pause\",false") {
+            paused = false;
+            rawaudio_paused.store(false, Ordering::Release);
+            "{\"event\":\"property-change\",\"name\":\"pause\",\"data\":false}".to_owned()
         } else if let Some(value) = line.split("\"set_property\",\"volume\",").nth(1) {
             volume = value.split(']').next().unwrap().parse::<i32>().unwrap();
             let _ = fs::write(exe.with_extension("volume"), volume.to_string());
