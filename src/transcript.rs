@@ -318,6 +318,15 @@ pub struct TranscriptQuery {
     /// Output format when --json/--json-v2 is not used.
     #[arg(long, value_enum, default_value_t = TranscriptFormat::Text)]
     pub format: TranscriptFormat,
+    /// Subtitle translation display mode (defaults to off unless --translate is set).
+    #[arg(long, value_enum)]
+    pub translation: Option<crate::config::SubtitleTranslationMode>,
+    /// Subtitle translation direction override (defaults to config subtitles.translation.direction).
+    #[arg(long = "translation-direction", value_enum)]
+    pub translation_direction: Option<crate::config::SubtitleTranslationDirection>,
+    /// Translate missing cues on the requested page offline using the installed translation model.
+    #[arg(long)]
+    pub translate: bool,
 }
 
 impl Default for TranscriptQuery {
@@ -328,6 +337,9 @@ impl Default for TranscriptQuery {
             offset: 0,
             limit: 100,
             format: TranscriptFormat::Text,
+            translation: None,
+            translation_direction: None,
+            translate: false,
         }
     }
 }
@@ -339,7 +351,37 @@ impl TranscriptQuery {
         {
             bail!(DomainError::new(ErrorCode::InvalidTimeRange));
         }
+        if self.translate && self.translation == Some(crate::config::SubtitleTranslationMode::Off) {
+            bail!(DomainError::new(ErrorCode::UsageError).with(
+                "detail",
+                "--translate cannot be combined with --translation off"
+            ));
+        }
         Ok(())
+    }
+
+    pub fn effective_translation_mode(
+        &self,
+        config: &Config,
+    ) -> Result<crate::config::SubtitleTranslationMode> {
+        self.validate()?;
+        use crate::config::SubtitleTranslationMode;
+        Ok(match self.translation {
+            Some(mode) => mode,
+            None if self.translate => match config.settings.subtitles.translation.mode {
+                SubtitleTranslationMode::Off => SubtitleTranslationMode::Bilingual,
+                configured => configured,
+            },
+            None => SubtitleTranslationMode::Off,
+        })
+    }
+
+    pub fn effective_translation_direction(
+        &self,
+        config: &Config,
+    ) -> crate::config::SubtitleTranslationDirection {
+        self.translation_direction
+            .unwrap_or(config.settings.subtitles.translation.direction)
     }
 }
 
@@ -348,6 +390,8 @@ pub struct TranscriptCue {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -366,6 +410,12 @@ pub struct TranscriptPage {
     pub offset: usize,
     pub limit: u16,
     pub has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation_pack: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation_status: Option<&'static str>,
 }
 
 #[derive(Debug)]
@@ -416,6 +466,9 @@ pub(crate) fn build_page_with_eof(
             offset: query.offset,
             limit: query.limit,
             has_more: false,
+            translation_mode: None,
+            translation_pack: None,
+            translation_status: None,
         });
     };
 
@@ -430,6 +483,7 @@ pub(crate) fn build_page_with_eof(
             start_ms: s.start_ms,
             end_ms: s.end_ms,
             text: crate::clean_text(&s.text),
+            translation: None,
         })
         .collect();
     let total = filtered.len();
@@ -475,7 +529,160 @@ pub(crate) fn build_page_with_eof(
         offset: query.offset,
         limit: query.limit,
         has_more,
+        translation_mode: None,
+        translation_pack: None,
+        translation_status: None,
     })
+}
+
+/// Applies optional translation lookup (and explicit `--translate` offline
+/// inference) strictly to `page.items` (the requested page), preserving exact
+/// pagination and falling back to original text whenever a cue is untranslated.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_page_translation(
+    config: &Config,
+    item_kind: &str,
+    item_id: &str,
+    media_fingerprint: &str,
+    source_version: &str,
+    all_sample_texts: &[&str],
+    page: &mut TranscriptPage,
+    query: &TranscriptQuery,
+    stop: &Arc<AtomicBool>,
+    verify_before_commit: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let mode = query.effective_translation_mode(config)?;
+    if mode == crate::config::SubtitleTranslationMode::Off {
+        return Ok(());
+    }
+    page.translation_mode = Some(mode.as_str());
+    if page.items.is_empty() {
+        return Ok(());
+    }
+    let direction = query.effective_translation_direction(config);
+    let result = crate::translate::controller::translate_page_cues(
+        config,
+        item_kind,
+        item_id,
+        media_fingerprint,
+        source_version,
+        page.language.as_deref(),
+        all_sample_texts,
+        &page.items,
+        direction,
+        query.translate,
+        stop,
+        verify_before_commit,
+    )?;
+    page.translation_pack = result.pack.map(|p| p.as_str());
+    page.translation_status = Some(result.status);
+    for cue in &mut page.items {
+        let key = crate::translate::cue_key(cue.start_ms, cue.end_ms, &cue.text);
+        if let Some(tr) = result.translations.get(&key) {
+            cue.translation = Some(tr.clone());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn query_recording_transcript(
+    config: &Config,
+    store: &crate::store::Store,
+    id: &str,
+    query: &TranscriptQuery,
+    transcribe: bool,
+    stop: &Arc<AtomicBool>,
+) -> Result<TranscriptPage> {
+    let mode = query.effective_translation_mode(config)?;
+    let (record, confirmed_past_eof) = if transcribe {
+        transcribe_recording_range(config, store, id, query.from, query.to, stop)?
+    } else {
+        (store.recording(id)?, false)
+    };
+    let loaded = load_recording_transcript(config, &record)?;
+    let sample_owned: Vec<String> = loaded
+        .as_ref()
+        .map(|l| l.segments.iter().take(80).map(|s| s.text.clone()).collect())
+        .unwrap_or_default();
+    let source_version = loaded.as_ref().map(|l| {
+        crate::translate::cache::source_version_tag(
+            l.source,
+            l.language.as_deref(),
+            l.segments.first().map_or("", |s| s.text.as_str()),
+        )
+    });
+    let mut page = build_page_with_eof(
+        record.id.clone(),
+        "recording",
+        loaded,
+        query,
+        confirmed_past_eof,
+    )?;
+    if mode != crate::config::SubtitleTranslationMode::Off {
+        let stamp = stat_audio_file(Path::new(&record.path))?;
+        let stamp_token = stamp.as_ref().map(audio_stamp_token);
+        let media_fp = crate::translate::cache::recording_media_fingerprint(
+            &record.path,
+            record.size_bytes,
+            stamp_token.as_deref(),
+        );
+        let sv = source_version.unwrap_or_else(|| "recording:-:-".into());
+        let sample_refs: Vec<&str> = sample_owned.iter().map(String::as_str).collect();
+        let _rec_lock = if query.translate && !page.items.is_empty() {
+            let lock = crate::recorder::RecordingLock::try_acquire_shared(
+                &config.runtime_dir,
+                &record.id,
+            )?
+            .ok_or_else(|| DomainError::new(ErrorCode::RecordingInUse))?;
+            let fresh = store.recording(&record.id)?;
+            if matches!(fresh.status.as_str(), "recording" | "finalizing") || fresh.recovery_pending
+            {
+                bail!(DomainError::new(ErrorCode::RecordingInUse));
+            }
+            Some(lock)
+        } else {
+            None
+        };
+        let audio_path = Path::new(&record.path);
+        apply_page_translation(
+            config,
+            "recording",
+            &record.id,
+            &media_fp,
+            &sv,
+            &sample_refs,
+            &mut page,
+            query,
+            stop,
+            || {
+                let fresh = store.recording(&record.id)?;
+                if matches!(fresh.status.as_str(), "recording" | "finalizing")
+                    || fresh.recovery_pending
+                {
+                    bail!(DomainError::new(ErrorCode::RecordingInUse));
+                }
+                if let Some(expected) = &stamp {
+                    ensure_audio_unchanged(audio_path, expected)?;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(page)
+}
+
+fn audio_stamp_token(stamp: &AudioFileStamp) -> String {
+    #[cfg(unix)]
+    {
+        format!(
+            "{}:{}:{}:{}",
+            stamp.size_bytes, stamp.mtime_ns, stamp.dev, stamp.ino
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{}:{}", stamp.size_bytes, stamp.mtime_ns)
+    }
 }
 
 fn window_is_covered(
@@ -502,17 +709,37 @@ fn window_is_covered(
         .any(|[start, end]| *start <= req_from && *end >= effective_to)
 }
 
+fn cue_display_lines(cue: &TranscriptCue, mode: Option<&str>) -> Vec<String> {
+    let orig = crate::clean_text(&cue.text);
+    let tr = cue
+        .translation
+        .as_deref()
+        .map(crate::clean_text)
+        .filter(|s| !s.trim().is_empty());
+    match mode {
+        Some("translated") => vec![tr.unwrap_or(orig)],
+        Some("bilingual") => match tr {
+            Some(t) if t.trim() != orig.trim() => vec![orig, t],
+            _ => vec![orig],
+        },
+        _ => vec![orig],
+    }
+}
+
 pub fn format_page(page: &TranscriptPage, format: TranscriptFormat) -> String {
+    let mode = page.translation_mode;
     match format {
         TranscriptFormat::Text => page
             .items
             .iter()
             .map(|cue| {
-                format!(
-                    "[{}] {}",
-                    format_clock(cue.start_ms),
-                    crate::clean_text(&cue.text)
-                )
+                let lines = cue_display_lines(cue, mode);
+                let clock = format_clock(cue.start_ms);
+                if lines.len() == 2 {
+                    format!("[{clock}] {}\n           {}", lines[0], lines[1])
+                } else {
+                    format!("[{clock}] {}", lines[0])
+                }
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -521,12 +748,13 @@ pub fn format_page(page: &TranscriptPage, format: TranscriptFormat) -> String {
             .iter()
             .enumerate()
             .map(|(idx, cue)| {
+                let body = cue_display_lines(cue, mode).join("\n");
                 format!(
                     "{}\n{} --> {}\n{}",
                     idx + 1,
                     format_timestamp(cue.start_ms, ','),
                     format_timestamp(cue.end_ms, ','),
-                    crate::clean_text(&cue.text)
+                    body
                 )
             })
             .collect::<Vec<_>>()
@@ -539,11 +767,12 @@ pub fn format_page(page: &TranscriptPage, format: TranscriptFormat) -> String {
                     .items
                     .iter()
                     .map(|cue| {
+                        let body = cue_display_lines(cue, mode).join("\n");
                         format!(
                             "{} --> {}\n{}",
                             format_timestamp(cue.start_ms, '.'),
                             format_timestamp(cue.end_ms, '.'),
-                            crate::clean_text(&cue.text)
+                            body
                         )
                     })
                     .collect::<Vec<_>>()
@@ -1421,6 +1650,7 @@ mod tests {
                 offset: 0,
                 limit: 1,
                 format: TranscriptFormat::Text,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3311,5 +3541,118 @@ for line in sys.stdin:
         // Qwen3 retains `:v2` and ignores high-recall VAD profile.
         config.settings.subtitles.model = "qwen3-asr-0.6b-int8".into();
         assert_eq!(asr_source_key(&config), "qwen3-asr-0.6b-int8:auto:8:v2");
+    }
+
+    #[test]
+    fn effective_translation_mode_handles_defaults_bare_translate_and_conflicts() {
+        use crate::config::SubtitleTranslationMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::config(dir.path());
+        config.settings.subtitles.translation.mode = SubtitleTranslationMode::Translated;
+
+        // Omitting both --translation and --translate stays Off even if config is non-off.
+        let default_q = TranscriptQuery::default();
+        assert_eq!(
+            default_q.effective_translation_mode(&config).unwrap(),
+            SubtitleTranslationMode::Off
+        );
+
+        // Bare --translate uses configured non-off mode, or falls back to bilingual when config is off.
+        let bare_translate = TranscriptQuery {
+            translate: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            bare_translate.effective_translation_mode(&config).unwrap(),
+            SubtitleTranslationMode::Translated
+        );
+        config.settings.subtitles.translation.mode = SubtitleTranslationMode::Off;
+        assert_eq!(
+            bare_translate.effective_translation_mode(&config).unwrap(),
+            SubtitleTranslationMode::Bilingual
+        );
+
+        // Explicit --translation off --translate is a usage_error.
+        let conflict = TranscriptQuery {
+            translation: Some(SubtitleTranslationMode::Off),
+            translate: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            conflict
+                .effective_translation_mode(&config)
+                .unwrap_err()
+                .downcast_ref::<DomainError>()
+                .unwrap()
+                .code,
+            ErrorCode::UsageError
+        );
+    }
+
+    #[test]
+    fn format_page_supports_bilingual_and_translated_with_fallback_and_dedup() {
+        let base = TranscriptPage {
+            id: "ep-1".into(),
+            kind: "episode",
+            source: Some("import"),
+            language: Some("en".into()),
+            coverage: "complete",
+            status: "ok",
+            requested_from_ms: None,
+            requested_to_ms: None,
+            covered_ranges_ms: vec![[0, 6_000]],
+            items: vec![
+                TranscriptCue {
+                    start_ms: 1_000,
+                    end_ms: 2_500,
+                    text: "Hello world".into(),
+                    translation: Some("你好世界".into()),
+                },
+                TranscriptCue {
+                    start_ms: 3_000,
+                    end_ms: 4_000,
+                    text: "Same".into(),
+                    translation: Some("Same".into()),
+                },
+                TranscriptCue {
+                    start_ms: 4_500,
+                    end_ms: 5_500,
+                    text: "Untranslated line".into(),
+                    translation: None,
+                },
+            ],
+            total: 3,
+            offset: 0,
+            limit: 100,
+            has_more: false,
+            translation_mode: Some("bilingual"),
+            translation_pack: Some("en-zh"),
+            translation_status: Some("partial"),
+        };
+
+        assert_eq!(
+            format_page(&base, TranscriptFormat::Text),
+            "[00:00:01] Hello world\n           你好世界\n[00:00:03] Same\n[00:00:04] Untranslated line"
+        );
+        assert_eq!(
+            format_page(&base, TranscriptFormat::Srt),
+            "1\n00:00:01,000 --> 00:00:02,500\nHello world\n你好世界\n\n2\n00:00:03,000 --> 00:00:04,000\nSame\n\n3\n00:00:04,500 --> 00:00:05,500\nUntranslated line"
+        );
+        assert_eq!(
+            format_page(&base, TranscriptFormat::Vtt),
+            "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nHello world\n你好世界\n\n00:00:03.000 --> 00:00:04.000\nSame\n\n00:00:04.500 --> 00:00:05.500\nUntranslated line"
+        );
+
+        let mut translated = base.clone();
+        translated.translation_mode = Some("translated");
+        assert_eq!(
+            format_page(&translated, TranscriptFormat::Text),
+            "[00:00:01] 你好世界\n[00:00:03] Same\n[00:00:04] Untranslated line"
+        );
+        assert_eq!(
+            format_page(&translated, TranscriptFormat::Vtt),
+            "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\n你好世界\n\n00:00:03.000 --> 00:00:04.000\nSame\n\n00:00:04.500 --> 00:00:05.500\nUntranslated line"
+        );
     }
 }

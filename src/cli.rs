@@ -623,21 +623,8 @@ fn run_inner(mut cli: Cli) -> Result<()> {
                     transcribe,
                 },
         } => {
-            query.validate()?;
-            let (record, confirmed_past_eof) = if transcribe {
-                crate::transcript::transcribe_recording_range(
-                    &config, &store, &id, query.from, query.to, &stop,
-                )?
-            } else {
-                (store.recording(&id)?, false)
-            };
-            let loaded = crate::transcript::load_recording_transcript(&config, &record)?;
-            let page = crate::transcript::build_page_with_eof(
-                record.id,
-                "recording",
-                loaded,
-                &query,
-                confirmed_past_eof,
+            let page = crate::transcript::query_recording_transcript(
+                &config, &store, &id, &query, transcribe, &stop,
             )?;
             if cli.json {
                 emit(&page)?;

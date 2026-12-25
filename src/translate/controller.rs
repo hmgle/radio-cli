@@ -983,13 +983,11 @@ pub fn translate_page_cues(
     let mut page_translations = HashMap::new();
     let mut missing = Vec::new();
     let mut seen_missing = HashSet::new();
-    let mut translatable_count = 0usize;
 
     for cue in page_cues {
         if should_skip_translation(&cue.text) {
             continue;
         }
-        translatable_count += 1;
         let key = cue_key(cue.start_ms, cue.end_ms, &cue.text);
         if let Some(tr) = cached.get(&key) {
             page_translations.insert(key, tr.clone());
@@ -1064,7 +1062,11 @@ pub fn translate_page_cues(
     }
     client.close();
 
-    let status = if page_translations.len() >= translatable_count {
+    let all_translated = page_cues
+        .iter()
+        .filter(|c| !should_skip_translation(&c.text))
+        .all(|c| page_translations.contains_key(&cue_key(c.start_ms, c.end_ms, &c.text)));
+    let status = if all_translated {
         "complete"
     } else if !page_translations.is_empty() {
         "partial"

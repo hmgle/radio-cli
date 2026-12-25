@@ -389,7 +389,7 @@ pub(crate) fn query_or_transcribe(
     transcribe: bool,
     stop: &Arc<AtomicBool>,
 ) -> Result<crate::transcript::TranscriptPage> {
-    query.validate()?;
+    let mode = query.effective_translation_mode(config)?;
     let resolved_id = store.podcast_episode_id(id)?;
     let episode = store.podcast_episode(&resolved_id)?;
     let confirmed_past_eof = if transcribe {
@@ -398,7 +398,52 @@ pub(crate) fn query_or_transcribe(
         false
     };
     let loaded = load_detailed(config, &episode, stop)?;
-    crate::transcript::build_page_with_eof(episode.id, "episode", loaded, query, confirmed_past_eof)
+    let sample_owned: Vec<String> = loaded
+        .as_ref()
+        .map(|l| l.segments.iter().take(80).map(|s| s.text.clone()).collect())
+        .unwrap_or_default();
+    let source_version = loaded.as_ref().map(|l| {
+        crate::translate::cache::source_version_tag(
+            l.source,
+            l.language.as_deref(),
+            if l.source == "import" {
+                l.segments.first().map_or("", |s| s.text.as_str())
+            } else {
+                l.source
+            },
+        )
+    });
+    let mut page = crate::transcript::build_page_with_eof(
+        episode.id.clone(),
+        "episode",
+        loaded,
+        query,
+        confirmed_past_eof,
+    )?;
+    if mode != crate::config::SubtitleTranslationMode::Off {
+        let media_fp = crate::translate::cache::episode_media_fingerprint(&episode);
+        let sv = source_version.unwrap_or_else(|| "episode:-:-".into());
+        let sample_refs: Vec<&str> = sample_owned.iter().map(String::as_str).collect();
+        crate::transcript::apply_page_translation(
+            config,
+            "episode",
+            &episode.id,
+            &media_fp,
+            &sv,
+            &sample_refs,
+            &mut page,
+            query,
+            stop,
+            || {
+                ensure!(
+                    store.podcast_episode(&episode.id)?.media() == episode.media(),
+                    error(crate::t!("podcast_subtitle_changed"))
+                );
+                Ok(())
+            },
+        )?;
+    }
+    Ok(page)
 }
 
 fn prepare_audio(
