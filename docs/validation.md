@@ -1,5 +1,22 @@
 # 验证记录
 
+## v0.17.0 发版与验证 · 2026-12-25
+
+版本 `v0.17.0`（tag 指向 `d3b655e`，包含 `--no-ff` 合并提交 `493c1d1` 合入 `feat/live-subtitle-sync` 的延迟电台直播字幕同步、单路 FFmpeg 有界环形缓冲与暂停时移、15-tap FIR 降采样与 `<QI` 512 样本帧协议 VAD 累加、同连接延迟 ICY 曲名与降级、首帧静音 ACK 闸门与无死锁回收、冷启动模型加载提示及双语文档，以及顺手修复 Rust 1.101 Clippy `items_after_test_module` 的 `d3b655e`）。保持 Rust 1.89 MSRV 与 schema v11，默认维持直连直播（`subtitles.sync = "off"`）。
+
+- **本地验证（`5813c8e` / `d3b655e`）**：
+  - `cargo fmt --check`、`cargo clippy --all-targets --all-features --locked -- -D warnings`、`cargo +1.89.0 check --all-targets --all-features --locked`、`cargo audit`（367 个锁定依赖，0 漏洞 / 0 警告）、`uv run --no-project --python 3.12 python tests/speech_worker.py`（11/11，覆盖非整窗、随机分包、间断重置、单次 EOF 补尾）、`python3 -B -m unittest scripts/tests/ci_classify_test.py`（8/8）、`node --test scripts/tests/publish-npm.test.cjs`（6/6）全部通过。
+  - `cargo package --list --locked`（90 个文件，确认不含 `npm/` 与内部文件）与 `cargo publish --dry-run --locked` 通过。
+  - `setsid -w cargo test --all-targets --all-features --locked` 全部通过（覆盖正常延迟同步、暂停未溢出续播、暂停溢出换机与满管道无阻塞回收、预热 ASR 复用不重启、短包无漂移、冷启动模型加载文案、连接中快速切模式保留暂停意图、启动中切静音与 `file-loaded` 先于 ACK 组合竞态、失败 ACK 不泄音、多条 0 帧 ICY 探测降级与重连清旧曲名，以及 `tests/tui.rs` 11/11、`tests/skills_docs.rs` 4/4 等全量离线套件）。
+- **CI 与 GitHub Release**：
+  - 首次 `493c1d1` 的 [main CI 51707769056](https://github.com/hmgle/radio-cli/actions/runs/51707769056) 在 Rust 1.101 稳定版上检出既有 `src/config.rs` 中 `PodcastSettings` 位于 `mod tests` 之后的 `clippy::items_after_test_module`；提交 `d3b655e` 调整位置后重跑。
+  - `d3b655e` 的 [main CI 51708647835](https://github.com/hmgle/radio-cli/actions/runs/51708647835) **8/8 全部通过**（`changes` 4s、`audit` 11s、`msrv` 23s、`benchmark` 55s、`musl` 2m7s、`test` 3m35s、`macOS` 首次等待 Apple Silicon runner 队列 15m 被取消后 `--failed` 重跑 11m50s 通过、`Verified release archives` 8s）。
+  - 下载 `release-archives` 核对 `SHA256SUMS` 与三份 `BUILDINFO`（提交 `d3b655e`、tree `504893ac…`、三目标架构与 `Cargo.lock` SHA-256 `785c1006…`），确认无内部文件泄漏；打标 `v0.17.0`、上传草稿并重新下载逐字节复核 `SHA256SUMS` 一致后发布 [GitHub Release v0.17.0](https://github.com/hmgle/radio-cli/releases/tag/v0.17.0)（`2026-12-25T02:51:36Z`）。
+- **注册表发布与冒烟**：
+  - [crates.io 工作流 51712472132](https://github.com/hmgle/radio-cli/actions/runs/51712472132) 一次成功（1m7s）；公共索引确认 `radio-cli 0.17.0`（`yanked: false`、`rust_version: 1.89`）。
+  - [npm 工作流 51712472084](https://github.com/hmgle/radio-cli/actions/runs/51712472084) 中 `linux-x64`（3m15s）与 `darwin-arm64`（7m1s）首轮成功，`darwin-x64` 因 `macos-15` runner 队列容量受限触发 15m 取消后 `--failed` 重跑成功（5m47s），随后 `wrapper`（10s）成功完成 **4/4**；等待 npm 后台处理完成后四个 npm 包（`@hmgle/radio-cli`、`linux-x64`、`darwin-x64`、`darwin-arm64`）均已公开可见 `0.17.0`。
+  - 本地 Linux x64 隔离目录 `npm install @hmgle/radio-cli@0.17.0` 实测 `radio --version` 输出 `radio 0.17.0`，`radio --lang en doctor` 各项检查（`mpv`、`ffmpeg`、`ffprobe`、`recording_dir`、`recording_space`）全部 `OK`。
+
 ## v0.16.1 发版与验证 · 2026-12-22
 
 版本 `v0.16.1`（tag 指向 `--no-ff` 合并提交 `2d5a1e9`，合入 `fix/asr-window-eof` 含准备提交 `ae87d8e`：修复 FFmpeg 9 下 HE-AACv2/AAC M4A 分窗转写短读与 45 秒误判 `complete` 污染缓存、统一播客 CLI/TUI/录音短读 EOF 探测与重试一致性、`windows_complete` 越界防护、journal `end_ms` 直接回放、`:v2` 过期 partial 隔离、配对文档补充显式重建说明，以及 `subtitles setup` 兼容旧版 `uv`）。保持 Rust 1.89 MSRV 与 schema v11。
