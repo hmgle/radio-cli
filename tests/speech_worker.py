@@ -448,9 +448,11 @@ class Queues(unittest.TestCase):
         self.assertEqual(len(atomic), 1)
         self.assertEqual(atomic[0][2], "1,000,000")
 
-    def test_run_file_clips_vad_segments_to_window_without_overlap_or_drop(self):
+    def test_run_file_preserves_context_pcm_and_clips_on_word_boundaries(self):
         class SpanVad:
-            def __init__(self):
+            def __init__(self, start_s, dur_s):
+                self.start_s = start_s
+                self.dur_s = dur_s
                 self.pending = []
                 self.emitted = False
 
@@ -460,11 +462,9 @@ class Queues(unittest.TestCase):
             def flush(self):
                 if not self.emitted:
                     self.emitted = True
-                    # Continuous 4s speech spanning [13s, 17s) inside a 17s chunk [14s..31s)?
-                    # In chunk-local coords: [0.5s, 2.5s) crossing clip_start=1.0s.
                     self.pending.append(types.SimpleNamespace(
-                        start=int(0.5 * worker.RATE),
-                        samples=[0.2] * int(2.0 * worker.RATE),
+                        start=int(self.start_s * worker.RATE),
+                        samples=[0.2] * int(self.dur_s * worker.RATE),
                     ))
 
             def empty(self):
@@ -477,31 +477,80 @@ class Queues(unittest.TestCase):
             def pop(self):
                 self.pending.pop(0)
 
+        # Simulate adjacent 15s windows with 1s context:
+        # Utterance at absolute [14.4s, 16.0s): "Welcome to our podcast."
+        # Tokens: Welcome [14.4..14.85], to [14.90], our [15.10], podcast. [15.40..15.80]
+        tokens = ["We", "l", "com", "e", " to", " our", " podcast", "."]
+        rel_ts = [0.00, 0.15, 0.30, 0.45, 0.50, 0.70, 1.00, 1.40]
         seen_lengths = []
 
-        class CaptureRecognizer:
+        class TokenRecognizer:
             def create_stream(self):
                 return types.SimpleNamespace(
-                    result=types.SimpleNamespace(text="clipped speech"),
+                    result=types.SimpleNamespace(
+                        text="Welcome to our podcast.",
+                        tokens=tokens,
+                        timestamps=rel_ts,
+                    ),
                     accept_waveform=lambda rate, samples: seen_lengths.append(len(samples)),
                 )
 
             def decode_stream(self, stream):
                 pass
 
-        events = []
         np = types.SimpleNamespace(pad=lambda samples, padding: list(samples))
         data = struct.pack("<f", 0.2) * worker.WINDOW
+
+        # Window 0: [0, 16s), clip=[0, 15000); utterance starts at 14.4s (chunk-local 14.4s).
+        ev0 = []
         worker.run_file(
-            io.BytesIO(data), SpanVad(), CaptureRecognizer(),
-            lambda kind, **fields: events.append((kind, fields)), np,
-            announce=False, max_segment_secs=8, allow_split=False,
+            io.BytesIO(data), SpanVad(14.4, 1.6), TokenRecognizer(),
+            lambda kind, **fields: ev0.append((kind, fields)), np,
+            announce=False, max_segment_secs=8, allow_split=True,
+            clip_start_ms=0, clip_end_ms=15000,
+        )
+        # Window 1: [14s, 31s), clip=[1000, 16000); utterance starts at 14.4s (chunk-local 0.4s).
+        ev1 = []
+        worker.run_file(
+            io.BytesIO(data), SpanVad(0.4, 1.6), TokenRecognizer(),
+            lambda kind, **fields: ev1.append((kind, fields)), np,
+            announce=False, max_segment_secs=8, allow_split=True,
             clip_start_ms=1000, clip_end_ms=16000,
         )
-        segs = [f for k, f in events if k == "segment"]
-        self.assertEqual(len(segs), 1)
-        self.assertEqual((segs[0]["start_ms"], segs[0]["end_ms"]), (1000, 2500))
-        self.assertEqual(seen_lengths, [int(1.5 * worker.RATE)])
+
+        # Full 1.6s context PCM must be decoded in both windows (no pre-ASR hard cut).
+        self.assertEqual(seen_lengths, [int(1.6 * worker.RATE), int(1.6 * worker.RATE)])
+        segs0 = [f for k, f in ev0 if k == "segment"]
+        segs1 = [f for k, f in ev1 if k == "segment"]
+        self.assertEqual([s["text"] for s in segs0], ["Welcome to"])
+        self.assertEqual([s["text"] for s in segs1], ["our podcast."])
+        self.assertTrue(0 <= segs0[0]["start_ms"] < segs0[0]["end_ms"] <= 15000)
+        self.assertTrue(1000 <= segs1[0]["start_ms"] < segs1[0]["end_ms"] <= 16000)
+
+    def test_clip_tokens_keeps_boundary_subwords_whole_and_falls_back_when_timestamps_unreliable(self):
+        # Word "Welcome" crosses 15000ms: We@14850, l@14920, com@14980, e@15040.
+        # Last speech token of "Welcome" is at 15040 >= 15000 -> entire word owned by W1, never split.
+        toks = ["We", "l", "com", "e", " home", "."]
+        ts = [0.05, 0.12, 0.18, 0.24, 0.50, 0.70]
+        w0 = worker.clip_tokens_to_window(
+            14800, 15800, "Welcome home.", toks, ts, 0, 15000
+        )
+        w1 = worker.clip_tokens_to_window(
+            14800, 15800, "Welcome home.", toks, ts, 15000, 30000
+        )
+        self.assertIsNone(w0)
+        self.assertIsNotNone(w1)
+        self.assertEqual(w1[2], "Welcome home.")
+
+        # Unreliable timestamps (missing) fall back to intact midpoint ownership.
+        fb_own = worker.clip_tokens_to_window(
+            14200, 15400, "Intact fallback.", None, None, 0, 15000
+        )
+        fb_other = worker.clip_tokens_to_window(
+            14200, 15400, "Intact fallback.", None, None, 15000, 30000
+        )
+        self.assertEqual(fb_own[:3], (14200, 15400, "Intact fallback."))
+        self.assertIsNone(fb_other)
 
 
 if __name__ == "__main__":

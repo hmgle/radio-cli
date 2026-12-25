@@ -135,11 +135,11 @@ def _is_word_safe_cut(tokens, cut):
     return True
 
 
-def _timestamps_reliable(full_text, tokens, timestamps, seg_dur_secs):
+def _timestamps_valid_for_clip(full_text, tokens, timestamps, seg_dur_secs):
     if not tokens or not timestamps:
         return False
     n = len(tokens)
-    if n < 2 or n > MAX_TOKENS or len(timestamps) != n:
+    if n < 1 or n > MAX_TOKENS or len(timestamps) != n:
         return False
     prev = -1.0
     for i, ts in enumerate(timestamps):
@@ -152,9 +152,101 @@ def _timestamps_reliable(full_text, tokens, timestamps, seg_dur_secs):
         if i > 0 and val < prev - 0.001:
             return False
         prev = val
-    if float(timestamps[-1]) - float(timestamps[0]) <= 0.05:
-        return False
     return clean_text("".join(tokens)) == full_text
+
+
+def _timestamps_reliable(full_text, tokens, timestamps, seg_dur_secs):
+    if not _timestamps_valid_for_clip(full_text, tokens, timestamps, seg_dur_secs):
+        return False
+    if len(tokens) < 2:
+        return False
+    return float(timestamps[-1]) - float(timestamps[0]) > 0.05
+
+
+def clip_tokens_to_window(
+    start_ms, end_ms, raw_text, tokens, timestamps, clip_start_ms, clip_end_ms
+):
+    """Attribute a context-decoded utterance to [clip_start_ms, clip_end_ms).
+
+    Preserves full acoustic context during ASR and decides ownership after
+    decoding on word-safe token boundaries (using each word's last speech token
+    timestamp, which is resilient to VAD onset jitter across adjacent windows).
+    Falls back to intact-utterance midpoint ownership when timestamps are
+    unavailable or unreliable.
+    """
+    full_text = clean_text(raw_text)
+    if not has_speech_content(full_text) or end_ms <= start_ms:
+        return None
+    if clip_start_ms is None or clip_end_ms is None or clip_end_ms <= clip_start_ms:
+        return (start_ms, end_ms, full_text, tokens, timestamps)
+    if start_ms >= clip_start_ms and end_ms <= clip_end_ms:
+        return (start_ms, end_ms, full_text, tokens, timestamps)
+
+    seg_dur_secs = (end_ms - start_ms) / 1000.0
+    if not _timestamps_valid_for_clip(full_text, tokens, timestamps, seg_dur_secs):
+        mid = (start_ms + end_ms) // 2
+        if clip_start_ms <= mid < clip_end_ms:
+            return (start_ms, end_ms, full_text, None, None)
+        return None
+
+    n = len(tokens)
+    tok_ms = []
+    for i, ts in enumerate(timestamps):
+        ms = start_ms + int(round(float(ts) * 1000.0))
+        ms = max(start_ms, min(end_ms, ms))
+        if i > 0 and ms < tok_ms[-1]:
+            ms = tok_ms[-1]
+        tok_ms.append(ms)
+
+    cuts = [0]
+    for c in range(1, n):
+        if _is_word_safe_cut(tokens, c):
+            cuts.append(c)
+    cuts.append(n)
+
+    kept_spans = []
+    for k in range(len(cuts) - 1):
+        lo, hi = cuts[k], cuts[k + 1]
+        last_sp = -1
+        for idx in range(lo, hi):
+            if has_speech_content(tokens[idx]):
+                last_sp = idx
+        anchor_idx = last_sp if last_sp >= 0 else (hi - 1)
+        anchor_ms = tok_ms[anchor_idx]
+        if clip_start_ms <= anchor_ms < clip_end_ms:
+            kept_spans.append((lo, hi, last_sp >= 0))
+
+    if not any(has_sp for _, _, has_sp in kept_spans):
+        return None
+
+    k_lo = kept_spans[0][0]
+    k_hi = kept_spans[-1][1]
+    kept_toks = list(tokens[k_lo:k_hi])
+    kept_text = clean_text("".join(kept_toks))
+    if not has_speech_content(kept_text):
+        return None
+
+    first_sp = next(i for i in range(k_lo, k_hi) if has_speech_content(tokens[i]))
+    last_sp = next(i for i in range(k_hi - 1, k_lo - 1, -1) if has_speech_content(tokens[i]))
+
+    if k_lo == 0:
+        seg_s = max(clip_start_ms, start_ms)
+        if start_ms < clip_start_ms:
+            seg_s = max(clip_start_ms, tok_ms[first_sp] - 150)
+    else:
+        seg_s = max(clip_start_ms, tok_ms[k_lo])
+
+    if k_hi == n:
+        seg_e = min(clip_end_ms, end_ms)
+        if end_ms > clip_end_ms:
+            seg_e = min(clip_end_ms, tok_ms[last_sp] + 500)
+    else:
+        seg_e = min(clip_end_ms, tok_ms[k_hi])
+
+    seg_s = max(clip_start_ms, min(clip_end_ms - 1, seg_s))
+    seg_e = max(seg_s + 1, min(clip_end_ms, seg_e))
+    rel_ts = [max(0.0, (tok_ms[i] - seg_s) / 1000.0) for i in range(k_lo, k_hi)]
+    return (seg_s, seg_e, kept_text, kept_toks, rel_ts)
 
 
 def _adaptive_pause_threshold(tok_ms):
@@ -377,7 +469,10 @@ def split_by_token_timestamps(start_ms, end_ms, max_dur_ms, text, tokens, timest
     return out if out else [(start_ms, end_ms, full_text)]
 
 
-def decode_and_split(recognizer, samples, start_ms, end_ms, max_dur_ms, allow_split):
+def decode_and_split(
+    recognizer, samples, start_ms, end_ms, max_dur_ms, allow_split,
+    clip_start_ms=None, clip_end_ms=None,
+):
     """Decode one PCM slice and return filtered (start_ms, end_ms, text) tuples."""
     if is_all_zero(samples):
         return []
@@ -386,16 +481,21 @@ def decode_and_split(recognizer, samples, start_ms, end_ms, max_dur_ms, allow_sp
     recognizer.decode_stream(stream)
     res = stream.result
     raw_text = getattr(res, "text", "") or ""
-    if allow_split and max_dur_ms > 0:
-        tokens = getattr(res, "tokens", None)
-        timestamps = getattr(res, "timestamps", None)
-        return split_by_token_timestamps(
-            start_ms, end_ms, max_dur_ms, raw_text, tokens, timestamps
-        )
-    text = clean_text(raw_text)
-    if not has_speech_content(text):
+    tokens = getattr(res, "tokens", None)
+    timestamps = getattr(res, "timestamps", None)
+    clipped = clip_tokens_to_window(
+        start_ms, end_ms, raw_text, tokens, timestamps, clip_start_ms, clip_end_ms
+    )
+    if clipped is None:
         return []
-    return [(start_ms, max(start_ms + 1, end_ms), text)]
+    seg_s, seg_e, seg_text, seg_toks, seg_ts = clipped
+    if allow_split and max_dur_ms > 0:
+        return split_by_token_timestamps(
+            seg_s, seg_e, max_dur_ms, seg_text, seg_toks, seg_ts
+        )
+    if not has_speech_content(seg_text):
+        return []
+    return [(seg_s, max(seg_s + 1, seg_e), seg_text)]
 
 
 class AudioQueue:
@@ -591,22 +691,22 @@ def run_file(source, vad, recognizer, emit, np, announce=True,
                 continue
             if has_clip:
                 seg_end = start + len(samples)
-                eff_start = max(start, clip_lo)
-                eff_end = min(seg_end, clip_hi)
-                if eff_end <= eff_start:
+                if seg_end <= clip_lo or start >= clip_hi:
                     continue
-                samples = samples[eff_start - start:eff_end - start]
-                start = eff_start
             # VAD may include a short tail beyond max_speech_duration.
             for cut in range(0, len(samples), 20 * RATE):
                 chunk = samples[cut:cut + 20 * RATE]
                 if is_all_zero(chunk):
                     continue
-                emit("decoding")
                 start_ms = (start + cut) * 1000 // RATE
                 end_ms = max(start_ms + 1, (start + cut + len(chunk)) * 1000 // RATE)
+                if has_clip and (end_ms <= clip_start_ms or start_ms >= clip_end_ms):
+                    continue
+                emit("decoding")
                 for seg_s, seg_e, seg_text in decode_and_split(
-                    recognizer, chunk, start_ms, end_ms, max_dur_ms, allow_split
+                    recognizer, chunk, start_ms, end_ms, max_dur_ms, allow_split,
+                    clip_start_ms=clip_start_ms if has_clip else None,
+                    clip_end_ms=clip_end_ms if has_clip else None,
                 ):
                     emit("segment", start_ms=seg_s, end_ms=seg_e,
                          text=seg_text, lag_ms=0)
